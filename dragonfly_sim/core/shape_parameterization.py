@@ -15,8 +15,9 @@ the deformed wall for geometric constraints. Three pieces:
   ``SectionalShape`` for why the sectional layer must act on the constant
   baseline. ``shape_design`` packages these into design-variable layers.
 * ``WallGeometry`` -- geometric constraint quantities of the deformed wall:
-  enclosed area (2D) / volume (3D), thickness at stations, and 3D planform
-  (section chords, span, planform area).
+  enclosed area (2D) / volume (3D), thickness at stations, 3D planform
+  (section chords, span, planform area) and the 3D internal volume between
+  two spars.
 
 Everything here is csdl_alpha graph code on replicated arrays, so derivatives
 come from csdl's autodiff and every rank computes identical values.
@@ -640,6 +641,84 @@ class WallGeometry:
     def thickness_ratio(self, coefficients, handle):
         """Deformed over baseline thickness at the stations of `handle`."""
         return self.thickness(coefficients, handle) / handle['baseline']
+
+    # ---- 3D internal volume between two spars --------------------------------
+    def add_spar_box_stations(self, front_spar, rear_spar, span_stations, n_chord=11):
+        """Embed the points for ``spar_box_volume``: upper and lower wall points
+        at ``n_chord`` chord fractions from ``front_spar`` to ``rear_spar`` (of
+        the local section chord) at each span station (y values, increasing).
+        Returns a handle; ``handle['baseline_volume']`` is the undeformed volume
+        as a number, for constraint bounds."""
+        if self.dim != 3:
+            raise ValueError("the spar-box volume is for 3D walls")
+        span_stations = np.asarray(span_stations, dtype=np.float64)
+        if span_stations.size < 2 or np.any(np.diff(span_stations) <= 0):
+            raise ValueError("need at least two increasing span stations")
+        if not 0. <= front_spar < rear_spar <= 1. or n_chord < 2:
+            raise ValueError("need 0 <= front_spar < rear_spar <= 1 and n_chord >= 2")
+        handle = self.add_thickness_stations(np.linspace(front_spar, rear_spar, n_chord),
+                                             span_stations)
+        handle['shape'] = (span_stations.size, n_chord)
+        upper, _ = self.ffd._probe_points[handle['upper']]
+        lower, _ = self.ffd._probe_points[handle['lower']]
+        handle['baseline_volume'] = float(self._spar_box_volume(upper, lower, handle['shape'], np))
+        return handle
+
+    @staticmethod
+    def _spar_box_volume(upper, lower, shape, ops):
+        """Section areas between the spars, integrated over the span with the
+        trapezoidal rule. A section's area is the shoelace area, in the x-z
+        plane, of the polygon through its upper points (front to rear spar)
+        and lower points (rear to front): the trapezoidal rule of the thickness
+        when the points are vertically aligned, and unchanged by a rotation of
+        the section (twist). Works on numpy arrays (ops = np) and csdl
+        variables."""
+        n_span, n_chord = shape
+        # difference and average matrices along an axis of length n
+        def diff(n):
+            return np.eye(n)[1:] - np.eye(n)[:-1]
+
+        def mean(n):
+            return 0.5 * (np.eye(n)[1:] + np.eye(n)[:-1])
+
+        def matmat(a, b):
+            return a @ b if ops is np else csdl.matmat(a, b)
+
+        def per_section(points, k):
+            return points[:, k].reshape((n_span, n_chord))
+
+        # polygon vertices per section, (n_span, 2 n_chord): upper points in
+        # order, then lower points reversed
+        place_upper = np.eye(n_chord, 2 * n_chord)
+        place_lower = np.zeros((n_chord, 2 * n_chord))
+        place_lower[np.arange(n_chord), 2 * n_chord - 1 - np.arange(n_chord)] = 1.
+        x = matmat(per_section(upper, 0), place_upper) + matmat(per_section(lower, 0), place_lower)
+        z = matmat(per_section(upper, 2), place_upper) + matmat(per_section(lower, 2), place_lower)
+        # next vertex (cyclic)
+        shift = np.roll(np.eye(2 * n_chord), -1, axis=1)
+        cross = x * matmat(z, shift) - matmat(x, shift) * z
+        # the polygon runs clockwise in (x, z) (upper side front to rear first),
+        # so the shoelace sum is minus twice the area
+        area = (-0.5 * ops.sum(cross, axis=1) if ops is np
+                else -0.5 * csdl.sum(cross, axes=(1,)))
+        y = (0.5 * (upper[:, 1] + lower[:, 1])).reshape((n_span, n_chord))
+        # span positions of the sections (all points of a section share their y)
+        y_section = matmat(y, np.full((n_chord, 1), 1. / n_chord)).reshape((n_span,))
+        if ops is np:
+            return np.sum((mean(n_span) @ area) * (diff(n_span) @ y_section))
+        return csdl.sum(csdl.matvec(mean(n_span), area) * csdl.matvec(diff(n_span), y_section))
+
+    def spar_box_volume(self, coefficients, handle):
+        """Internal volume of the deformed wall between the spars and span
+        stations of ``handle`` (from ``add_spar_box_stations``): per span
+        station the area of the polygon through the upper and lower wall points
+        between the spars (the trapezoidal rule of the thickness over the chord
+        fractions, also under twist), integrated over the span with the
+        trapezoidal rule. The stations are embedded in the FFD, so the spars
+        stay at their chord fractions when the planform changes."""
+        upper = self.ffd.probe_positions(coefficients, handle['upper'])
+        lower = self.ffd.probe_positions(coefficients, handle['lower'])
+        return self._spar_box_volume(upper, lower, handle['shape'], csdl)
 
     # ---- 3D planform ------------------------------------------------------
     def add_planform_stations(self, span_stations):

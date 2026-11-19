@@ -226,13 +226,65 @@ def test_section_mode_bounds_broadcast():
     np.testing.assert_array_equal(dv.upper, np.repeat(root_pinned[1], 4))
 
 
+def rotate_about_quarter_chord(X, theta, x_pivot, z_pivot=0.):
+    """Nose-up rotation by theta (about +y) through (x_pivot, ., z_pivot)."""
+    dx, dz = X[:, 0] - x_pivot, X[:, 2] - z_pivot
+    return np.stack([x_pivot + dx * np.cos(theta) + dz * np.sin(theta), X[:, 1],
+                     z_pivot - dx * np.sin(theta) + dz * np.cos(theta)], axis=1)
+
+
+@pytest.mark.verification
+def test_equal_twist_is_a_rigid_nose_up_rotation_about_the_quarter_chord():
+    """Equal twist at every section of a rectangular wing rotates the whole
+    wall about the quarter-chord line (x = 1.25, z = 0), trailing edge down."""
+    X, tris = half_wing(span=14., t_over_c=0.12)
+    shape, wing = wing_shape(X, tris, planform={}, sections={'twist': 0.1}, corners=None)
+    theta = np.radians(3.)
+    set_values(shape, dict(twist=np.full(5, theta)))
+    deformed = shape.wall_displacement().value + X
+    np.testing.assert_allclose(deformed, rotate_about_quarter_chord(X, theta, 1.25), rtol=0, atol=1e-12)
+    trailing_edge = np.isclose(X[:, 0], 5.) & (X[:, 1] < 14.)
+    # nose-up: the trailing edge, 3.75 behind the pivot, drops by 3.75 sin(theta)
+    np.testing.assert_allclose(deformed[trailing_edge, 2], -3.75 * np.sin(theta), rtol=1e-12)
+
+
+@pytest.mark.verification
+def test_twist_with_a_pinned_root():
+    """Root pinned, twist at the tip: the root section stays, the tip section
+    rotates by the tip value about its quarter chord."""
+    X, tris = half_wing(span=14., t_over_c=0.12)
+    root_pinned = (np.radians([0., -3., -3.]), np.radians([0., 3., 3.]))
+    shape, wing = wing_shape(X, tris, planform={}, sections={'twist': {'bounds': root_pinned}},
+                             corners=None, ffd_shape=(5, 3, 2), degree=(4, 2, 1))
+    dv = shape.dvs.dv('twist')
+    np.testing.assert_array_equal(dv.lower, root_pinned[0])
+    np.testing.assert_array_equal(dv.upper, root_pinned[1])
+    theta = np.radians(3.)
+    set_values(shape, dict(twist=np.array([0., 0., theta])))
+    deformed = shape.wall_displacement().value + X
+    root = np.isclose(X[:, 1], 0.)
+    tip = np.isclose(X[:, 1], 14.)
+    # the bounding-box FFD has a margin, so the root and tip rows sit just inside
+    # the end sections (the tip rows see ~0.9998 of the tip value)
+    np.testing.assert_allclose(deformed[root], X[root], rtol=0, atol=1e-8)
+    np.testing.assert_allclose(deformed[tip], rotate_about_quarter_chord(X[tip], theta, 1.25),
+                               rtol=0, atol=1e-4)
+
+
+@pytest.mark.unit_test
+def test_twist_has_no_modes():
+    with pytest.raises(ValueError, match="no modes"):
+        WingShape(sections={'twist': {'bounds': 0.1, 'modes': 2}})
+
+
 @pytest.mark.verification
 def test_wing_derivatives_match_central_differences():
     X, tris = swept_wing(n_span=8)
-    shape, wing = wing_shape(X, tris, sections={'thickness': 0.2, 'camber': 0.05})
+    shape, wing = wing_shape(X, tris, sections={'thickness': 0.2, 'camber': 0.05, 'twist': 0.1})
     point = dict(sweep=np.radians(29.), aspect_ratio=9.6, root_chord=4.9, taper_ratio=0.33,
                  thickness=np.array([0.02, -0.03, 0.05, 0.01, -0.04]),
-                 camber=np.array([0.01, 0.005, -0.01, 0.02, 0.0]))
+                 camber=np.array([0.01, 0.005, -0.01, 0.02, 0.0]),
+                 twist=np.array([0.0, 0.01, -0.02, 0.03, 0.02]))
     set_values(shape, point)
     disp = shape.wall_displacement()
     out = shape.outputs()['wing']
@@ -361,7 +413,7 @@ def test_specification_checks():
     with pytest.raises(ValueError, match="unknown planform"):
         WingShape(planform={'dihedral': (0., 0.1)})
     with pytest.raises(ValueError, match="unknown section"):
-        WingShape(sections={'twist': 0.1})
+        WingShape(sections={'dihedral': 0.1})
     with pytest.raises(ValueError, match="say which"):
         WingShape(planform={'span': (24., 32.)})
     assert WingShape(planform={'span': (24., 32.)}, derived='root_chord').derived == 'root_chord'
@@ -401,3 +453,82 @@ def test_build_planform_dv_scaler():
     dv = build_planform_dv(8.6, (7.5, 10.))
     np.testing.assert_array_equal(dv.value, [8.6])
     np.testing.assert_allclose(dv.scaler, [1. / 1.4])
+
+
+# ---- WallGeometry spar-box volume ------------------------------------------------
+
+@pytest.mark.verification
+def test_spar_box_volume_of_a_rectangular_wing():
+    """Elliptic sections of chord 5 and t/c 0.12: the thickness at chord
+    fraction xi is 2 t c sqrt(xi (1 - xi)), so the volume between the spars is
+    span c^2 t * int 2 sqrt(xi (1 - xi)) dxi (to the facet and quadrature error)."""
+    X, tris = half_wing(n_chord=240, n_span=8, t_over_c=0.12)
+    corners = [[(-0.1, -1e-8, 0.4), (5.1, -1e-8, -0.4)], [(-0.1, 14.1, 0.4), (5.1, 14.1, -0.4)]]
+    shape, _ = wing_shape(X, tris, planform={'sweep': (-0.2, 0.2)}, corners=corners)
+    geo = shape.geometry
+    handle = geo.add_spar_box_stations(0.15, 0.65, np.linspace(0., 13.5, 4), n_chord=41)
+    volume = geo.spar_box_volume(shape.coefficients(), handle).value
+    xi = np.linspace(0.15, 0.65, 200001)
+    exact = 13.5 * 25. * 0.12 * np.trapezoid(2. * np.sqrt(xi * (1. - xi)), xi)
+    np.testing.assert_allclose(volume, exact, rtol=2e-3)
+    np.testing.assert_allclose(handle['baseline_volume'], volume, rtol=1e-12)
+
+
+@pytest.mark.verification
+def test_spar_box_volume_follows_the_affine_planform_map():
+    """Under the exact planform map (fixed taper) x and z scale by the chord
+    ratio r and y by the span ratio, so the volume scales by r^2 s'/s."""
+    X, tris = swept_wing()
+    shape, wing = wing_shape(X, tris, sections={'thickness': 0.1})
+    geo = shape.geometry
+    handle = geo.add_spar_box_stations(0.15, 0.65, np.linspace(0., 13.5, 8), n_chord=9)
+    values = dict(sweep=np.radians(31.), aspect_ratio=10.1, root_chord=5.3, thickness=0.07)
+    set_values(shape, values)
+    volume = geo.spar_box_volume(shape.coefficients(), handle).value
+    b = wing.baseline
+    r = 5.3 / b['root_chord']
+    s_ratio = 10.1 * 5.3 * (1 + b['taper_ratio']) / 4. / b['semi_span']
+    np.testing.assert_allclose(volume, handle['baseline_volume'] * r ** 2 * 1.07 * s_ratio, rtol=1e-10)
+
+
+@pytest.mark.verification
+def test_spar_box_volume_derivatives_match_central_differences():
+    X, tris = swept_wing(n_span=8)
+    shape, wing = wing_shape(X, tris, sections={'thickness': 0.2, 'camber': 0.05})
+    geo = shape.geometry
+    handle = geo.add_spar_box_stations(0.15, 0.65, np.linspace(0.5, 13.5, 5), n_chord=6)
+    point = dict(sweep=np.radians(29.), aspect_ratio=9.6, root_chord=4.9, taper_ratio=0.33,
+                 thickness=np.array([0.02, -0.03, 0.05, 0.01, -0.04]),
+                 camber=np.array([0.01, 0.005, -0.01, 0.02, 0.0]))
+    set_values(shape, point)
+    volume = geo.spar_box_volume(shape.coefficients(), handle)
+    wrts = [shape[name] for name in point]
+    sim = csdl.experimental.PySimulator(csdl.get_current_recorder())
+    an = sim.compute_totals([volume], wrts)
+    h = 1e-6
+    for wrt in wrts:
+        base = wrt.value.copy()
+        for k in range(base.size):
+            vals = []
+            for sign in (1., -1.):
+                pert = base.copy()
+                pert[k] += sign * h
+                sim[wrt] = pert
+                sim.run()
+                vals.append(float(volume.value[0]))
+            sim[wrt] = base
+            np.testing.assert_allclose(np.asarray(an[volume, wrt]).ravel()[k],
+                                       (vals[0] - vals[1]) / (2 * h), rtol=1e-6, atol=1e-8)
+
+
+@pytest.mark.verification
+def test_spar_box_volume_is_unchanged_by_a_rigid_twist():
+    """Equal twist at every section is a rigid rotation: the polygon section
+    areas, and so the volume, do not change."""
+    X, tris = half_wing(n_chord=120, n_span=8, t_over_c=0.12)
+    shape, _ = wing_shape(X, tris, planform={}, sections={'twist': 0.1}, corners=None)
+    geo = shape.geometry
+    handle = geo.add_spar_box_stations(0.15, 0.65, np.linspace(0., 13.5, 4), n_chord=11)
+    set_values(shape, dict(twist=np.full(5, np.radians(3.))))
+    volume = geo.spar_box_volume(shape.coefficients(), handle).value
+    np.testing.assert_allclose(volume, handle['baseline_volume'], rtol=1e-10)
