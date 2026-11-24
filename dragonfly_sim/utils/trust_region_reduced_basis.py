@@ -280,14 +280,6 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
             self._full_order_designs.discard(np.asarray(x, dtype=float).tobytes())
         return out
 
-    def _full_order_failed(self):
-        """Whether the last full-order solve failed (not converged, or an invalid mesh): its outputs are the
-        windtunnel's 'high drag' placeholders, not the full-order model's."""
-        wt = self.windtunnel
-        mesh_valid = getattr(getattr(wt, 'mesh', None), 'is_valid', True)
-        converged = getattr(getattr(wt, 'sim_model', None), 'last_solve_converged', True)
-        return not (mesh_valid and converged)
-
     def _raw_estimate(self, out, l):
         """The uncalibrated estimate of |l - l_r| at the last (ROM) evaluation, nan without one."""
         wt = self.windtunnel

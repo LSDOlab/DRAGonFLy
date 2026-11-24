@@ -63,6 +63,16 @@ class SnapshotMatrix:
     qr_rank_tol ||x||_W, a test independent of the snapshot's scale -- adds a
     column to R/VT but not to Q, so row i of the parameter array matches
     column i of R/VT, never of Q.
+
+    Companions: a snapshot may carry a companion v_k = L x_k, the image of
+    x_k under some linear map L (any row layout, e.g. another field or
+    another mesh). P (distributed MATDENSE in the companion layout) then
+    undergoes exactly the column operations Q does -- the new direction is
+    (v_k - P r) / rho with the r and rho of x_k's projection, and every
+    rotation/truncation of Q is applied to P too -- so P = L Q holds
+    throughout, without L ever being known. A rank-deficient snapshot's
+    companion residual is dropped along with x_k's. Either every snapshot
+    carries a companion or none does.
     """
 
     def __init__(self, comm, n_dofs=None, W=None, qr_rank_tol=1e-10, reorthogonalize=True,
@@ -75,6 +85,8 @@ class SnapshotMatrix:
         self.max_rank = max_rank          # None: Q gains a column per accepted snapshot, unbounded
 
         self.Q = None      # n_dofs x r, distributed, W-orthonormal columns (== U)
+        self.P = None      # companion: n_companion x r, distributed, P = L Q (see class docstring)
+        self._has_companion = None   # fixed by the first snapshot
         self.R = None      # r x n
         self.Sigma = None  # r
         self.VT = None     # r x n
@@ -125,13 +137,22 @@ class SnapshotMatrix:
         self.W.mult(x, Wx)
         return Wx, True
 
-    def process_and_append_to_snapshot_lists(self, x_k, par_vec, tag=None):
+    def process_and_append_to_snapshot_lists(self, x_k, par_vec, tag=None, companion=None):
         """
         Incorporate snapshot `x_k` (not modified) with parameter vector
         `par_vec` and kind `tag` (None: a state). Returns True if it added a
         new basis direction, False if it was a duplicate parameter (among
         snapshots of its tag) or rank-deficient within qr_rank_tol.
+
+        `companion` (a PETSc Vec in its own layout, not modified) is L x_k for
+        a linear map L common to all snapshots; see the class docstring.
         """
+        has_companion = companion is not None
+        if self._has_companion is None:
+            self._has_companion = has_companion
+        elif self._has_companion != has_companion:
+            raise ValueError("either every snapshot carries a companion or none does")
+
         if self._is_duplicate_parameter(par_vec, tag):
             PETSc.Sys.Print("Snapshot parameter vector already present; keeping its location and "
                             "reconstruction weights, adding no column.")
@@ -154,7 +175,7 @@ class SnapshotMatrix:
                 "snapshot size {} does not match n_dofs {}".format(x_k.getSize(), self.n_dofs))
 
         t0 = perf_counter()
-        new_direction_found = self._update_weighted_QR_and_SVD(x_k)
+        new_direction_found = self._update_weighted_QR_and_SVD(x_k, companion)
         self.snapshot_list_parameters += [deepcopy(par_vec)]
         self.snapshot_list_tags += [tag]
         PETSc.Sys.Print("Snapshot append time: {}".format(perf_counter() - t0))
@@ -216,40 +237,50 @@ class SnapshotMatrix:
     ROTATION_BLOCK_ENTRIES = 2**22
 
     def _rotated_Q(self, e_local, U_R, k):
+        """Q' = [Q e] U_R[:, :k]; see _rotated. Collective."""
+        return self._rotated(self.Q, e_local, U_R, k)
+
+    def _rotated(self, mat, e_local, U_R, k):
         """
-        Q' = [Q e] U_R[:, :k] = Q U_R[:r, :k] (+ e U_R[r, :k] with a new direction e,
-        this rank's slice), without forming [Q e]: a block of rows at a time, written
-        straight into Q', or over Q itself when its width does not change (k = r, e.g.
-        at max_rank). The peak is then Q and Q' (one copy of Q in place) instead of Q,
-        [Q e], the product and Q'. Collective.
+        mat' = [mat e] U_R[:, :k] = mat U_R[:r, :k] (+ e U_R[r, :k] with a new direction e,
+        this rank's slice), without forming [mat e]: a block of rows at a time, written
+        straight into mat', or over mat itself when its width does not change (k = r, e.g.
+        at max_rank). The peak is then mat and mat' (one copy of mat in place) instead of
+        mat, [mat e], the product and mat'. Used for Q and for the companion P, which see
+        the same column operations. Collective.
         """
         comm = self.comm
-        r = 0 if self.Q is None else self.Q.getSize()[1]
-        Q_local = None if self.Q is None else self.Q.getDenseArray()
-        n_local = Q_local.shape[0] if Q_local is not None else e_local.shape[0]
+        r = 0 if mat is None else mat.getSize()[1]
+        mat_local = None if mat is None else mat.getDenseArray()
+        n_local = mat_local.shape[0] if mat_local is not None else e_local.shape[0]
         top = U_R[:r, :k]
         e_row = None if e_local is None else U_R[r, :k]
-        if self.Q is not None and k == r:
-            Q_new, out = self.Q, Q_local
+        if mat is not None and k == r:
+            mat_new, out = mat, mat_local
         else:
             M_global = comm.allreduce(n_local, op=MPI.SUM)
-            Q_new = PETSc.Mat().createDense(size=((n_local, M_global), (PETSc.DECIDE, k)), comm=comm)
-            Q_new.setUp()
-            out = Q_new.getDenseArray()
+            mat_new = PETSc.Mat().createDense(size=((n_local, M_global), (PETSc.DECIDE, k)), comm=comm)
+            mat_new.setUp()
+            out = mat_new.getDenseArray()
         block = max(1, self.ROTATION_BLOCK_ENTRIES // max(k, 1))
         for start in range(0, n_local, block):
             rows = slice(start, min(start + block, n_local))
-            part = Q_local[rows] @ top if r > 0 else np.zeros((rows.stop - rows.start, k))
+            part = mat_local[rows] @ top if r > 0 else np.zeros((rows.stop - rows.start, k))
             if e_row is not None:
                 part += e_local[rows, None] * e_row[None, :]
             out[rows] = part
-        Q_new.assemble()
-        return Q_new
+        mat_new.assemble()
+        return mat_new
 
-    def _update_weighted_QR_and_SVD(self, x_k):
+    def _update_weighted_QR_and_SVD(self, x_k, companion=None):
         comm = self.comm
         Wx, owns_Wx = self._apply_W(x_k)
         r_vec_np, e_local, rho = self._project_onto_Q(x_k, Wx)
+        # the companion's residual, with x_k's projection coefficients: L e = v - P r
+        f_local = None
+        if companion is not None:
+            v_local = np.array(companion.getArray(readonly=True), copy=True)
+            f_local = v_local if self.P is None else v_local - self.P.getDenseArray() @ r_vec_np
         x_norm = self._weighted_norm(x_k, Wx)
         if owns_Wx:
             Wx.destroy()
@@ -285,6 +316,11 @@ class SnapshotMatrix:
         if self.Q is not None or new_direction_found:
             k = Sigma_np.shape[0] if self.max_rank is None else min(Sigma_np.shape[0], self.max_rank)
             Q_new = self._rotated_Q(e_local / rho if new_direction_found else None, U_R_np, k)
+            if f_local is not None:
+                P_new = self._rotated(self.P, f_local / rho if new_direction_found else None, U_R_np, k)
+                if self.P is not None and self.P is not P_new:
+                    self.P.destroy()
+                self.P = P_new
             Sigma_np = Sigma_np[:k]
             VT_np = VT_np[:k, :]
             R_new_np = Sigma_np[:, None] * VT_np
@@ -316,10 +352,16 @@ class SnapshotMatrix:
     def full_SVD_triplet(self):
         return (self.U, self.Sigma, self.VT)
 
+    @property
+    def companion(self):
+        """The companion of U (P = L U), or None."""
+        return self.P
+
     def print_info(self):
         if self.Q is not None:
-            PETSc.Sys.Print("Snapshot SVD: basis {} x {}, R {}, {} snapshots".format(
-                self.Q.getSize()[0], self.Q.getSize()[1], self.R.getSize(), self.n_snapshots))
+            PETSc.Sys.Print("Snapshot SVD: basis {} x {}, R {}, {} snapshots{}".format(
+                self.Q.getSize()[0], self.Q.getSize()[1], self.R.getSize(), self.n_snapshots,
+                "" if self.P is None else ", companion {} x {}".format(*self.P.getSize())))
         else:
             PETSc.Sys.Print("No snapshots processed yet.")
 
@@ -331,10 +373,10 @@ class SnapshotMatrix:
         return np.vstack(gathered) if self.comm.Get_rank() == root else None
 
     def destroy(self):
-        for obj in (self.Q, self.R, self.Sigma, self.VT):
+        for obj in (self.Q, self.P, self.R, self.Sigma, self.VT):
             if obj is not None:
                 obj.destroy()
-        self.Q = self.R = self.Sigma = self.VT = None
+        self.Q = self.P = self.R = self.Sigma = self.VT = None
         self.rank = 0
 
 
@@ -377,6 +419,13 @@ class PODBasis:
     'warm_start' (the warm-start solution passed to construct_basis, projected
     onto the snapshot span). `mean` is the offset c of the current basis, u =
     V a + c, or None. subtract_mean is the deprecated form of centering='mean'.
+
+    With companion snapshots (SnapshotMatrix, P = L U), every basis also has
+    its companion: companion_basis = L basis and companion_mean = L mean,
+    built from the same small factors at no extra full-order cost. For a
+    vector x, coordinates(x) gives the basis coordinates a and the residual
+    of x; lift_companion(a) is then L (basis a + mean), the companion image of
+    x's projection -- exact whenever x is in the span, whatever L is.
     """
     SUPPORTED_BASIS_MODES = ('global', 'local_weighted')
     WEIGHT_FUNCTIONS = ('Cubic', 'Linear', 'Quadratic', 'InverseDistance')
@@ -410,6 +459,8 @@ class PODBasis:
                                               reorthogonalize=True, max_rank=max_rank)
         self.basis = None
         self.mean = None
+        self.companion_basis = None   # L basis (companion snapshots only)
+        self.companion_mean = None    # L mean (companion snapshots and centering only)
         # ||u0 - U U^T W u0||_W / ||u0||_W of the last warm-start centring
         self.warm_start_span_residual = None
         # the local_weighted weights of the last basis, one per accepted snapshot
@@ -466,21 +517,38 @@ class PODBasis:
         full-size temporary: for MDEIM a column is a whole Jacobian). (MatCreateSubMatrix
         is not used to slice columns of U: for MATDENSE it fails on a width change, and
         under MPI returns replicated columns or corrupts the heap, depending on how the
-        column IS is split.)
+        column IS is split.) With companion snapshots, companion_basis = P M is rebuilt
+        alongside, so it stays L basis.
         """
         if self.basis is not None:
             self.basis.destroy()
+        self.basis = self._dense_product(U_local, M)
+        if self.companion_basis is not None:
+            self.companion_basis.destroy()
+            self.companion_basis = None
+        P = self.snapshot_matrix.companion
+        if P is not None:
+            self.companion_basis = self._dense_product(P.getDenseArray(), M)
+        return self.basis
+
+    def _dense_product(self, U_local, M):
+        """A new distributed MATDENSE holding U M (U_local this rank's rows)."""
         n_local, k = U_local.shape[0], M.shape[1]
-        self.basis = PETSc.Mat().createDense(
+        mat = PETSc.Mat().createDense(
             size=((n_local, self.comm.allreduce(n_local, op=MPI.SUM)), (PETSc.DECIDE, k)), comm=self.comm)
-        self.basis.setUp()
-        out = self.basis.getDenseArray()
+        mat.setUp()
+        out = mat.getDenseArray()
         block = max(1, SnapshotMatrix.ROTATION_BLOCK_ENTRIES // max(k, 1))
         for start in range(0, n_local, block):
             rows = slice(start, min(start + block, n_local))
             out[rows] = U_local[rows] @ M
-        self.basis.assemble()
-        return self.basis
+        mat.assemble()
+        return mat
+
+    def _destroy_companion_mean(self):
+        if self.companion_mean is not None:
+            self.companion_mean.destroy()
+            self.companion_mean = None
 
     def _local_weighted_snapshot_weights(self, local_parametervector, weightfunction,
                                          parameter_weights, n_nonzero_weights, rb_size,
@@ -607,10 +675,12 @@ class PODBasis:
                              "layout ({} local rows)".format(U.getLocalSize()[0], layout_vec.getLocalSize()))
 
         if n_snapshots == 0 or U is None:
-            if self.basis is not None:
-                self.basis.destroy()
-            self.basis = None
+            for obj in (self.basis, self.companion_basis):
+                if obj is not None:
+                    obj.destroy()
+            self.basis = self.companion_basis = None
             self.mean = None
+            self._destroy_companion_mean()
             return None
 
         # the offset belongs to one basis: rebuilt below, or none (global, or a
@@ -618,6 +688,7 @@ class PODBasis:
         if self.mean is not None:
             self.mean.destroy()
             self.mean = None
+        self._destroy_companion_mean()
         parameter_distnorm = None
         self.snapshot_weights = None
         if self.basis_mode == 'global' or n_snapshots < 2:
@@ -670,6 +741,11 @@ class PODBasis:
                 self.mean = U.createVecLeft()
                 self.mean.getArray()[:] = U.getDenseArray() @ g_c
                 self.mean.assemble()
+                P = self.snapshot_matrix.companion
+                if P is not None:
+                    self.companion_mean = P.createVecLeft()
+                    self.companion_mean.getArray()[:] = P.getDenseArray() @ g_c
+                    self.companion_mean.assemble()
                 centred_weights = (weight_mat * state[:, None]).sum(axis=0)
                 scale = np.linalg.norm(K, axis=0) + np.linalg.norm(g_c) * centred_weights
                 K = K - np.outer(g_c, centred_weights)
@@ -703,11 +779,76 @@ class PODBasis:
         PETSc.Sys.Print("Computed POD basis: {} rows (global) x {} columns".format(*self.basis.getSize()))
         return parameter_distnorm if return_distance_norms else None
 
+    # ------------------------------------------------------------------
+    # Projection onto the current basis, and its companion image
+    # ------------------------------------------------------------------
+    def coordinates(self, x):
+        """
+        (a, e_local) for a Vec `x` in the snapshot layout: a = basis^T W (x - mean),
+        the W-orthogonal projection coordinates (replicated), and e_local this
+        rank's slice of the residual x - mean - basis a. With no basis, a is empty
+        and e is x - mean. Collective (one Allreduce).
+        """
+        x_local = np.array(x.getArray(readonly=True), copy=True)
+        if self.mean is not None:
+            x_local -= self.mean.getArray(readonly=True)
+        if self.basis is None:
+            return np.zeros((0,)), x_local
+        V_local = self.basis.getDenseArray()
+        xc = x.duplicate()
+        xc.getArray()[:] = x_local
+        Wx, owns = self.snapshot_matrix._apply_W(xc)
+        a = self.comm.allreduce(V_local.T @ Wx.getArray(readonly=True), op=MPI.SUM)
+        if owns:
+            Wx.destroy()
+        xc.destroy()
+        return a, x_local - V_local @ a
+
+    def coordinates_transpose(self, a_bar, layout_vec):
+        """
+        This rank's slice of x_bar = W basis a_bar, the transpose of coordinates()'
+        a = basis^T W x (the offset does not depend on x). `layout_vec` is any Vec
+        in the snapshot layout (used as a template only).
+        """
+        y = layout_vec.duplicate()
+        if self.basis is None:
+            y.set(0.0)
+        else:
+            y.getArray()[:] = self.basis.getDenseArray() @ np.asarray(a_bar, dtype=np.float64)
+        Wy, owns = self.snapshot_matrix._apply_W(y)
+        out = np.array(Wy.getArray(readonly=True), copy=True)
+        if owns:
+            Wy.destroy()
+        y.destroy()
+        return out
+
+    def lift_companion(self, a):
+        """
+        This rank's slice of L (basis a + mean) = companion_basis a + companion_mean
+        (numpy, the companion layout). Needs companion snapshots. Local.
+        """
+        if self.companion_basis is None:
+            raise RuntimeError("lift_companion needs companion snapshots and a basis")
+        out = self.companion_basis.getDenseArray() @ np.asarray(a, dtype=np.float64)
+        if self.companion_mean is not None:
+            out = out + self.companion_mean.getArray(readonly=True)
+        return out
+
+    def lift_companion_transpose(self, y_local):
+        """companion_basis^T y (replicated), the transpose of lift_companion's linear part,
+        for this rank's slice `y_local` of a companion-layout vector. Collective."""
+        if self.companion_basis is None:
+            raise RuntimeError("lift_companion_transpose needs companion snapshots and a basis")
+        return self.comm.allreduce(self.companion_basis.getDenseArray().T @ np.asarray(y_local),
+                                   op=MPI.SUM)
+
     def destroy(self):
-        if self.basis is not None:
-            self.basis.destroy()
-            self.basis = None
+        for obj in (self.basis, self.companion_basis):
+            if obj is not None:
+                obj.destroy()
+        self.basis = self.companion_basis = None
         if self.mean is not None:
             self.mean.destroy()
             self.mean = None
+        self._destroy_companion_mean()
         self.snapshot_matrix.destroy()

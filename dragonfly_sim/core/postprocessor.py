@@ -52,6 +52,11 @@ class DG_postprocessor(csdl.CustomExplicitOperation):
     linear combinations of 6 base functionals (3 in 2D), so only 6 derivative
     evaluations would suffice regardless of the number of moments; this is not
     yet exploited.
+
+    Reuse between calls. The output forms are compiled once (_compiled_form).
+    CSDL asks for all derivatives again in the reverse pass of every
+    differentiated output; they are assembled once per forward pass and kept
+    until the next compute or flow solve (clear_derivative_cache).
     """
     ordered_callbacks = True    # as DG_windtunnel_model: collectives and the shared mesh
 
@@ -69,6 +74,9 @@ class DG_postprocessor(csdl.CustomExplicitOperation):
         # (D, L, M_<name>; not the coefficients) in compute: DG_windtunnel_model sets it to its
         # dual-corrected ROM's output corrections. Collective; the derivatives are left as they are
         self.output_correction = None
+        # _compiled_form's forms, and the derivatives of this forward pass: (key, {(of, wrt): array})
+        self._compiled_forms = {}
+        self._derivative_cache = None
         self.moment_specs = self._parse_moments(moments)
 
         # Reference quantities
@@ -154,9 +162,9 @@ class DG_postprocessor(csdl.CustomExplicitOperation):
         elif self.sim_model.dimensions == 3:
             # S_ref is equal to 0.5 times the wing planform area, calculated as
             # the wing surface projected onto the z=0 plane
+            area_form = abs(self.mesh_obj.n[2]) * self.mesh_obj.form_manager.ds(self.wall_meshtag_val)
             S_ref = 0.5 * self.mesh_obj.mesh.comm.allreduce(
-                dolfinx.fem.assemble_scalar(dolfinx.fem.form(
-                    abs(self.mesh_obj.n[2]) * self.mesh_obj.form_manager.ds(self.wall_meshtag_val))), MPI.SUM)
+                dolfinx.fem.assemble_scalar(self._compiled_form(area_form, "value", lambda: area_form)), MPI.SUM)
             PETSc.Sys.Print("Reference (planform) area: {}".format(S_ref))
             return S_ref
 
@@ -206,11 +214,25 @@ class DG_postprocessor(csdl.CustomExplicitOperation):
         p = pressure(self.sim_model.u_vec, self.sim_model.gamma)
         return p*self.mesh_obj.n
 
+    def _compiled_form(self, form, kind, build, *extra):
+        """dolfinx.fem.form(build()) for the rank-0 UFL form `form`, compiled on
+        the first call only (compiling costs far more than assembling, also
+        when the JIT cache has it). kind and extra tell apart what is built
+        from the same form. A compiled form reads the current values of its
+        coefficients and Constants and the current geometry, so only other
+        objects or another integrand need another one. Collective."""
+        key = (kind, self.sim_model._form_key(form),
+               tuple(id(integral.subdomain_data()) for integral in form.integrals())) + extra
+        if key not in self._compiled_forms:
+            # `form` is kept as well: the key has the ids of its objects, which must not be recycled
+            self._compiled_forms[key] = (form, dolfinx.fem.form(build()))
+        return self._compiled_forms[key][1]
+
     def _assemble_value_and_coefficient(self, form, normalizer):
-        raw_val = self.mesh_obj.mesh.comm.allreduce(
-            dolfinx.fem.assemble_scalar(dolfinx.fem.form(form)), MPI.SUM)
-        coeff_val = self.mesh_obj.mesh.comm.allreduce(
-            dolfinx.fem.assemble_scalar(dolfinx.fem.form((1.0/normalizer)*form)), MPI.SUM)
+        value_form = self._compiled_form(form, "value", lambda: form)
+        coeff_form = self._compiled_form(form, "coefficient", lambda: (1.0/normalizer)*form, normalizer)
+        raw_val = self.mesh_obj.mesh.comm.allreduce(dolfinx.fem.assemble_scalar(value_form), MPI.SUM)
+        coeff_val = self.mesh_obj.mesh.comm.allreduce(dolfinx.fem.assemble_scalar(coeff_form), MPI.SUM)
         return raw_val, coeff_val
 
     def _assemble_state_derivative(self, form, label):
@@ -221,8 +243,8 @@ class DG_postprocessor(csdl.CustomExplicitOperation):
             out = vec.getArray().copy()
             vec.destroy()
             return out
-        d_duvec = ufl.derivative(form, self.sim_model.u_vec)
-        d_duvec_vec = dolfinx.fem.petsc.assemble_vector(dolfinx.fem.form(d_duvec))
+        d_duvec_form = self._compiled_form(form, "state", lambda: ufl.derivative(form, self.sim_model.u_vec))
+        d_duvec_vec = dolfinx.fem.petsc.assemble_vector(d_duvec_form)
         d_duvec_vec.assemble()
 
         PETSc.Sys.Print("{} norm: {}".format(label, d_duvec_vec.norm()))
@@ -241,13 +263,14 @@ class DG_postprocessor(csdl.CustomExplicitOperation):
             dK.destroy()
             return (self.mesh_obj.dof_to_node_map.T @ d_dmesh.reshape(-1, self.mesh_obj.mesh.geometry.dim)).flatten()
 
-        spatial_coordinate = ufl.SpatialCoordinate(self.mesh_obj.mesh)
+        def build():
+            spatial_coordinate = ufl.SpatialCoordinate(self.mesh_obj.mesh)
+            args = form.arguments()
+            n = max(a.number() for a in args) if args else -1
+            dX = ufl.Argument(self.mesh_obj.coordinate_space, n + 1)
+            return ufl.derivative(form, spatial_coordinate, dX)
 
-        args = form.arguments()
-        n = max(a.number() for a in args) if args else -1
-        dX = ufl.Argument(self.mesh_obj.coordinate_space, n + 1)
-
-        a_deriv_form = dolfinx.fem.form(ufl.derivative(form, spatial_coordinate, dX))
+        a_deriv_form = self._compiled_form(form, "mesh", build)
 
         dK = dolfinx.fem.petsc.assemble_vector(a_deriv_form)
         dK.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
@@ -408,6 +431,8 @@ class DG_postprocessor(csdl.CustomExplicitOperation):
 
     def compute(self, input_vals, output_vals):
         PETSc.Sys.Print("starting compute in DG_postprocessor...")
+        # CSDL runs this before the reverse passes of every derivative evaluation
+        self.clear_derivative_cache()
 
         u_vec = input_vals['u_vec']
         alpha = input_vals['alpha'][0]
@@ -481,13 +506,66 @@ class DG_postprocessor(csdl.CustomExplicitOperation):
             self.mesh_obj.apply_node_motions(deform_array, design=shape_parameters)
         self.refresh_geometry_dependent_reference_quantities()
 
+        with_mesh = deform_array is not None
+        key = self._derivative_key(u_vec)
+        values = self._cached_derivatives(key)
+        if values is None or (with_mesh and ('L', 'mesh_deformation') not in values):
+            self.clear_derivative_cache()               # the old arrays go before the new ones are assembled
+            values = self._assemble_derivatives(u_vec, with_mesh)
+            self._derivative_cache = (key, values)
+        else:
+            PETSc.Sys.Print("DG_postprocessor: reusing the derivatives of this forward pass")
+            self._set_state(u_vec)
+        for (of, wrt), value in values.items():
+            if with_mesh or wrt != 'mesh_deformation':
+                derivatives[of, wrt] = value.copy()     # CSDL keeps and reshapes what it is given
+
+    def clear_derivative_cache(self):
+        """Forget the derivatives kept for the reverse passes of a forward pass."""
+        self._derivative_cache = None
+
+    def _derivative_key(self, u_vec):
+        # what can differ between the calls of one forward pass; everything else the derivatives depend on
+        # (flow conditions, model constants) is covered by clearing the cache at every compute and flow solve
+        constants = [self.sim_model.farfield_conditions['alpha'], self.psi_lift.value]
+        for spec in self.moment_specs:
+            constants += [spec.point.value, spec.direction.value]
+        return (np.array(u_vec, copy=True), self.mesh_obj.mesh.geometry.x.copy(),
+                np.concatenate([np.ravel(c) for c in constants]))
+
+    def _cached_derivatives(self, key):
+        """The kept derivatives if every rank's are those at key, else None. Collective."""
+        cache = self._derivative_cache
+        same = cache is not None and all(np.array_equal(a, b) for a, b in zip(cache[0], key))
+        return cache[1] if self.mesh_obj.mesh.comm.allreduce(bool(same), op=MPI.LAND) else None
+
+    def _set_state(self, u_vec):
+        # leave the model as an assembly at u_vec does
+        self.sim_model.set_u_vec(u_vec)
+        if self.sim_model.derived_fields:
+            self.sim_model.update_derived_fields()
+
+    def cached_state_gradients(self, u_vec):
+        """{output name: this rank's entries of its state derivative} for D, L and M_<name>, if
+        compute_derivatives assembled them at u_vec (at the current mesh and angle of attack) in this
+        forward pass; else None. Collective."""
+        values = self._cached_derivatives(self._derivative_key(u_vec))
+        if values is None:
+            return None
+        self._set_state(u_vec)
+        names = ["D", "L"] + ["M_" + spec.name for spec in self.moment_specs]
+        return {name: values[name, 'u_vec'][0].copy() for name in names}
+
+    def _assemble_derivatives(self, u_vec, with_mesh):
+        """{(output, input): derivative} of L, D and the moments. Collective."""
+        derivatives = {}
         # Compute all force and moment derivatives w.r.t. the nondimensional state and mesh vertex movement
         derivatives['L', 'u_vec'] = self.compute_L_deriv(u_vec)[None, :]
         derivatives['D', 'u_vec'] = self.compute_D_deriv(u_vec)[None, :]
         for spec in self.moment_specs:
             derivatives['M_' + spec.name, 'u_vec'] = self.compute_moment_deriv(u_vec, spec)[None, :]
 
-        if deform_array is not None:
+        if with_mesh:
             derivatives['L', 'mesh_deformation'] = self.compute_L_meshderiv(u_vec)[None, :]
             derivatives['D', 'mesh_deformation'] = self.compute_D_meshderiv(u_vec)[None, :]
             for spec in self.moment_specs:
@@ -505,3 +583,4 @@ class DG_postprocessor(csdl.CustomExplicitOperation):
         for spec in self.moment_specs:
             derivatives['M_' + spec.name, 'alpha'] = np.array(
                 [[self.compute_moment_alphaderiv(u_vec, spec)]], dtype=np.float64)
+        return derivatives

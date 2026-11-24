@@ -139,6 +139,7 @@ def vorticity_magnitude(grad_u, eps=1e-16):
 # Viscous flux
 # ----------------------------------------------------------------------
 def viscous_stress(grad_u, mu_eff):
+    # NOTE: the -2/3 below is a hard-coded second viscosity coefficient for 3 dimensions; technically incorrect for 2 dimensions under Stokes' hypothesis?
     d = grad_u.ufl_shape[0]
     return mu_eff * (grad_u + grad_u.T - (2.0 / 3.0) * ufl.tr(grad_u) * ufl.Identity(d))
 
@@ -157,6 +158,9 @@ def viscous_flux(U, G, gamma, n_mean, mu, mu_t, Pr, Pr_t,
     drops the conduction term, which is how the adiabatic wall imposes
     q.n = 0.
     """
+    
+    # NOTE: Below grad_T is labeled as such, but in `primitive_gradients` we actually calculate grad_(p/rho);
+    #       the notation here is awkward, but the implementation is correct.
     grad_u, grad_T, grad_phi, grad_rho = primitive_gradients(U, G, gamma, n_mean)
     d = n_mean - 2
     rho = U[0]

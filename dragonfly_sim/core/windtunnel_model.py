@@ -43,7 +43,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                  asm_overlap=None, ilu_levels=None,
                  model_class=CompressibleEulerModel, model_kwargs=None,
                  reduced_order_model=None, compute_all_adjoint_errors=False, profile_phases=False,
-                 hyper_reduction=None):
+                 hyper_reduction=None, mesh_warp_rom=False, mesh_warp_rom_options=None):
         """
         boundary_dict: the free-stream state {'rho', 'p', 'M', 'alpha'} (density,
         pressure, Mach number, angle of attack in rad). The whole outer boundary
@@ -115,8 +115,27 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         With drive='mdeim' (a frozen ROM only) there is no comparison: the MDEIM, trained the
         same way, gives the ROM's Newton loop its Jacobian, and what it built at each freeze
         is recorded in data_store.mdeim_operator_info.
+
+        mesh_warp_rom: the on/off switch of the reduced-order mesh warp (default
+        off; core/meshwarping_rom.py): IDWarp_jax projects each design's surface
+        features onto a POD basis of earlier full warps instead of running the
+        kd-tree warp, forward and reverse. Wall displacements stay exact; a design
+        whose error indicator exceeds the tolerance is warped in full and added.
+        The basis is seeded on the first warp from the shape parameterization
+        (FFDShapeParameterization.seed_wall_displacements).
+        mesh_warp_rom_options: dict with 'tol' (default 1: IDWarp_jax's rom_tol, the
+        bound on a conservative estimate of the interior motion error over the local
+        node spacing), the seeding options 'seed_scale' (1.0: seeds at the
+        design-variable bounds), 'seed_random' (10 Latin-hypercube designs on top of
+        the +-bound ones) and 'seed_one_sided' (False), and WarpROM's options for
+        the rotation part ('basis_mode' 'global' or 'local_weighted', 'rb_size',
+        'weightfunction', 'n_nonzero_weights', 'cubic_cutoff', 'centering',
+        'max_rank', 'qr_rank_tol').
         """
         super().__init__()
+
+        self.mesh_warp_rom = bool(mesh_warp_rom)
+        self.mesh_warp_rom_options = dict(mesh_warp_rom_options or {})
 
         self.asm_overlap = asm_overlap
         self.ilu_levels = ilu_levels
@@ -221,6 +240,13 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         # (sim_model.release_solver), so the two never coexist; they are
         # rebuilt when next needed. For memory-bound runs (3D RANS).
         self.release_solver_memory = False
+
+        # Leave out Python's garbage collection in a forward pass when nothing was solved
+        # (flow, ROM or adjoint) since the last one, as in the forward pass that CSDL repeats
+        # before every derivative evaluation. PETSc's cleanup and malloc_trim still run.
+        # False: collect in every pass (to compare the memory of a 3D run).
+        self.skip_idle_garbage_collection = True
+        self._work_since_collection = True
 
         # Adjoint reuse. The transposed dR/dU and the preconditioned KSP of the
         # state last linearized (condensed Jacobian), kept for the adjoint
@@ -337,8 +363,19 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         if self.shape_parameterized:
             # The JAX-based IDWarp implementation as mesh warper. err_tol is its kd-tree pruning tolerance
             # (IDWarp_jax); it is fixed when the warp is built, in the constructor, so it has to be passed here
+            rom_kwargs = {}
+            if self.mesh_warp_rom:
+                opts = dict(self.mesh_warp_rom_options)
+                tol = opts.pop('tol', 1.0)
+                seed_kw = dict(scale=opts.pop('seed_scale', 1.0), n_random=opts.pop('seed_random', 10),
+                               one_sided=opts.pop('seed_one_sided', False))
+                shape = self.shape_parameterization
+                # lazily: the design variables are declared after set_up_sim
+                rom_kwargs = dict(rom=True, rom_tol=tol, rom_options=opts,
+                                  rom_seed_fn=lambda: shape.seed_wall_displacements(**seed_kw))
             self.mesh_warper = IDWarp_jax(self.mesh, wall_meshtag_val=self.WALL_TAG,
-                                          anchor_meshtag_vals=(self.FARFIELD_TAG,), err_tol=1e-5)
+                                          anchor_meshtag_vals=(self.FARFIELD_TAG,), err_tol=1e-5,
+                                          **rom_kwargs)
 
             PETSc.Sys.Print("Initialized mesh warping object")
 
@@ -656,13 +693,21 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             self._last_written_design = design
 
         # Explicitly collect garbage and cleanup PETSc objects
-        gc.collect()
+        if self._collection_needed():
+            gc.collect()
+            self._work_since_collection = False
+        else:
+            PETSc.Sys.Print("Nothing solved since the last garbage collection: not collecting again")
+        # collective, so on every pass whatever this rank decided above
         PETSc.garbage_cleanup(self.mesh.mesh.comm)
 
         self._log_memory("after Euler PDE solve")
 
         self._record_phases("forward", self.eval_idx, phases_before)
         self.eval_idx += 1
+
+    def _collection_needed(self):
+        return self._work_since_collection or not self.skip_idle_garbage_collection
 
     @staticmethod
     def _parameter_vector(shape_parameters, alpha):
@@ -696,7 +741,10 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         compute_all_adjoint_errors is on.
         """
         # the forward solve needs the memory of the last design's adjoint operators
-        self._release_adjoint_cache()
+        collect = self._collection_needed()
+        if self._release_adjoint_cache(collect=collect) and collect:
+            self._work_since_collection = False
+        self.postprocessor.clear_derivative_cache()
         self._output_corrections = None
         self.last_solve_rom_accepted = False
         # the ROM result of this evaluation (None: no ROM solve) and the output error estimates of
@@ -727,6 +775,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         else:
             self.sim_model.interpolate_solution_vector(self.previous_solution)
             phases_before = self._phase_snapshot()
+            self._work_since_collection = True
             rom_result = rom.solve(self.sim_model, parameter_vector)
             self._record_phases("rom", self.eval_idx, phases_before)
             self._log_driving_hyper_reduction()
@@ -770,6 +819,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         converged = fom_converged and finite
         if harvest:
             # after the comparison of this design: its snapshots are out of sample there
+            self._work_since_collection = True
             if converged:
                 counts = self.hyper_reduction.flush(parameter_vector)
                 self._log_hyper_reduction_snapshots(counts)
@@ -779,6 +829,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             PETSc.Sys.Print("The snapshot of this design is already stored")
         elif converged:
             self.sim_model.set_u_vec(solution_fom)
+            self._work_since_collection = True
             rom.add_snapshot(self.sim_model, parameter_vector)
             sigma = rom.snapshot_singular_values()
             if self.mesh.mesh.comm.Get_rank() == 0 and sigma is not None:
@@ -809,6 +860,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             return
         if adjoint is None or not getattr(adjoint, "dual_corrected", False):
             return
+        self._work_since_collection = True      # dual solves
         comm = self.mesh.mesh.comm
         with _PROF.phase("rom:output_correction"):
             gradients = self._output_state_gradients(solution)
@@ -849,6 +901,9 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         pp = self.postprocessor
         pp.set_angle_of_attack(self.sim_model.farfield_conditions['alpha'])
         pp.refresh_geometry_dependent_reference_quantities()
+        cached = pp.cached_state_gradients(solution)
+        if cached is not None:
+            return {name: np.asarray(g, dtype=float) for name, g in cached.items()}
         gradients = {"D": pp.compute_D_deriv(solution), "L": pp.compute_L_deriv(solution)}
         for spec in pp.moment_specs:
             gradients["M_" + spec.name] = pp.compute_moment_deriv(solution, spec)
@@ -1059,6 +1114,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         # an incoming state that already meets the convergence criterion
         # needs no solver (SNES, KSP/PC, matrices): skip building it
         harvest = harvest_basis is not False
+        if harvest:
+            self._work_since_collection = True
         if self.sim_model.incoming_state_converged():
             residual_norm = self.sim_model.residual_vec_physical.norm()
             if harvest:
@@ -1066,6 +1123,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                 # baseline design of an optimization, solved before it started
                 self.hyper_reduction.begin_harvest(self.sim_model, self.reduced_order_model, harvest_basis)
         else:
+            self._work_since_collection = True
             self.sim_model.set_up_solver()
             harvesting = self.hyper_reduction.harvesting(self.sim_model, self.reduced_order_model, harvest_basis) \
                 if harvest else contextlib.nullcontext()
@@ -1078,7 +1136,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         eta = self.sim_model.relative_residual_norm(residual_norm)
         solution_fom = self.sim_model.u_vec.x.petsc_vec.getArray().copy()
         if self.release_solver_memory:
-            self.sim_model.release_solver()
+            self.sim_model.release_solver(collect=self._collection_needed())
 
         self._log_memory("after FOM solve, before doing anything else")
 
@@ -1107,6 +1165,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         self._adjoint_phases_before = self._phase_snapshot()
         # Here we solve the adjoint equation when calculating derivatives for optimization
         print("starting apply_inverse_jacobian in DG_windtunnel_model...")
+        self._work_since_collection = True
 
         mesh_node_motions = input_vals['mesh_node_motions'] if 'mesh_node_motions' in input_vals else None
         shape_parameters = input_vals['shape_parameters'] if 'shape_parameters' in input_vals else None
@@ -1934,10 +1993,11 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         cache = self._adjoint_cache
         return cache is not None and self._state_keys_equal(cache['key'], state_key)
 
-    def _release_adjoint_cache(self):
+    def _release_adjoint_cache(self, collect=True):
         """Free what the adjoint of the last state keeps: the transposed matrices
         and KSP, the cached jacvec operators and the derived fields' cached
-        Jacobians."""
+        Jacobians. Returns whether the freed memory was handed back
+        (_return_freed_memory; collect=False: without gc.collect)."""
         cache, self._adjoint_cache = self._adjoint_cache, None
         freed = cache is not None
         if freed:
@@ -1953,7 +2013,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             self.sim_model.release_derived_caches()
             freed = True
         if freed:
-            self.sim_model._return_freed_memory()
+            self.sim_model._return_freed_memory(collect=collect)
+        return freed
 
     def set_adjoint_options(self, cell_centre_matrix=False, cache_jacobians=False, structured_gradient=False,
                             matrix_free=False, cache_jacvec_operators=False):
@@ -1981,6 +2042,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         # Here we compute the product of the adjoint solution with d_residual
         pre_compute_jacvec_product_time = perf_counter()
         print("starting compute_jacvec_product in DG_windtunnel_model...")
+        self._work_since_collection = True
 
         mesh_node_motions = input_vals['mesh_node_motions'] if 'mesh_node_motions' in input_vals else None
         shape_parameters = input_vals['shape_parameters'] if 'shape_parameters' in input_vals else None

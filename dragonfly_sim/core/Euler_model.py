@@ -1311,14 +1311,15 @@ class CompressibleEulerModel():
                 jit_options={"cffi_extra_compile_args": ["-O3", "-march=native", "-ffast-math"]})
         return self._chain_rule
 
-    def release_solver(self):
+    def release_solver(self, collect=True):
         """
         Free the forward solver (SNES, KSP and its preconditioner), the
         Newton problem's matrices, and the cached condensed dR/dU of
         assemble_dRdu_mat. set_up_solver and assemble_dRdu_mat rebuild them
         when next needed. For memory-bound runs, e.g. a 3D RANS shape
         optimization: the forward solve's matrices and the adjoint's then
-        never coexist. Collective.
+        never coexist. collect=False: without Python's garbage collection
+        (_return_freed_memory). Collective.
         """
         if self.solver_is_set_up:
             self.solver.destroy()
@@ -1331,14 +1332,18 @@ class CompressibleEulerModel():
             self.solver = None
             self.solver_is_set_up = False
         self._release_condensed_jacobian()
-        self._return_freed_memory()
+        self._return_freed_memory(collect=collect)
 
-    def _return_freed_memory(self):
+    def _return_freed_memory(self, collect=True):
         """Collect garbage, flush petsc4py's queue of dropped parallel objects
         and hand freed heap back to the OS (glibc malloc_trim). Rebuilding the
         multi-GB 3D RANS matrices on every solve otherwise fragments the heap,
-        and the resident size creeps up ~2 GB per optimization iteration."""
-        gc.collect()
+        and the resident size creeps up ~2 GB per optimization iteration.
+        collect=False leaves out gc.collect (a scan of every Python object),
+        for a caller that has allocated nothing large since the last one; the
+        collective cleanup always runs."""
+        if collect:
+            gc.collect()
         PETSc.garbage_cleanup(self.mesh_obj.mesh.comm)
         try:
             ctypes.CDLL("libc.so.6").malloc_trim(0)

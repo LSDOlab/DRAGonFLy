@@ -212,6 +212,53 @@ class FFDShapeParameterization:
             self._wall_displacement = self.ffd.wall_displacement(self.coefficients())
         return self._wall_displacement
 
+    def seed_wall_displacements(self, scale=1.0, n_random=0, one_sided=False, rng_seed=0):
+        """Wall displacements and design vectors that seed a reduced-order mesh warp.
+
+        Returns ``(displacements, parameter_vectors)``: for every entry k of
+        ``parameter_vector()``, the design ``scale * upper_k e_k`` and (unless
+        ``one_sided``) ``scale * lower_k e_k`` (zero bounds skipped), then
+        ``n_random`` Latin-hypercube designs in ``scale`` times the bounds;
+        each with its exact (M_global, dim) wall displacement (numpy,
+        replicated -- no csdl graph is touched). Around the zero (baseline)
+        design. Their span contains every wall displacement the variables
+        produce, since the displacement is linear in them.
+
+        Only linear layers are supported (ControlPointMotions); a sectional
+        or planform layer raises NotImplementedError. Call after
+        declare_design_variables().
+        """
+        if self.dvs is None:
+            raise RuntimeError("call declare_design_variables() first")
+        columns, lower, upper = [], [], []
+        for layer in self.layers:
+            if not isinstance(layer, ControlPointMotions):
+                raise NotImplementedError(
+                    "seed_wall_displacements supports ControlPointMotions layers only, not {!r}"
+                    .format(layer.name))
+            columns.append(layer.unit_wall_displacements())
+            lower.append(np.asarray(layer.dv.lower, dtype=np.float64).ravel())
+            upper.append(np.asarray(layer.dv.upper, dtype=np.float64).ravel())
+        D = np.concatenate(columns, axis=0)          # (n, M_global, dim), per unit value
+        lower, upper = np.concatenate(lower), np.concatenate(upper)
+        n = D.shape[0]
+        assert n == self.dvs.size
+
+        params = []
+        for k in range(n):
+            for bound in ((upper[k],) if one_sided else (upper[k], lower[k])):
+                if bound != 0.0:
+                    p = np.zeros(n)
+                    p[k] = scale * bound
+                    params.append(p)
+        if n_random:
+            rng = np.random.default_rng(rng_seed)
+            strata = np.stack([rng.permutation(n_random) for _ in range(n)], axis=1)
+            u = (strata + rng.uniform(size=(n_random, n))) / n_random
+            params.extend(scale * (lower + u * (upper - lower)))
+        displacements = [np.tensordot(p, D, axes=1) for p in params]
+        return displacements, params
+
     def outputs(self):
         """Constraint quantities of the layers: ``{layer.name: {...}}`` for the
         layers that have any (e.g. ``outputs()['wing']['area']``)."""
@@ -273,6 +320,22 @@ class ControlPointMotions(ShapeLayer):
     def additive(self, coefficients):
         return self.parameterization.ffd.apply_cp_motions(coefficients, self.variable,
                                                           self.coord_idxs)
+
+    def unit_wall_displacements(self):
+        """(n_entries, M_global, dim): the exact wall displacement per unit value
+        of each entry of this layer's variable (C order, as the variable is
+        flattened), from the linear FFD map -- numpy, no csdl graph."""
+        ffd = self.parameterization.ffd
+        B = ffd.block.space.compute_basis_matrix(ffd.wall_parametric_coordinates)
+        B = B.toarray() if sps.issparse(B) else np.asarray(B)
+        n_cp, n_opt = int(np.prod(ffd.shape)), len(self.coord_idxs)
+        if B.shape != (ffd.M_global, n_cp):
+            raise RuntimeError("unexpected FFD basis matrix shape {}".format(B.shape))
+        out = np.zeros((n_cp * n_opt, ffd.M_global, ffd.dim))
+        for i in range(n_cp):
+            for m, d in enumerate(self.coord_idxs):
+                out[i * n_opt + m, :, int(d)] = B[:, i]
+        return out
 
     def describe(self):
         axis_names = ('x', 'y', 'z')

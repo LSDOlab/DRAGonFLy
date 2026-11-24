@@ -29,6 +29,7 @@ from idwarp_jax.warp import compute_idwarp_reference_length
 import csdl_alpha as csdl
 
 from dragonfly_sim.utils.solver_profiling import PROFILER as _PROF
+from dragonfly_sim.core.meshwarping_rom import SurfaceFeatures, WarpROM, warp_rom_node_data
 # ordered_callbacks needs csdl_alpha with ordered custom-operation callbacks (branch
 # mpi_callback_issue); older versions ignore it, and MPI runs give wrong gradients.
 assert hasattr(csdl.CustomExplicitOperation, "ordered_callbacks"), \
@@ -160,6 +161,28 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         Everything else (``zeroCornerRotations``, ``cornerAngle``,
         ``useRotations``, ``rotation_eps``, ``bucket_size``, ``route_cache``,
         ...) is the package's default.
+    rom : turn on the reduced-order warp (core/meshwarping_rom.py; off by
+        default). The warp is exactly linear in its surface features, so every
+        full warp is a snapshot pair and a new design is warped by projecting
+        its features onto the snapshot POD basis: no kd-tree pass, forward or
+        reverse. Wall and anchor rows are exact either way (``_assemble_motions``).
+        A design whose indicator exceeds ``rom_tol`` is warped in full and
+        added to the basis, after which the reduced warp reproduces it. The
+        ROM is inactive (full warp and VJP) until it holds a snapshot.
+    rom_tol : limit on the indicator eta (meshwarping_rom), an estimate (not a
+        proven bound) of the largest interior motion error as a fraction of the
+        local node spacing. On the OAT15A RANS mesh the true error was
+        0.0002-0.05 eta (examples/ONERA-OAT15A/warp_rom_study.py), so the default
+        1 was calibrated to keep it within a few percent of the local spacing --
+        the size of the error err_tol's pruning already makes.
+    rom_options : dict forwarded to ``WarpROM``: ``basis_mode`` ('global' or
+        'local_weighted'), ``rb_size``, ``weightfunction``,
+        ``n_nonzero_weights``, ``cubic_cutoff``, ``centering``, ``max_rank``,
+        ``qr_rank_tol``.
+    rom_seed_fn : optional callable returning ``(wall_displacements,
+        parameter_vectors)`` (lists of (M_global, dim) arrays and design
+        vectors), the initial snapshots; called on the first ``compute``, on
+        every rank (e.g. FFDShapeParameterization.seed_wall_displacements).
     """
     ordered_callbacks = True    # MPI collectives in compute and compute_jacvec_product
 
@@ -172,6 +195,10 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         LdefFact: float = 1.0,
         err_tol: float = 1.0e-6,
         reuse_tol: float = 1.0e-12,
+        rom: bool = False,
+        rom_tol: float = 1.0,
+        rom_options: dict = None,
+        rom_seed_fn=None,
         **idwarp_kwargs,
     ):
         super().__init__()
@@ -221,6 +248,18 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
 
         self._build_global_surface_topology()
         self._build_warper()
+
+        self.rom_enabled = bool(rom)
+        self.rom = None
+        self.rom_tol = float(rom_tol)
+        self._rom_seed_fn = rom_seed_fn
+        self._rom_seeded = False
+        self.rom_stats = dict(seed_warps=0, u_warps=0, full_forward=0, rom_forward=0, enrichments=0,
+                              full_reverse=0, rom_reverse=0, reused=0, max_eta=0.0,
+                              t_full_forward=0.0, t_rom_forward=0.0, t_full_reverse=0.0,
+                              t_rom_reverse=0.0, t_seed=0.0)
+        if self.rom_enabled:
+            self._build_rom(dict(rom_options or {}))
 
         PETSc.Sys.syncPrint(
             "[IDWarp_jax] rank {}: N_local={}, M_local={}, anchor_local={}, "
@@ -410,6 +449,7 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         ldef0_wall = float(compute_idwarp_reference_length(self._Xs0[wall_rows]))
         ldef0_surface = float(compute_idwarp_reference_length(self._Xs0))
         ldef_fact = self.LdefFact * ldef0_wall / ldef0_surface
+        self._pkg_ldef_fact = ldef_fact
 
         # Pinned by the package to y = 0, so pinned here too (see _project).
         tol = self._idwarp_kwargs["symmetry_tolerance"]
@@ -454,6 +494,124 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
                 comm.allreduce(routes_gib, op=MPI.MAX),
                 comm.allreduce(cache_gib, op=MPI.MAX),
                 comm.allreduce(perf_counter() - t0, op=MPI.MAX)))
+
+    def _build_rom(self, rom_options):
+        """The surface-feature map, the indicator data, the rotation-free warper and an
+        empty WarpROM (meshwarping_rom).
+
+        The feature map takes this warper's own settings, so it reproduces the
+        package's (M, b). With rotations, a second kd-tree warper over the same
+        volume points without rotations gives the displacement part A_u u of the
+        warp. Every jit is compiled here rather than inside a csdl callback (see
+        _build_warper).
+        """
+        t0 = perf_counter()
+        comm = self.mesh.mesh.comm
+        kw = self._idwarp_kwargs
+        rotations = bool(kw.get("useRotations", True))
+        node_data = warp_rom_node_data(self.mesh, self._interior_local_idx, self.wall.coords)
+        self.rom_h_min = node_data[2]
+        self._features = SurfaceFeatures(
+            self._mesh_dict, useRotations=rotations,
+            zeroCornerRotations=kw.get("zeroCornerRotations", True),
+            cornerAngle=kw.get("cornerAngle", 30.0), normal_eps=kw["normal_eps"],
+            rotation_eps=kw.get("rotation_eps", 1.0e-6), symmetry_tolerance=kw["symmetry_tolerance"])
+        z0 = self._features(self._Xs0)
+        self._features.vjp(self._Xs0, np.zeros_like(z0))
+        self._warp_u = None
+        if rotations:
+            u_kwargs = dict(kw)
+            u_kwargs["useRotations"] = False
+            self._warp_u, _, _ = build_volume_pts_func(
+                self._mesh_dict, self._Xv0, jax.devices("cpu")[0], return_aux=True,
+                LdefFact=self._pkg_ldef_fact, err_tol=self.err_tol, **u_kwargs)
+            self._warp_u(self._Xs0, _NO_PITCH)
+        # a displacement residual below this (absolute) counts as in the span
+        self.rom_u_tol = 1.0e-6 * self.rom_h_min
+        self.rom = WarpROM(comm, self._n_surface_rows, self._n_interior, self.dimensions, node_data,
+                           rotations=rotations, **rom_options)
+        PETSc.Sys.Print(
+            "[IDWarp_jax] reduced-order warp on: smallest interior node spacing {:.3e}, rom_tol = {:.2e}, "
+            "rotations {}, options {}, setup {:.2f} s".format(
+                self.rom_h_min, self.rom_tol, rotations, rom_options,
+                comm.allreduce(perf_counter() - t0, op=MPI.MAX)))
+
+    def _surface_rows(self, wall):
+        """Deformed surface rows for a (projected) (M_global, dim) wall motion."""
+        return self._Xs0 + self._expand(wall)
+
+    def _full_interior(self, Xs):
+        """Full kd-tree warp of surface rows Xs: (n_vol, 3) interior displacements."""
+        with _PROF.phase("mesh:warp"):
+            return self._warp(Xs, _NO_PITCH) - self._Xv0
+
+    def _interior_rows(self, interior_3d):
+        """(n_interior, dim) physical columns of the warper's 3D interior output."""
+        return interior_3d[:self._n_interior][:, self._cols]
+
+    def _add_rom_snapshot(self, Xs, z, p):
+        """Full warp of Xs, added to the ROM; returns the (n_vol, 3) interior motion.
+
+        With rotations, the full warp is split into its displacement part A_u u --
+        from the displacement snapshots when u is in their span, else from a
+        rotation-free warp, which then becomes one -- and the rotation part.
+        """
+        interior_3d = self._full_interior(Xs)
+        v_full = self._interior_rows(interior_3d)
+        rom = self.rom
+        if rom.m is None:
+            rom.add_displacement_snapshot(z, v_full, p)
+            return interior_3d
+        v_u, du = rom.displacement_part(z, p)
+        if rom.u.n_snapshots == 0 or du > self.rom_u_tol:
+            with _PROF.phase("mesh:warp"):
+                v_u = self._interior_rows(self._warp_u(Xs, _NO_PITCH) - self._Xv0)
+            rom.add_displacement_snapshot(z, v_u, p)
+            self.rom_stats["u_warps"] += 1
+        rom.add_rotation_snapshot(z, v_full - v_u, p)
+        return interior_3d
+
+    def seed_rom(self, wall_displacements, parameter_vectors):
+        """Full warps of the given wall displacements, added as ROM snapshots.
+
+        ``wall_displacements``: (M_global, dim) arrays (replicated);
+        ``parameter_vectors``: the design vectors they belong to (the local
+        weighting's distances are measured between those). Collective.
+        """
+        if self.rom is None:
+            raise RuntimeError("seed_rom needs rom=True")
+        t0 = perf_counter()
+        for disp, p in zip(wall_displacements, parameter_vectors):
+            Xs = self._surface_rows(self._project(np.asarray(disp, dtype=np.float64)))
+            self._add_rom_snapshot(Xs, self._features(Xs), p)
+            self.rom_stats["seed_warps"] += 1
+        self._rom_seeded = True
+        dt = perf_counter() - t0
+        self.rom_stats["t_seed"] += dt
+        PETSc.Sys.Print("[IDWarp_jax] ROM seeded with {} full warps ({} rotation-free): {} snapshots, rank {} "
+                        "(displacement rank {}), {:.2f} s".format(
+                            len(wall_displacements), self.rom_stats["u_warps"], self.rom.n_snapshots, self.rom.rank,
+                            self.rom.u_rank, dt))
+
+    def _rom_active(self):
+        """Seed lazily (collective), then: does the ROM hold a snapshot?"""
+        if not self.rom_enabled:
+            return False
+        if not self._rom_seeded and self._rom_seed_fn is not None:
+            self.seed_rom(*self._rom_seed_fn())
+        return self.rom.n_snapshots > 0
+
+    def rom_summary(self):
+        """One line of warp counts and times (forward/reverse, full/reduced)."""
+        st = self.rom_stats
+        return ("[IDWarp_jax] warp summary: seeds {} + {} rotation-free ({:.1f} s); forward full {} ({:.1f} s) / "
+                "reduced {} ({:.1f} s), {} enrichments, {} reused; reverse full {} ({:.1f} s) / reduced {} ({:.1f} s); "
+                "max eta {:.3e}; ROM snapshots {}, rank {}".format(
+                    st["seed_warps"], st["u_warps"], st["t_seed"], st["full_forward"], st["t_full_forward"],
+                    st["rom_forward"], st["t_rom_forward"], st["enrichments"], st["reused"],
+                    st["full_reverse"], st["t_full_reverse"], st["rom_reverse"], st["t_rom_reverse"],
+                    st["max_eta"], self.rom.n_snapshots if self.rom is not None else 0,
+                    self.rom.rank if self.rom is not None else 0))
 
     # ==================================================================
     # array plumbing between the CSDL variables and the idwarp_jax arrays
@@ -574,6 +732,7 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
                 and bool(np.all(np.abs(bdry_motions - last) <= self.reuse_tol)))
         if self.mesh.mesh.comm.allreduce(same, op=MPI.MIN):
             output_vals["mesh_node_motions"] = self._last_motions.copy()
+            self.rom_stats["reused"] += 1
             PETSc.Sys.Print("[IDWarp_jax] forward warp: wall displacement within {:.0e} of the last "
                             "warp's, reusing it ({:.2f} s)".format(self.reuse_tol, perf_counter() - t0))
             return
@@ -582,17 +741,51 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         # unknown until the new warp is complete
         self._last_bdry_motions = self._last_motions = None
 
-        with _PROF.phase("mesh:warp"):
-            wall = self._project(bdry_motions)
-            Xv = self._warp(self._Xs0 + self._expand(wall), _NO_PITCH)
-            motions = self._assemble_motions(wall, Xv - self._Xv0)
+        wall = self._project(bdry_motions)
+        rom_active = self._rom_active()
+        t0 = perf_counter()         # the seeding (first warp) has its own time, t_seed
+        if rom_active:
+            p = np.asarray(input_vals["shape_parameters"], dtype=np.float64).ravel()
+            Xs = self._surface_rows(wall)
+            with _PROF.phase("mesh:warp_rom"):
+                z = self._features(Xs)
+                v, eta = self.rom.forward(z, p)
+            path = "reduced"
+            if eta > self.rom_tol:
+                # outside the basis: warp in full, use that, and add it as a snapshot. The
+                # reduced warp then reproduces this design (to round-off, unless rb_size
+                # truncates the basis), so the reduced VJP is that of the value returned
+                interior_3d = self._add_rom_snapshot(Xs, z, p)
+                self.rom_stats["enrichments"] += 1
+                path = "full + enrichment (eta {:.3e} > {:.1e})".format(eta, self.rom_tol)
+                eta = 0.0
+            else:
+                interior_3d = np.zeros_like(self._Xv0)
+                interior_3d[:self._n_interior][:, self._cols] = v
+            motions = self._assemble_motions(wall, interior_3d)
+            self.rom_stats["max_eta"] = max(self.rom_stats["max_eta"], eta)
+            dt = perf_counter() - t0
+            if path == "reduced":
+                self.rom_stats["rom_forward"] += 1
+                self.rom_stats["t_rom_forward"] += dt
+            else:
+                self.rom_stats["full_forward"] += 1
+                self.rom_stats["t_full_forward"] += dt
+        else:
+            path = "full"
+            Xv_motion = self._full_interior(self._Xs0 + self._expand(wall))
+            motions = self._assemble_motions(wall, Xv_motion)
+            self.rom_stats["full_forward"] += 1
+            self.rom_stats["t_full_forward"] += perf_counter() - t0
+            eta = None
         output_vals["mesh_node_motions"] = motions
         self._last_bdry_motions = bdry_motions.copy()
         self._last_motions = motions.copy()
 
         local_max = float(np.abs(motions).max()) if motions.size else 0.0
         PETSc.Sys.Print(
-            "[IDWarp_jax] forward warp: max |motion| = {:.6e}, {:.2f} s".format(
+            "[IDWarp_jax] forward warp{}: max |motion| = {:.6e}, {:.2f} s".format(
+                "" if eta is None else " ({}, eta = {:.3e})".format(path, eta),
                 self.mesh.mesh.comm.allreduce(local_max, op=MPI.MAX), perf_counter() - t0))
         self._log_memory("after compute")
 
@@ -614,10 +807,19 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
                 "mesh_node_motions",
                 np.zeros((self.N_local, self.dimensions), dtype=np.float64))
 
-            seed = np.zeros_like(self._Xv0)
-            seed[:self._n_interior][:, self._cols] = d_out[self._interior_local_idx]
-            with _PROF.phase("mesh:warp_vjp"):
-                d_Xs, _ = self._warp_vjp(Xs, _NO_PITCH, seed)
+            use_rom = self._rom_active()
+            if use_rom:
+                # the transpose of the reduced warp: interior cotangent -> feature
+                # cotangent (this rank's feature rows) -> surface rows
+                p = np.asarray(input_vals["shape_parameters"], dtype=np.float64).ravel()
+                with _PROF.phase("mesh:warp_rom_vjp"):
+                    g_z = self.rom.reverse(d_out[self._interior_local_idx], p)
+                    d_Xs = self._features.vjp(Xs, g_z)
+            else:
+                seed = np.zeros_like(self._Xv0)
+                seed[:self._n_interior][:, self._cols] = d_out[self._interior_local_idx]
+                with _PROF.phase("mesh:warp_vjp"):
+                    d_Xs, _ = self._warp_vjp(Xs, _NO_PITCH, seed)
 
             # Identity block: the owned wall rows of the output are the wall
             # motions themselves.
@@ -639,9 +841,13 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
             self.mesh.mesh.comm.Allreduce(grad, grad_combined, op=MPI.SUM)
             d_inputs["bdry_motions"] = grad_combined
 
+            dt = perf_counter() - t0
+            key = "rom_reverse" if use_rom else "full_reverse"
+            self.rom_stats[key] += 1
+            self.rom_stats["t_" + key] += dt
             PETSc.Sys.Print(
-                "[IDWarp_jax] reverse: |grad| = {:.6e}, {:.2f} s".format(
-                    float(np.linalg.norm(grad_combined)), perf_counter() - t0))
+                "[IDWarp_jax] reverse{}: |grad| = {:.6e}, {:.2f} s".format(
+                    " (reduced)" if use_rom else "", float(np.linalg.norm(grad_combined)), dt))
 
         else:
             raise ValueError("Reverse mode required")

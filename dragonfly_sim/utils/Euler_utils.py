@@ -1,7 +1,5 @@
 import ufl
 
-# TODO: Return the velocity components all in one tuple, so that only the length of that tuple changes
-
 def primitives(U):
     dim = U.ufl_shape[0] - 2
     rho = U[0]
@@ -10,6 +8,7 @@ def primitives(U):
     return rho, u, E
 
 def pressure(U, gamma):
+    # NOTE: What is written as `E` below is actually `rho*E`
     rho, u, E = primitives(U)
     return (gamma - 1.0) * (E - 0.5 * rho * ufl.dot(u, u))
 

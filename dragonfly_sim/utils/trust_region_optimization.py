@@ -24,7 +24,7 @@ With fewer ROM snapshots than the ROM needs (the first iteration) the model is t
 model at the center (a linear program in the box); with model='fom' it is the full-order model itself
 (no correction; the subproblem's evaluations are all full-order), the trust region then only
 globalizing SLSQP, as a reference for the cost of the iteration (the windtunnel model then needs no
-ROM).
+ROM). The subproblem has then solved x_t already, and the trial's evaluation resumes from that solution.
 """
 import contextlib
 
@@ -100,6 +100,8 @@ class TrustRegionModelManagement:
         # the final center's full-order values: dict(f, c, g, J) (scaled)
         self.center = None
         self.reason = None
+        # model='fom': the subproblem's converged solution at the trial point it returned
+        self._trial_solution = None
 
     # -- evaluations ---------------------------------------------------------------------------
     def merit(self, f, c):
@@ -120,6 +122,14 @@ class TrustRegionModelManagement:
             out['J'] = np.array(p.j_s, dtype=float).reshape(out['c'].size, -1) if out['c'].size else \
                 np.zeros((0, out['g'].size))
         return out
+
+    def _full_order_failed(self):
+        """Whether the last full-order solve failed (not converged, or an invalid mesh): its outputs are the
+        windtunnel's 'high drag' placeholders, not the full-order model's."""
+        wt = self.windtunnel
+        mesh_valid = getattr(getattr(wt, 'mesh', None), 'is_valid', True)
+        converged = getattr(getattr(wt, 'sim_model', None), 'last_solve_converged', True)
+        return not (mesh_valid and converged)
 
     def _count(self, x):
         """After a real model evaluation at x: count it if the full-order model solved a new design."""
@@ -177,6 +187,7 @@ class TrustRegionModelManagement:
         if center.get('solution') is not None:
             self.windtunnel.previous_solution = center['solution']
         kind, correction = self._model_kind(center, x_k)
+        self._trial_solution = None
         counts = dict(evals=0, full_order=0)
         cache = {}
 
@@ -196,10 +207,17 @@ class TrustRegionModelManagement:
                     p.check_if_warm_and_compute_derivatives(x)
                 else:
                     p.check_if_warm_and_run_model(x)
-            if p.model_evals > evals:
+            evaluated = p.model_evals > evals
+            if evaluated:
                 counts['evals'] += 1
                 counts['full_order'] += self._count(x)
             out = self._values(derivatives)
+            if kind == 'fom':
+                solution = None if hit is None else hit.get('solution')
+                if evaluated and not self._full_order_failed():
+                    solution = getattr(self.windtunnel, 'previous_solution', None)
+                    solution = None if solution is None else np.array(solution, copy=True)
+                out['solution'] = solution
             if correction is not None:
                 s = x - x_k
                 out['f'] += correction['f0'] + correction['g'] @ s
@@ -234,9 +252,11 @@ class TrustRegionModelManagement:
             phi_best, _, best = min(merits, default=(np.inf, 0, None), key=lambda t: t[:2])
             if best is None or not phi_best < phi_k:
                 return x_k.copy(), np.nan, kind, counts['evals'], counts['full_order'], message
+            self._trial_solution = best.get('solution')
             return best['x'], phi_best, kind, counts['evals'], counts['full_order'], message
         x_t = np.clip(np.asarray(result.x, dtype=float), [b[0] for b in bounds], [b[1] for b in bounds])
         m_t = model(x_t, False)
+        self._trial_solution = m_t.get('solution')
         return x_t, self.merit(m_t['f'], m_t['c']), kind, counts['evals'], counts['full_order'], str(result.message)
 
     def _model_kind(self, center, x_k):
@@ -306,9 +326,13 @@ class TrustRegionModelManagement:
                 self.reason = "converged"
                 break
             # the trial's full-order solve starts from the center's solution too: the subproblem's last ROM
-            # solution, accepted at any residual, can be far off, and the solve may not recover from it
-            if center.get('solution') is not None:
-                self.windtunnel.previous_solution = center['solution']
+            # solution, accepted at any residual, can be far off, and the solve may not recover from it. A
+            # full-order subproblem has solved x_t itself: from that solution the trial needs no solve, and
+            # rho compares that solve with itself rather than with a second one (which differs by the solver
+            # tolerance, enough to fail the last, smallest steps)
+            start = self._trial_solution if self._trial_solution is not None else center.get('solution')
+            if start is not None:
+                self.windtunnel.previous_solution = start
             trial = self._evaluate(x_t, 0.0, derivatives=False)
             phi_t = self.merit(trial['f'], trial['c'])
             ared = phi_k - phi_t
