@@ -383,6 +383,79 @@ class DG_postprocessor(csdl.CustomExplicitOperation):
             out["D_friction"], out["c_d_friction"] = self._assemble_value_and_coefficient(form, self.C_infty)
         return out
 
+    def component_forces(self, groups, facet_tags=None, u_dof_vec=None, alpha=None):
+        """
+        Lift and drag of parts of the wall, e.g. the wing, tail and fuselage of
+        an aircraft, from the mesh's own boundary facet tags. Monitoring only:
+        not part of the CSDL graph, no derivatives.
+
+        groups: {component name: tag value or name, or a sequence of them},
+        names resolved through mesh.facet_tag_names. facet_tags: the dolfinx
+        MeshTags of the facets (default: mesh.facet_tags, as load_dolfinx_mesh
+        stores them). The tags should lie on the wall: a facet of another
+        boundary has no wall force density. u_dof_vec, alpha: as
+        forces_and_coefficients. Collective.
+
+        Returns {name: dict(L, D, c_l, c_d[, D_friction, c_d_friction], area)}
+        in the solver's nondimensional units (multiply forces by
+        self.force_scale for dimensional values), and under "sum" the totals
+        over all groups (equal to the whole-wall forces when the groups
+        partition the wall). area is the wetted area of the group.
+        """
+        msh = self.mesh_obj.mesh
+        facet_tags = facet_tags if facet_tags is not None else getattr(msh, "facet_tags", None)
+        if facet_tags is None:
+            raise ValueError("component_forces needs facet tags: the mesh has none")
+        names = getattr(msh, "facet_tag_names", None) or {}
+
+        def values_of(name, tags):
+            tags = [tags] if isinstance(tags, (int, np.integer, str)) else list(tags)
+            out = []
+            for t in tags:
+                if isinstance(t, str):
+                    if t not in names:
+                        raise ValueError("component '{}': no boundary tag named '{}' (named tags: "
+                                         "{})".format(name, t, sorted(names)))
+                    t = names[t]
+                out.append(int(t))
+            if not out:
+                raise ValueError("component '{}' has no tags".format(name))
+            return tuple(out)
+
+        group_values = {name: values_of(name, tags) for name, tags in groups.items()}
+        if "sum" in group_values:
+            raise ValueError("'sum' is reserved for the totals")
+
+        if u_dof_vec is None:
+            u_dof_vec = self.sim_model.u_vec.x.petsc_vec.getArray().copy()
+        if alpha is not None:
+            self.set_angle_of_attack(alpha)
+        ds = ufl.Measure("ds", domain=msh, subdomain_data=facet_tags)
+        f = self._pressure_force_vector(u_dof_vec)
+        t = None
+        if getattr(self.sim_model, "wall_traction", None) is not None:
+            t = self.sim_model.wall_traction(self.sim_model.u_vec, self.mesh_obj.n)
+
+        out = {}
+        total = {}
+        for name, values in group_values.items():
+            meas = ds(values)
+            res = {}
+            res["L"], res["c_l"] = self._assemble_value_and_coefficient(
+                ufl.dot(self.psi_lift, f) * meas, self.C_infty)
+            res["D"], res["c_d"] = self._assemble_value_and_coefficient(
+                ufl.dot(self.psi_drag, f) * meas, self.C_infty)
+            if t is not None:
+                res["D_friction"], res["c_d_friction"] = self._assemble_value_and_coefficient(
+                    ufl.dot(self.psi_drag, t) * meas, self.C_infty)
+            res["area"] = msh.comm.allreduce(
+                dolfinx.fem.assemble_scalar(dolfinx.fem.form(1.0 * meas)), MPI.SUM)
+            for k, v in res.items():
+                total[k] = total.get(k, 0.0) + v
+            out[name] = res
+        out["sum"] = total
+        return out
+
     def evaluate(self, u_vec, mesh_deformation=None, alpha=None, shape_param_inputs=None):
         """Forces and coefficients of the state u_vec. mesh_deformation is the
         volume mesh motion of a shape optimization; leave it out (None) for a

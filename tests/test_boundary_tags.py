@@ -251,3 +251,52 @@ def test_cgns_style_edge_tags_land_on_the_right_facets():
     np.testing.assert_allclose(mesh.bdry_midpoints[mesh.inner_bdry_facet_mask][:, 1], 0.0, atol=1e-12)
     total = comm.allreduce(int(np.sum(~mesh.inner_bdry_facet_mask)), MPI.SUM)
     assert total >= 3 * n
+
+
+def split_wall_square(n=8):
+    """tagged_square with the bottom wall in two tags: x < 0.5 ('front', 1) and x > 0.5 ('back', 4)."""
+    msh = tagged_square(n)
+    tags = msh.facet_tags
+    mid = dolfinx.mesh.compute_midpoints(msh, 1, tags.indices)
+    values = tags.values.copy()
+    values[(values == BOTTOM) & (mid[:, 0] > 0.5)] = 4
+    new = dolfinx.mesh.meshtags(msh, 1, tags.indices, values)
+    return attach_facet_tags(msh, new, {"front": BOTTOM, "back": 4, "farfield": SIDES, "sym": TOP})
+
+
+@pytest.mark.parametrize("viscous", [False, True])
+def test_component_forces_add_up_to_the_wall_forces(in_tmp_dir, viscous):  # noqa: F811
+    kw = {}
+    if viscous:
+        from dragonfly_sim.core.RANS_model import CompressibleRANSModel
+        kw = dict(model_class=CompressibleRANSModel, model_kwargs={'Re': 1e3})
+    wt = make_windtunnel(split_wall_square(), wall_tags=["front", "back"], **kw)
+    if viscous:
+        wt.max_newton_iterations = 400
+    u, ok, forces = wt.solve_forward()
+    assert ok
+    parts = wt.postprocessor.component_forces({"front": "front", "rear": [4]}, u_dof_vec=u)
+    keys = ("L", "D", "c_l", "c_d") + (("D_friction", "c_d_friction") if viscous else ())
+    for key in keys:
+        assert parts["sum"][key] == pytest.approx(forces[key], rel=1e-10, abs=1e-13)
+        assert parts["front"][key] + parts["rear"][key] == pytest.approx(parts["sum"][key], rel=1e-12,
+                                                                         abs=1e-14)
+    assert parts["front"]["area"] == pytest.approx(0.5, rel=1e-12)
+    assert parts["sum"]["area"] == pytest.approx(1.0, rel=1e-12)
+    # the two halves carry different loads (leading vs trailing part of the plate)
+    assert parts["front"]["D"] != pytest.approx(parts["rear"]["D"], rel=1e-3)
+    with pytest.raises(ValueError, match="no boundary tag named"):
+        wt.postprocessor.component_forces({"x": "nope"})
+
+
+def test_postprocessor_kwargs_reach_the_internal_postprocessor(in_tmp_dir):  # noqa: F811
+    wt = make_windtunnel(tagged_square(6), wall_tags=BOTTOM,
+                         postprocessor_kwargs={'ref_area_dim': 2.0, 'p_inf_dim': 5e4})
+    _, ok, forces = wt.solve_forward()
+    assert ok
+    assert wt.postprocessor.ref_area_dim == 2.0 and wt.postprocessor.p_inf_dim == 5e4
+    ref = make_windtunnel(tagged_square(6), wall_tags=BOTTOM)
+    _, _, forces_ref = ref.solve_forward()
+    # 2D default S_ref is 1: the coefficients halve with S_ref = 2, the forces stay
+    assert forces["c_l"] == pytest.approx(forces_ref["c_l"] / 2.0, rel=1e-10)
+    assert forces["L"] == pytest.approx(forces_ref["L"], rel=1e-10)

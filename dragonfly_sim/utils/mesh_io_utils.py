@@ -7,7 +7,10 @@ with PyVista (VTK's CGNS reader), keeps one span plane of every block as
 quadrilaterals, merges the nodes the blocks share, and finds the wall and far
 field edges from the CGNS boundary condition families. read_cgns_volume reads
 a 3D grid (e.g. the Simple Transonic Wing's wing_vol_L*.cgns) into one
-hexahedral mesh the same way. cgns_to_dolfinx_mesh turns either into a
+hexahedral mesh the same way. read_cgns_unstructured reads an unstructured
+mixed-element zone (tetrahedra, pyramids, prisms, hexahedra) and splits every
+cell into tetrahedra, conforming and without new nodes (split_cells_to_tets),
+with its BC patches. cgns_to_dolfinx_mesh turns any of them into a
 distributed dolfinx mesh in memory: no intermediate file.
 
 Boundary tags: load_dolfinx_mesh also reads the boundary facet tags a mesh
@@ -335,6 +338,601 @@ def read_cgns_volume(cgns_path, interface_rel_tol=1e-10):
                 n_blocks=len(blocks))
 
 
+# ----------------------------------------------------------------------
+# Unstructured (mixed-element) CGNS -> conforming tetrahedra
+# ----------------------------------------------------------------------
+# CGNS ElementType_t codes and node counts of the linear elements read here
+CGNS_TRI_3, CGNS_QUAD_4 = 5, 7
+CGNS_TETRA_4, CGNS_PYRA_5, CGNS_PENTA_6, CGNS_HEXA_8 = 10, 12, 14, 17
+CGNS_MIXED = 20
+_CGNS_NODES = {CGNS_TRI_3: 3, CGNS_QUAD_4: 4, CGNS_TETRA_4: 4, CGNS_PYRA_5: 5, CGNS_PENTA_6: 6,
+               CGNS_HEXA_8: 8}
+_CGNS_NAMES = {CGNS_TRI_3: "TRI_3", CGNS_QUAD_4: "QUAD_4", CGNS_TETRA_4: "TETRA_4",
+               CGNS_PYRA_5: "PYRA_5", CGNS_PENTA_6: "PENTA_6", CGNS_HEXA_8: "HEXA_8"}
+_CGNS_VOLUME_TYPES = (CGNS_TETRA_4, CGNS_PYRA_5, CGNS_PENTA_6, CGNS_HEXA_8)
+_CGNS_SURFACE_TYPES = (CGNS_TRI_3, CGNS_QUAD_4)
+
+# The faces of the CGNS volume elements in their local node numbering, each
+# counter-clockwise seen from outside a right-handed cell (CGNS SIDS ordering:
+# HEXA_8 bottom 0-3 / top 4-7, PENTA_6 triangle 0-2 / 3-5, PYRA_5 base 0-3 and
+# apex 4, TETRA_4 base 0-2 and apex 3).
+_CGNS_CELL_FACES = {
+    CGNS_HEXA_8: ((0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)),
+    CGNS_PENTA_6: ((0, 2, 1), (3, 4, 5), (0, 1, 4, 3), (1, 2, 5, 4), (2, 0, 3, 5)),
+    CGNS_PYRA_5: ((0, 3, 2, 1), (0, 1, 4), (1, 2, 4), (2, 3, 4), (3, 0, 4)),
+}
+_TETRA_FACES = ((0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3))
+
+
+def _cgns_string(node):
+    """The character data of a CGNS node (an HDF5 group with a ' data' set)."""
+    return bytes(np.asarray(node[" data"][()]).astype(np.uint8).ravel()).decode().strip()
+
+
+def _cgns_children(group, label):
+    """(name, group) of the children of an HDF5 CGNS group with the given CGNS label."""
+    out = []
+    for name, child in group.items():
+        lab = child.attrs.get("label")
+        if lab is not None and (lab.decode() if isinstance(lab, bytes) else str(lab)) == label:
+            out.append((name, child))
+    return out
+
+
+def _cgns_unstructured_zones(cgns_path):
+    """Names ('base/zone') of the unstructured zones of an HDF5 CGNS file; [] if
+    the file is not HDF5 or h5py is missing (then it is read as structured)."""
+    try:
+        import h5py
+    except ImportError:
+        return []
+    try:
+        f = h5py.File(cgns_path, "r")
+    except OSError:
+        return []
+    zones = []
+    with f:
+        for base_name, base in _cgns_children(f, "CGNSBase_t"):
+            for zone_name, zone in _cgns_children(base, "Zone_t"):
+                if "ZoneType" in zone and _cgns_string(zone["ZoneType"]) == "Unstructured":
+                    zones.append("{}/{}".format(base_name, zone_name))
+    return zones
+
+
+def triangulate_quads(quads):
+    """
+    Two triangles per quadrilateral (n, 4), split along the diagonal through
+    its lowest node index: the rule that makes the split of a face shared by
+    two cells the same from both sides. Each triangle keeps the quad's
+    orientation. Returns (2n, 3).
+    """
+    quads = np.asarray(quads, dtype=np.int64).reshape(-1, 4)
+    even = (np.argmin(quads, axis=1) % 2 == 0)[:, None]
+    # min at node 0 or 2: diagonal 0-2; at node 1 or 3: diagonal 1-3
+    t1 = np.where(even, quads[:, [0, 1, 2]], quads[:, [1, 2, 3]])
+    t2 = np.where(even, quads[:, [0, 2, 3]], quads[:, [1, 3, 0]])
+    return np.concatenate([t1, t2])
+
+
+def split_cells_to_tets(cells, cell_type):
+    """
+    Tetrahedra of CGNS volume elements (n, nodes) of one type, conforming
+    across all cells and with no added nodes.
+
+    Every quadrilateral face is split along the diagonal through its lowest
+    node index (triangulate_quads), which depends only on the face, so two
+    cells sharing it split it the same way. Each cell is then coned from its
+    own lowest-index node v0 over its triangulated faces that do not contain
+    v0. A face that does contain v0 has v0 as its lowest node, so its diagonal
+    passes through v0 and its triangles are faces of the cone: the cone fills
+    the cell exactly and matches every face's split. Hexahedron: 6
+    tetrahedra, prism 3, pyramid 2, tetrahedron 1. Tetrahedra are
+    (apex, face triangle) with the face's outward orientation, i.e. positive
+    volume for a right-handed cell that is star-shaped from v0.
+    (read_cgns_unstructured re-splits a cell that is not, from a node added
+    inside its kernel.)
+    """
+    tets, _ = _cone_split(cells, cell_type)
+    return tets
+
+
+def _cone_split(cells, cell_type, apex_nodes=None):
+    """
+    (tetrahedra, parent cell of each) of cells of one CGNS type, coned from
+    their lowest node over the faces without it (apex_nodes None; see
+    split_cells_to_tets), or from apex_nodes (one new node per cell, e.g. its
+    centroid) over all their faces. The faces are split by the lowest-index
+    diagonal either way, so both conform to the neighbours.
+    """
+    cells = np.asarray(cells, dtype=np.int64)
+    if cell_type == CGNS_TETRA_4 and apex_nodes is None:
+        return cells.reshape(-1, 4).copy(), np.arange(len(cells))
+    faces = _TETRA_FACES if cell_type == CGNS_TETRA_4 else _CGNS_CELL_FACES.get(cell_type)
+    if faces is None:
+        raise ValueError("no tetrahedral split for CGNS element type {}".format(cell_type))
+    v0 = np.argmin(cells, axis=1)
+    tets, parents = [], []
+    for face in faces:
+        f = np.asarray(face)
+        if apex_nodes is None:
+            sel = np.nonzero(~np.isin(v0, f))[0]
+            apex = cells[sel, v0[sel]]
+        else:
+            sel = np.arange(len(cells))
+            apex = np.asarray(apex_nodes, dtype=np.int64)
+        if not len(sel):
+            continue
+        fv = cells[sel][:, f]
+        if len(f) == 3:
+            tris, apexes, par = fv, apex, sel
+        else:
+            tris, apexes, par = (triangulate_quads(fv), np.concatenate([apex, apex]),
+                                 np.concatenate([sel, sel]))
+        tets.append(np.column_stack([apexes, tris]))
+        parents.append(par)
+    if not tets:
+        return np.empty((0, 4), dtype=np.int64), np.empty(0, dtype=np.int64)
+    return np.concatenate(tets), np.concatenate(parents)
+
+
+def _kernel_point(face_points):
+    """
+    A point strictly inside the kernel of a closed polyhedron given by its
+    outward-oriented triangles (k, 3, 3): the centre of the largest ball
+    inside all the triangles' half-spaces (a linear program), from which the
+    polyhedron is star-shaped. None if the kernel is empty.
+    """
+    from scipy.optimize import linprog
+    a, b, c = face_points[:, 0], face_points[:, 1], face_points[:, 2]
+    n = np.cross(b - a, c - a)
+    norm = np.linalg.norm(n, axis=1)
+    keep = norm > 0
+    n, a, norm = n[keep] / norm[keep, None], a[keep], norm[keep]
+    # n . p + r <= n . a, maximise r; centred and scaled for conditioning
+    centre = face_points.reshape(-1, 3).mean(axis=0)
+    scale = np.ptp(face_points.reshape(-1, 3), axis=0).max()
+    A = np.column_stack([n, np.ones(len(n))])
+    rhs = np.einsum("ij,ij->i", n, (a - centre) / scale)
+    res = linprog([0., 0., 0., -1.], A_ub=A, b_ub=rhs, bounds=[(None, None)] * 3 + [(None, 1.)],
+                  method="highs")
+    if res.status != 0 or res.x[3] <= 1e-9:
+        return None
+    return centre + scale * res.x[:3]
+
+
+def tet_signed_volumes(points, tets, chunk=1 << 20):
+    """Signed volumes of tetrahedra (n, 4): positive for right-handed node
+    order. In chunks of `chunk` tetrahedra, so the gathered coordinates stay
+    small for a large mesh."""
+    tets = np.asarray(tets)
+    out = np.empty(len(tets))
+    for i0 in range(0, len(tets), chunk):
+        p = points[tets[i0:i0 + chunk]]
+        out[i0:i0 + chunk] = np.einsum("ij,ij->i", p[:, 1] - p[:, 0],
+                                       np.cross(p[:, 2] - p[:, 0], p[:, 3] - p[:, 0])) / 6.0
+    return out
+
+
+def _sorted_triangles(tris):
+    """Triangles (n, 3) with their nodes in increasing order (int64)."""
+    return np.sort(np.asarray(tris, dtype=np.int64).reshape(-1, 3), axis=1)
+
+
+def check_tet_conformity(tets, n_points, boundary_tris=None, chunk=1 << 20):
+    """
+    Counts of the triangular faces of a tetrahedral mesh by the number of
+    tetrahedra they belong to: dict(n_faces, interior (2 tets), boundary (1
+    tet), over_shared (>2 tets)), and, with boundary_tris, missing_boundary:
+    the given boundary triangles that are not a face of exactly one tetrahedron.
+    A conforming mesh has over_shared == 0 and missing_boundary == 0.
+
+    Memory: one int32 and one int64 per face (lowest node; the other two as
+    one number), then the faces are counted in buckets of their lowest node,
+    in each of which a face fits one int64 key -- no sort of all faces at once.
+    """
+    tets = np.asarray(tets)
+    n_points = np.int64(n_points)
+    n_tets = len(tets)
+    low = np.empty(4 * n_tets, dtype=np.int32 if n_points < 2 ** 31 else np.int64)
+    rest = np.empty(4 * n_tets, dtype=np.int64)
+    for i0 in range(0, n_tets, chunk):
+        t = np.asarray(tets[i0:i0 + chunk], dtype=np.int64)
+        n = len(t)
+        for k, cols in enumerate(([1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2])):
+            f = np.sort(t[:, cols], axis=1)
+            sl = slice(k * n_tets + i0, k * n_tets + i0 + n)
+            low[sl] = f[:, 0]
+            rest[sl] = f[:, 1] * n_points + f[:, 2]
+    if boundary_tris is not None and len(boundary_tris):
+        b = _sorted_triangles(boundary_tris)
+        b_low, b_rest = b[:, 0], b[:, 1] * n_points + b[:, 2]
+    else:
+        b_low = None
+    # buckets of the lowest node in which (low - start) * n^2 + rest fits an int64
+    width = max(1, int((2 ** 62) // (int(n_points) ** 2)))
+    out = dict(n_faces=0, interior=0, boundary=0, over_shared=0)
+    missing = 0
+    for start in range(0, int(n_points), width):
+        sel = np.nonzero((low >= start) & (low < start + width))[0]
+        keys = np.sort((low[sel].astype(np.int64) - start) * (n_points * n_points) + rest[sel])
+        del sel
+        if not len(keys):
+            continue
+        new = np.ones(len(keys), dtype=bool)
+        new[1:] = keys[1:] != keys[:-1]
+        starts = np.nonzero(new)[0]
+        counts = np.diff(np.append(starts, len(keys)))
+        out["n_faces"] += int(len(starts))
+        out["interior"] += int(np.sum(counts == 2))
+        out["boundary"] += int(np.sum(counts == 1))
+        out["over_shared"] += int(np.sum(counts > 2))
+        if b_low is not None:
+            bs = (b_low >= start) & (b_low < start + width)
+            bkeys = (b_low[bs] - start) * (n_points * n_points) + b_rest[bs]
+            ukeys = keys[starts]
+            j = np.minimum(np.searchsorted(ukeys, bkeys), len(ukeys) - 1)
+            ok = (ukeys[j] == bkeys) & (counts[j] == 1)
+            missing += int(np.sum(~ok))
+    if b_low is not None:
+        out["missing_boundary"] = missing
+    return out
+
+
+def _quad_triangles(quad, diagonal=None):
+    """Two triangles of one quad (4 node ids, oriented), along `diagonal` (a
+    frozenset of two opposite nodes) or, if None, the lowest-index diagonal;
+    both keep the quad's orientation."""
+    a, b, c, d = (int(v) for v in quad)
+    if diagonal is None:
+        use_ac = int(np.argmin(quad)) % 2 == 0
+    else:
+        use_ac = diagonal == frozenset((a, c))
+    return [(a, b, c), (a, c, d)] if use_ac else [(b, c, d), (b, d, a)]
+
+
+def _triangulate_quads_with(quads, overrides):
+    """triangulate_quads, with the diagonals of the faces in `overrides`
+    ({frozenset of the 4 nodes: frozenset of the 2 diagonal nodes}) replaced."""
+    tris = triangulate_quads(quads)
+    if not overrides or not len(quads):
+        return tris
+    n = len(quads)
+    for i, q in enumerate(np.asarray(quads)):
+        key = frozenset(int(v) for v in q)
+        if key in overrides:
+            tris[i], tris[n + i] = _quad_triangles(q, overrides[key])
+    return tris
+
+
+def _cell_triangles(cell, etype, overrides):
+    """The outward triangles of one cell's surface (global node ids), its quads
+    split by the lowest-index diagonal unless overridden."""
+    faces = _TETRA_FACES if etype == CGNS_TETRA_4 else _CGNS_CELL_FACES[etype]
+    tris = []
+    for face in faces:
+        nodes = cell[list(face)]
+        if len(face) == 3:
+            tris.append(tuple(int(v) for v in nodes))
+        else:
+            tris += _quad_triangles(nodes, overrides.get(frozenset(int(v) for v in nodes)))
+    return np.array(tris, dtype=np.int64)
+
+
+def _resplit_warped_cells(points, cells_by_type, bad_cells, volume_sign, max_cells=10000):
+    """
+    Kernel-point splits of the cells in bad_cells ({(type, index)}) whose cone
+    from their lowest node has inverted tetrahedra.
+
+    A cell is coned from a point of its kernel (_kernel_point) over its
+    triangulated faces. If the lowest-index diagonals leave it no kernel, the
+    diagonal choices of its quad faces are tried, fewest changes first, until
+    some have a kernel, and of those the one that changes the cell's volume
+    least is taken; each changed face is recorded as an override, and the
+    neighbour across it (whose split now has to use the same diagonal) is
+    re-split from its own kernel point too. Faces already overridden are kept.
+
+    Returns ({(type, index): (apex point, triangles (k, 3))}, overrides
+    {frozenset(face nodes): frozenset(diagonal nodes)}). Raises ValueError if a
+    cell has no kernel for any allowed diagonal choice.
+    """
+    import itertools
+    overrides = {}
+    todo = sorted(bad_cells)
+    done = {}
+
+    def kernel(tris):
+        oriented = tris if volume_sign > 0 else tris[:, ::-1]
+        return _kernel_point(points[oriented])
+
+    def enclosed_volume(tris):
+        """Volume inside the closed triangulated surface (a cone from any point)."""
+        p = points[tris]
+        o = p.reshape(-1, 3).mean(axis=0)
+        return abs(np.einsum("ij,ij->i", p[:, 0] - o, np.cross(p[:, 1] - o, p[:, 2] - o)).sum()) / 6.0
+
+    def neighbours(face_nodes, exclude):
+        out = []
+        for etype, cells in cells_by_type.items():
+            mask = np.ones(len(cells), dtype=bool)
+            for v in face_nodes:
+                mask &= (cells == v).any(axis=1)
+            out += [(etype, int(i)) for i in np.nonzero(mask)[0] if (etype, int(i)) != exclude]
+        return out
+
+    while todo:
+        if len(done) > max_cells:
+            raise ValueError("re-splitting warped cells did not settle after {} cells".format(max_cells))
+        key = todo.pop(0)
+        etype, i = key
+        cell = cells_by_type[etype][i]
+        tris = _cell_triangles(cell, etype, overrides)
+        q = kernel(tris)
+        if q is None:
+            faces = _TETRA_FACES if etype == CGNS_TETRA_4 else _CGNS_CELL_FACES[etype]
+            free = [cell[list(f)] for f in faces if len(f) == 4
+                    and frozenset(int(v) for v in cell[list(f)]) not in overrides]
+            found = None
+            volume0 = enclosed_volume(tris)
+            for n_change in range(1, len(free) + 1):
+                # of the choices with a kernel, the one that changes the cell's volume least:
+                # the smallest pillow handed over to the neighbours
+                best = None
+                for change in itertools.combinations(range(len(free)), n_change):
+                    trial = dict(overrides)
+                    for j in change:
+                        quad = free[j]
+                        a, b, c, d = (int(v) for v in quad)
+                        low_ac = int(np.argmin(quad)) % 2 == 0
+                        trial[frozenset((a, b, c, d))] = frozenset((b, d) if low_ac else (a, c))
+                    trial_tris = _cell_triangles(cell, etype, trial)
+                    trial_q = kernel(trial_tris)
+                    if trial_q is not None:
+                        change_v = abs(enclosed_volume(trial_tris) - volume0)
+                        if best is None or change_v < best[0]:
+                            best = (change_v, change, trial, trial_tris, trial_q)
+                if best is not None:
+                    _, change, overrides, tris, q = best
+                    found = [free[j] for j in change]
+                    break
+            if found is None:
+                raise ValueError("a {} cell (nodes {}) is not star-shaped from any point for any "
+                                 "split of its faces: an inverted or tangled input cell".format(
+                                     _CGNS_NAMES[etype], cell.tolist()))
+            for quad in found:
+                for nb in neighbours(quad, key):
+                    done.pop(nb, None)          # (re-)split with the new diagonal
+                    if nb not in todo:
+                        todo.append(nb)
+        done[key] = (q, tris)
+    return done, overrides
+
+
+def read_cgns_unstructured(cgns_path, zone=None, check_conformity=True, interior_node_patches=None):
+    """
+    Read an unstructured CGNS zone of linear elements (TETRA_4, PYRA_5,
+    PENTA_6, HEXA_8; MIXED or single-type sections) into a conforming
+    tetrahedral mesh (split_cells_to_tets), with its boundary patches. Serial;
+    reads the HDF5 file with h5py.
+
+    zone: 'base/zone' (default: the file's only unstructured zone).
+
+    Boundary patches are the zone's BC_t nodes (ZoneBC), named by the BC node,
+    with a FaceCenter PointList (or ElementList/PointRange/ElementRange) of
+    surface elements (TRI_3, QUAD_4); quads are split with the same diagonal
+    rule as the cells, so their triangles are faces of the tetrahedra. The BC
+    types are not used: a patch is wall, symmetry or far field by the tags the
+    caller assigns it.
+
+    interior_node_patches: names of patches (normally the walls) no
+    tetrahedron may have all four nodes on. A field interpolated from the
+    nodes, like the wall distance of RANS_model (zero on the wall nodes), is
+    then zero in the whole tetrahedron; the SA destruction term (nu_t/d)^2 of
+    such a cell blows up. A cell whose split has one -- at a concave corner of
+    the walls, e.g. a wing-body junction -- is re-split from an added interior
+    node like a warped cell (n_wall_resplit counts them). None: no check.
+
+    check_conformity: count the faces shared by more than two tetrahedra and
+    the boundary triangles that are not a face of exactly one tetrahedron
+    (check_tet_conformity); raises if there are any. Costs a sort of all faces.
+
+    Returns a dict: points (N, 3), tets (M, 4), patches {name: triangles (k,
+    3)} in file order, patch_faces {name: number of surface elements},
+    cell_counts {element name: count}, conformity (the check's counts or None),
+    volume_sign (+1 right-handed cells, -1 left-handed), n_resplit (all cells
+    split from an added node), n_wall_resplit.
+
+    A cell whose cone from its lowest node has a tetrahedron of zero volume or
+    of the opposite sign to the rest (not star-shaped from that node: strongly
+    warped) is coned from a node added inside its kernel instead (_kernel_point),
+    over all its faces; n_resplit counts them. If the lowest-index diagonals
+    leave such a cell no kernel, the diagonals of some of its quad faces are
+    changed, and the neighbours across those faces re-split the same way
+    (_resplit_warped_cells); n_face_overrides counts the faces. The added nodes follow the file's nodes.
+
+    Raises ValueError for element types other than the above, a tetrahedron
+    that is still inverted after that (an inverted input cell), or a
+    non-conforming result.
+    """
+    import h5py
+    if not os.path.isfile(cgns_path):
+        raise FileNotFoundError(cgns_path)
+    with h5py.File(cgns_path, "r") as f:
+        zones = {}
+        for base_name, base in _cgns_children(f, "CGNSBase_t"):
+            for zone_name, z in _cgns_children(base, "Zone_t"):
+                if "ZoneType" in z and _cgns_string(z["ZoneType"]) == "Unstructured":
+                    zones["{}/{}".format(base_name, zone_name)] = z
+        if zone is None:
+            if len(zones) != 1:
+                raise ValueError("{} has {} unstructured zones ({}); pass zone='base/zone'".format(
+                    cgns_path, len(zones), sorted(zones)))
+            zone = next(iter(zones))
+        if zone not in zones:
+            raise ValueError("no unstructured zone '{}' in {} (zones: {})".format(
+                zone, cgns_path, sorted(zones)))
+        z = zones[zone]
+        gc = z["GridCoordinates"]
+        points = np.column_stack([np.asarray(gc["Coordinate" + c][" data"][()], dtype=np.float64)
+                                  for c in "XYZ"])
+
+        # every element of the zone, by its 1-based CGNS element number
+        sections = []
+        for name, sec in _cgns_children(z, "Elements_t"):
+            etype = int(np.asarray(sec[" data"][()]).ravel()[0])
+            first, last = (int(v) for v in np.asarray(sec["ElementRange"][" data"][()]).ravel())
+            conn = np.asarray(sec["ElementConnectivity"][" data"][()], dtype=np.int64).ravel()
+            n = last - first + 1
+            if etype == CGNS_MIXED:
+                offsets = np.asarray(sec["ElementStartOffset"][" data"][()], dtype=np.int64).ravel()
+                types = conn[offsets[:-1]]
+                nodes = conn
+                starts = offsets[:-1] + 1
+            elif etype in _CGNS_NODES:
+                k = _CGNS_NODES[etype]
+                types = np.full(n, etype, dtype=np.int64)
+                nodes = conn
+                starts = np.arange(n, dtype=np.int64) * k
+            else:
+                raise ValueError("section '{}': CGNS element type {} is not supported (linear "
+                                 "TRI/QUAD/TETRA/PYRA/PENTA/HEXA only)".format(name, etype))
+            if len(types) != n:
+                raise ValueError("section '{}': {} elements for ElementRange {}-{}".format(
+                    name, len(types), first, last))
+            sections.append((first, last, types, nodes, starts, name))
+        sections.sort(key=lambda s: s[0])
+
+        def elements_of(etype, numbers=None):
+            """(element numbers, node array (n, k), 0-based) of one type, optionally only `numbers`."""
+            k = _CGNS_NODES[etype]
+            nums, conns = [], []
+            for first, last, types, nodes, starts, _ in sections:
+                sel = np.nonzero(types == etype)[0]
+                if numbers is not None:
+                    sel = sel[np.isin(sel + first, numbers)]
+                if len(sel):
+                    nums.append(sel + first)
+                    conns.append(nodes[starts[sel][:, None] + np.arange(k)] - 1)
+            if not nums:
+                return np.empty(0, dtype=np.int64), np.empty((0, k), dtype=np.int64)
+            return np.concatenate(nums), np.concatenate(conns)
+
+        all_types = np.concatenate([s[2] for s in sections]) if sections else np.empty(0)
+        unknown = set(np.unique(all_types).tolist()) - set(_CGNS_NODES)
+        if unknown:
+            raise ValueError("unsupported CGNS element types in the zone: {}".format(sorted(unknown)))
+        cell_counts = {_CGNS_NAMES[t]: int(np.sum(all_types == t)) for t in _CGNS_NODES
+                       if np.any(all_types == t)}
+
+        # boundary patches
+        patch_numbers = {}
+        if "ZoneBC" in z:
+            for bc_name, bc in _cgns_children(z["ZoneBC"], "BC_t"):
+                loc = _cgns_string(bc["GridLocation"]) if "GridLocation" in bc else "Vertex"
+                if "PointList" in bc or "ElementList" in bc:
+                    key = "PointList" if "PointList" in bc else "ElementList"
+                    nums = np.asarray(bc[key][" data"][()], dtype=np.int64).ravel()
+                elif "PointRange" in bc or "ElementRange" in bc:
+                    key = "PointRange" if "PointRange" in bc else "ElementRange"
+                    lo_, hi_ = (int(v) for v in np.asarray(bc[key][" data"][()]).ravel())
+                    nums = np.arange(lo_, hi_ + 1, dtype=np.int64)
+                else:
+                    raise ValueError("BC '{}' has no point or element list".format(bc_name))
+                if key.startswith("Point") and loc not in ("FaceCenter", "CellCenter"):
+                    raise ValueError("BC '{}': GridLocation {} is not supported (FaceCenter "
+                                     "element lists only)".format(bc_name, loc))
+                patch_numbers[bc_name] = nums
+
+    tets, parent_type, parent = [], [], []
+    cells_by_type = {}
+    for etype in _CGNS_VOLUME_TYPES:
+        _, cells = elements_of(etype)
+        if len(cells):
+            cells_by_type[etype] = cells
+            t, par = _cone_split(cells, etype)
+            tets.append(t)
+            parent_type.append(np.full(len(t), etype, dtype=np.int8))
+            parent.append(par)
+    if not tets:
+        raise ValueError("zone '{}' has no volume elements".format(zone))
+    tets = np.concatenate(tets)
+    parent_type, parent = np.concatenate(parent_type), np.concatenate(parent)
+    vol = tet_signed_volumes(points, tets)
+    volume_sign = 1 if np.sum(vol > 0) >= np.sum(vol < 0) else -1
+    bad = vol * volume_sign <= 0
+    del vol
+    wall_nodes = None
+    n_wall_resplit = 0
+    if interior_node_patches is not None:
+        unknown = set(interior_node_patches) - set(patch_numbers)
+        if unknown:
+            raise ValueError("interior_node_patches {} are not BC patches of the zone ({})".format(
+                sorted(unknown), sorted(patch_numbers)))
+        wall_nodes = np.zeros(len(points), dtype=bool)
+        for name in interior_node_patches:
+            for etype in _CGNS_SURFACE_TYPES:
+                wall_nodes[elements_of(etype, patch_numbers[name])[1].ravel()] = True
+        on_wall = wall_nodes[tets].all(axis=1)
+        n_wall_resplit = len({(int(et), int(i)) for et, i in zip(parent_type[on_wall & ~bad],
+                                                                  parent[on_wall & ~bad])})
+        bad |= on_wall
+        del on_wall
+    # Cells not star-shaped from their lowest node (strongly warped ones): coned
+    # from a node added inside their kernel instead, over all their faces
+    # (_resplit_warped_cells; it may override the diagonal of a few faces)
+    n_resplit, overrides = 0, {}
+    if np.any(bad):
+        bad_cells = {(int(et), int(i)) for et, i in zip(parent_type[bad], parent[bad])}
+        resplit, overrides = _resplit_warped_cells(points, cells_by_type, bad_cells, volume_sign)
+        keep = np.ones(len(tets), dtype=bool)
+        for etype in cells_by_type:
+            idx = [i for et, i in resplit if et == etype]
+            if idx:
+                keep &= ~((parent_type == etype) & np.isin(parent, idx))
+        new_points, new_tets = [], []
+        for k, ((etype, i), (apex_point, tris)) in enumerate(resplit.items()):
+            apex = len(points) + k
+            new_points.append(apex_point)
+            new_tets.append(np.column_stack([np.full(len(tris), apex), tris]))
+        n_resplit = len(resplit)
+        points = np.concatenate([points, np.array(new_points)])
+        tets = np.concatenate([tets[keep]] + new_tets)
+        vol = tet_signed_volumes(points, tets)
+        bad = vol * volume_sign <= 0
+        if np.any(bad):
+            raise ValueError("{} of {} tetrahedra have zero volume or the opposite orientation "
+                             "to the rest, also after re-splitting {} cells from a kernel point"
+                             .format(int(np.sum(bad)), len(tets), n_resplit))
+        del vol
+        if wall_nodes is not None:
+            wall_nodes = np.concatenate([wall_nodes, np.zeros(len(new_points), dtype=bool)])
+            if np.any(wall_nodes[tets].all(axis=1)):
+                raise ValueError("tetrahedra with all nodes on {} remain after re-splitting".format(
+                    sorted(interior_node_patches)))
+    del parent_type, parent
+
+    patches, patch_faces = {}, {}
+    for name, nums in patch_numbers.items():
+        tri_nums, tris = elements_of(CGNS_TRI_3, nums)
+        quad_nums, quads = elements_of(CGNS_QUAD_4, nums)
+        if len(tri_nums) + len(quad_nums) != len(np.unique(nums)):
+            raise ValueError("BC '{}': {} of its {} elements are not TRI_3/QUAD_4 surface "
+                             "elements".format(name, len(np.unique(nums)) - len(tri_nums) - len(quad_nums),
+                                               len(np.unique(nums))))
+        patches[name] = np.concatenate([tris, _triangulate_quads_with(quads, overrides)])
+        patch_faces[name] = len(tri_nums) + len(quad_nums)
+
+    conformity = None
+    if check_conformity:
+        boundary = np.concatenate(list(patches.values())) if patches else None
+        conformity = check_tet_conformity(tets, len(points), boundary)
+        if conformity["over_shared"] or conformity.get("missing_boundary", 0):
+            raise ValueError("the tetrahedral split does not conform: {}".format(conformity))
+    return dict(points=points, tets=tets, patches=patches, patch_faces=patch_faces,
+                cell_counts=cell_counts, conformity=conformity, volume_sign=volume_sign,
+                n_resplit=n_resplit, n_wall_resplit=n_wall_resplit,
+                n_face_overrides=len(overrides))
+
+
 def attach_facet_tags(mesh, facet_tags, tag_names=None):
     """
     Store boundary facet tags on a dolfinx mesh, where core/mesh_manager.py:Mesh
@@ -350,21 +948,85 @@ def attach_facet_tags(mesh, facet_tags, tag_names=None):
     return mesh
 
 
-def _cgns_facet_tags(mesh, edge_sets, comm):
+def _cgns_facet_tags(mesh, edge_sets, comm, dim=1):
     """
-    MeshTags of the facets of a planar CGNS mesh from node index pairs, one
-    array per tag value ({value: (n, 2) array on rank 0, empty elsewhere}); the
-    pairs are in the input (merged-block) node numbering.
+    MeshTags of the facets (entities of dimension `dim`) of a CGNS mesh from
+    their node indices, one array per tag value ({value: (n, nodes) array on
+    rank 0, empty elsewhere}); the nodes are in the input node numbering. Planar
+    meshes: edges (dim 1); volume meshes: triangles (dim 2).
     """
     import dolfinx.io.gmsh
     entities = np.concatenate([e for e in edge_sets.values()]).astype(np.int64)
     values = np.concatenate([np.full(len(e), v, dtype=np.int32) for v, e in edge_sets.items()])
-    local_entities, local_values = dolfinx.io.gmsh.distribute_entity_data(mesh, 1, entities, values)
-    mesh.topology.create_connectivity(1, 2)
+    local_entities, local_values = dolfinx.io.gmsh.distribute_entity_data(mesh, dim, entities, values)
+    mesh.topology.create_connectivity(dim, mesh.topology.dim)
     tags = dolfinx.mesh.meshtags_from_entities(
-        mesh, 1, dolfinx.graph.adjacencylist(local_entities), local_values.astype(np.int32, copy=False))
+        mesh, dim, dolfinx.graph.adjacencylist(local_entities), local_values.astype(np.int32, copy=False))
     tags.name = "facet_tags"
     return tags
+
+
+def _scatter_rows(array, comm, width, dtype):
+    """Rows of `array` (on rank 0) split into contiguous, nearly equal chunks
+    over the ranks, in rank order."""
+    if comm.size == 1:
+        return np.ascontiguousarray(array, dtype=dtype)
+    chunks = np.array_split(array, comm.size) if comm.rank == 0 else None
+    return np.ascontiguousarray(comm.scatter(chunks, root=0), dtype=dtype).reshape(-1, width)
+
+
+def unstructured_cgns_to_dolfinx_mesh(cgns_path, comm=MPI.COMM_WORLD, **kwargs):
+    """
+    A distributed tetrahedral dolfinx mesh from an unstructured (mixed-element)
+    CGNS zone: rank 0 reads and splits it (read_cgns_unstructured, kwargs
+    passed on), the cells and nodes are spread evenly over the ranks before
+    dolfinx partitions them (shared-facet ghosting), and the boundary patches
+    become the mesh's facet tags, named by their BC nodes, values 1, 2, ... in
+    file order (attach_facet_tags). Collective.
+
+    Returns (mesh, info): info holds n_points, n_cells (tetrahedra),
+    cell_counts (input elements by type), patches {name: (tag value, input
+    faces, triangles)}, conformity, volume_sign and n_resplit (cells split
+    from an added interior node); the same on every rank.
+    """
+    if comm.rank == 0:
+        try:
+            data, error = read_cgns_unstructured(cgns_path, **kwargs), None
+        except Exception as e:  # raise on every rank, not only rank 0
+            data, error = None, e
+    else:
+        data, error = None, None
+    error = comm.bcast(error, root=0)
+    if error is not None:
+        raise error
+    if comm.rank == 0:
+        names = list(data["patches"])
+        info = dict(n_points=len(data["points"]), n_cells=len(data["tets"]),
+                    cell_counts=data["cell_counts"],
+                    patches={n: (i + 1, data["patch_faces"][n], len(data["patches"][n]))
+                             for i, n in enumerate(names)},
+                    conformity=data["conformity"], volume_sign=data["volume_sign"],
+                    n_resplit=data["n_resplit"], n_wall_resplit=data["n_wall_resplit"])
+    else:
+        info = None
+    info = comm.bcast(info, root=0)
+    cells = _scatter_rows(data["tets"] if comm.rank == 0 else None, comm, 4, np.int64)
+    x = _scatter_rows(data["points"] if comm.rank == 0 else None, comm, 3, np.float64)
+    if comm.rank == 0:
+        tri_sets = {i + 1: data["patches"][n] for i, n in enumerate(names)}
+        del data
+    else:
+        tri_sets = {v: np.empty((0, 3), dtype=np.int64) for v, _, _ in info["patches"].values()}
+    element = basix.ufl.element("Lagrange", "tetrahedron", 1, shape=(3,))
+    partitioner = dolfinx.mesh.create_cell_partitioner(dolfinx.mesh.GhostMode.shared_facet, 2)
+    mesh = dolfinx.mesh.create_mesh(comm, cells, element, x, partitioner=partitioner)
+    del cells, x
+    tag_names = {n: v for n, (v, _, _) in info["patches"].items()}
+    if tri_sets:
+        attach_facet_tags(mesh, _cgns_facet_tags(mesh, tri_sets, comm, dim=2), tag_names)
+    else:
+        attach_facet_tags(mesh, None)
+    return mesh, info
 
 
 def cgns_to_dolfinx_mesh(cgns_path, comm=MPI.COMM_WORLD, tdim=2, **kwargs):
@@ -378,11 +1040,16 @@ def cgns_to_dolfinx_mesh(cgns_path, comm=MPI.COMM_WORLD, tdim=2, **kwargs):
     n_wall_edges and n_farfield_edges.
     tdim=3: a volume grid, as hexahedra (read_cgns_volume, kwargs passed on).
     info holds n_points, n_cells, n_raw_points, n_blocks and n_boundary_faces.
+    A file with an unstructured zone goes to unstructured_cgns_to_dolfinx_mesh
+    instead: tetrahedra, with its boundary patches as named facet tags.
 
     Returns (mesh, info), info being the same on every rank.
     """
     if tdim not in (2, 3):
         raise ValueError("tdim must be 2 (planar grid) or 3 (volume grid), got {}".format(tdim))
+    if tdim == 3 and comm.bcast(bool(_cgns_unstructured_zones(cgns_path)) if comm.rank == 0
+                                else None, root=0):
+        return unstructured_cgns_to_dolfinx_mesh(cgns_path, comm, **kwargs)
     if comm.rank == 0:
         try:
             data = (read_cgns_planar if tdim == 2 else read_cgns_volume)(cgns_path, **kwargs)
@@ -465,7 +1132,8 @@ def load_dolfinx_mesh(path, comm=MPI.COMM_WORLD, mesh_name="mesh", tdim=2, facet
     maps tag names to values where the format has names. XDMF: the grid named
     `facet_tags_name` (default: "Facet tags" if the file has it); .msh: the
     physical groups of facets, `tdim` being the mesh dimension; CGNS: the Wall
-    (1) and Farfield (2) families of a planar grid, none for a volume grid.
+    (1) and Farfield (2) families of a planar grid, none for a structured
+    volume grid, the BC patches (by name) of an unstructured volume grid.
     """
     ext = os.path.splitext(path)[1].lower()
     if ext == ".cgns":

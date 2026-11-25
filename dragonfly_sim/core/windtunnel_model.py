@@ -43,7 +43,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                  asm_overlap=None, ilu_levels=None,
                  model_class=CompressibleEulerModel, model_kwargs=None,
                  reduced_order_model=None, compute_all_adjoint_errors=False, profile_phases=False,
-                 hyper_reduction=None, mesh_warp_rom=False, mesh_warp_rom_options=None):
+                 hyper_reduction=None, mesh_warp_rom=False, mesh_warp_rom_options=None,
+                 postprocessor_kwargs=None):
         """
         boundary_dict: the free-stream state {'rho', 'p', 'M', 'alpha'} (density,
         pressure, Mach number, angle of attack in rad). The whole outer boundary
@@ -90,6 +91,11 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         model_kwargs={'Re': 6e6}. The body's wall is the model's
         define_wall_bc (slip for Euler, adiabatic no-slip for RANS).
 
+        postprocessor_kwargs: keyword arguments of the DG_postprocessor that
+        prints the forces after every solve and that solve_forward returns them
+        from, e.g. {'ref_area_dim': ..., 'ref_chord_dim': ..., 'p_inf_dim': ...}
+        when the wall is not a single wing (its default reference area is half
+        the wall's projection on z = 0). Default: {'p_inf_dim': 101325.}.
         reduced_order_model: a core.reduced_order_model.ReducedOrderModel to
         try before every flow solve (see _solve), or None for full-order
         solves only. Where its solution is accepted, the derivatives use the
@@ -198,6 +204,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
 
         # Mesh warping only with a shape parameterization (see __init__)
         self.shape_parameterization = shape_parameterization
+        self.postprocessor_kwargs = dict({'p_inf_dim': 101325.}, **(postprocessor_kwargs or {}))
         self.shape_parameterized = shape_parameterization is not None
 
         # The mesh warper, built in set_up_sim()
@@ -427,7 +434,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         self.postprocessor = DG_postprocessor(
             self.mesh, self.sim_model, self.WALL_TAG,
             moments=self.moments,
-            p_inf_dim=101325.)
+            **self.postprocessor_kwargs)
         self.postprocessor.output_correction = self._output_correction_for
 
         if self.reduced_order_model is not None:

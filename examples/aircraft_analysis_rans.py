@@ -1,0 +1,306 @@
+"""
+Forward SA-neg RANS analysis of the 0_Baseline wing-body-tail configuration
+(meshes/0_Baseline/geom.stp.cgns) at a given Mach number, angle of attack and
+static pressure and temperature: no optimization. The lift of the wing and
+the tail, and the drag (pressure and friction) of the wing, the tail and the
+body are reported separately, from the mesh's own boundary patches.
+
+Derived from wing_opt_rans.py: the same flow model (CompressibleRANSModel,
+p = 0, Green-Gauss gradients condensed out of Newton, MUSCL, pseudo-transient
+continuation from the free stream) and solver settings, but no FFD block,
+design variables, adjoint or optimizer.
+
+The mesh: a half model (symmetry plane y = 0) in metres, one unstructured
+CGNS zone of 5.84M mixed cells (hexahedra, tetrahedra, prisms, pyramids).
+load_dolfinx_mesh splits every cell into tetrahedra, conforming and without
+new nodes (utils/mesh_io_utils.py:read_cgns_unstructured; a few strongly
+warped cells are split from an added interior node), which gives 25.7M
+tetrahedra on 4.38M nodes, and reads its BC patches as named facet tags:
+
+    wing   Wing_upper, Wing_lower, Wing_TE
+    HTP    HTP_Upper, HTP_Lower, HTP_Nose, HTP_TE        (horizontal tail)
+    VTP    VTP_starboard, VTP_Nose, VTP_TE               (vertical tail)
+    body   Fuselage, Belly                               (Belly: the wing-body fairing)
+    far field: Farfield; symmetry plane: Symmetry
+
+Every wall is adiabatic no-slip. Forces are integrated on the half model;
+the full-aircraft forces are twice those, and the coefficients use the
+full-aircraft reference area (S_REF/2 on the half model).
+
+Size: the conversion alone peaks at ~10 GB on rank 0; the STW L3 RANS case
+(181k hexahedra) peaked at ~22 GB in total, and this mesh has 140 times as
+many cells. This is a cluster run, e.g.
+
+    OMP_NUM_THREADS=1 srun -n 256 python aircraft_analysis_rans.py --mach 0.78 --alpha 2 \\
+        --p 22632 --T 216.65 [--s-ref <m^2> --c-ref <m>]
+    (or: python memory_guard.py --max-gib <limit> -- mpirun -n 256 python aircraft_analysis_rans.py ...)
+
+The defaults of the options are the constants below. Output: the table on
+the console, aircraft_analysis_<suffix>.csv, and the solution files.
+"""
+import argparse
+import os
+import csv
+
+import numpy as np
+from mpi4py import MPI
+from petsc4py import PETSc
+import ufl
+import dolfinx
+
+import csdl_alpha as csdl
+
+from dragonfly_sim.utils.mesh_io_utils import load_dolfinx_mesh
+from dragonfly_sim.core.windtunnel_model import DG_windtunnel_model
+from dragonfly_sim.core.RANS_model import CompressibleRANSModel
+
+
+# Meshes are read from the repository's meshes/ directory
+MESH_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "meshes")
+MESH_FILE = os.path.join(MESH_DIR, "0_Baseline", "geom.stp.cgns")
+
+# ----------------------------------------------------------------------
+# Flight condition (set these)
+# ----------------------------------------------------------------------
+MACH = 0.78
+ALPHA_DEG = 2.0
+P_STATIC = 22632.0      # static pressure [Pa]   (ISA 11,000 m)
+T_STATIC = 216.65       # static temperature [K] (ISA 11,000 m)
+
+# Air
+GAMMA = 1.4
+R_AIR = 287.05                                     # [J/(kg K)]
+SUTHERLAND_MU0, SUTHERLAND_T0, SUTHERLAND_S = 1.716e-5, 273.15, 110.4
+
+# Reference quantities of the full aircraft, for the coefficients. None: the
+# area is estimated as the projection of the exposed wing on z = 0 (both
+# sides), and the chord as that area over the wing span. A conventional
+# reference area also covers the part of the wing inside the fuselage, so
+# set the configuration's own values here when they are known.
+S_REF = None            # [m^2]
+C_REF = None            # [m]
+
+# Mesh lengths are in metres
+LENGTH_UNIT = 1.0
+
+# Components: name -> boundary patches. "tail" is the sum of HTP and VTP.
+COMPONENTS = {
+    "wing": ["Wing_upper", "Wing_lower", "Wing_TE"],
+    "HTP": ["HTP_Upper", "HTP_Lower", "HTP_Nose", "HTP_TE"],
+    "VTP": ["VTP_starboard", "VTP_Nose", "VTP_TE"],
+    "body": ["Fuselage", "Belly"],
+}
+FARFIELD_PATCHES = ["Farfield"]
+SYMMETRY_PATCHES = ["Symmetry"]
+
+# Flow model options. The split mesh has very flat tetrahedra in the boundary
+# layers; on the STW L2 grid, unlimited MUSCL drained a poor trailing-edge
+# corner cell to the pressure floor, and the van Albada limiter fixed it, so
+# it is on here. None: unlimited MUSCL.
+LIMITER = "vanalbada"
+# Conformity check of the tetrahedral split while reading (a sort of all
+# 103M faces on rank 0, ~1 min, a few GB); the split conforms by
+# construction, so it can be turned off once the mesh is known to pass.
+CHECK_MESH = True
+
+
+def air_properties(p, T, mach):
+    """Density, speed of sound, speed and Sutherland viscosity of the free stream."""
+    rho = p / (R_AIR * T)
+    a = np.sqrt(GAMMA * R_AIR * T)
+    U = mach * a
+    mu = SUTHERLAND_MU0 * (T / SUTHERLAND_T0) ** 1.5 * (SUTHERLAND_T0 + SUTHERLAND_S) / (T + SUTHERLAND_S)
+    return rho, a, U, mu
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--mesh", default=MESH_FILE, help="unstructured CGNS mesh (default: %(default)s)")
+    p.add_argument("--mach", type=float, default=MACH)
+    p.add_argument("--alpha", type=float, default=ALPHA_DEG, help="angle of attack [deg]")
+    p.add_argument("--p", type=float, default=P_STATIC, help="static pressure [Pa]")
+    p.add_argument("--T", type=float, default=T_STATIC, help="static temperature [K]")
+    p.add_argument("--s-ref", type=float, default=S_REF, help="reference area of the aircraft [m^2]")
+    p.add_argument("--c-ref", type=float, default=C_REF, help="reference chord [m]")
+    p.add_argument("--max-iterations", type=int, default=600, help="PTC step budget")
+    p.add_argument("--ilu-levels", type=int, default=2,
+                   help="ILU fill levels of the ASM blocks (memory: 2 > 1 > 0)")
+    p.add_argument("--asm-overlap", type=int, default=1, help="ASM overlap")
+    p.add_argument("--no-mesh-check", action="store_true", help="skip the conformity check of the split")
+    return p.parse_args()
+
+
+def assemble(form, comm):
+    return comm.allreduce(dolfinx.fem.assemble_scalar(dolfinx.fem.form(form)), MPI.SUM)
+
+
+if __name__ == '__main__':
+    comm = MPI.COMM_WORLD
+    args = parse_args()
+    MESH_FILE, MACH, ALPHA_DEG, P_STATIC, T_STATIC = args.mesh, args.mach, args.alpha, args.p, args.T
+    S_REF, C_REF = args.s_ref, args.c_ref
+    CHECK_MESH = CHECK_MESH and not args.no_mesh_check
+
+    # ------------------------------------------------------------------
+    # Free stream
+    # ------------------------------------------------------------------
+    rho_dim, a_dim, U_dim, mu_dim = air_properties(P_STATIC, T_STATIC, MACH)
+    q_dim = 0.5 * rho_dim * U_dim ** 2
+    # The RANS model's Re is per unit length of the mesh (mu_inf = rho_inf U_inf / Re)
+    Re_per_length = rho_dim * U_dim * LENGTH_UNIT / mu_dim
+    attack = np.radians(ALPHA_DEG)
+    PETSc.Sys.Print("Free stream: M {:.4f}, alpha {:.3f} deg, p {:.1f} Pa, T {:.2f} K".format(
+        MACH, ALPHA_DEG, P_STATIC, T_STATIC))
+    PETSc.Sys.Print("             rho {:.5f} kg/m^3, a {:.2f} m/s, U {:.2f} m/s, mu {:.4e} Pa s, "
+                    "q {:.1f} Pa, Re {:.4e} per m".format(rho_dim, a_dim, U_dim, mu_dim, q_dim,
+                                                         Re_per_length / LENGTH_UNIT))
+
+    # ------------------------------------------------------------------
+    # Mesh: mixed cells -> tetrahedra, BC patches -> facet tags
+    # ------------------------------------------------------------------
+    # No tetrahedron may have all its nodes on the walls: the wall distance, interpolated from
+    # the nodes, would be zero in it (read_cgns_unstructured's interior_node_patches)
+    wall_patch_names = [p for patches in COMPONENTS.values() for p in patches]
+    mesh_from_file, mesh_info = load_dolfinx_mesh(MESH_FILE, comm, tdim=3, check_conformity=CHECK_MESH,
+                                                  interior_node_patches=wall_patch_names)
+    PETSc.Sys.Print("{}: {} input cells {} -> {} tetrahedra on {} nodes ({} cells split from an "
+                    "added interior node, {} of them at wall corners)".format(
+                        os.path.basename(MESH_FILE),
+                        sum(v for k, v in mesh_info["cell_counts"].items() if k not in ("TRI_3", "QUAD_4")),
+                        mesh_info["cell_counts"], mesh_info["n_cells"], mesh_info["n_points"],
+                        mesh_info["n_resplit"], mesh_info["n_wall_resplit"]))
+    if mesh_info["conformity"] is not None:
+        PETSc.Sys.Print("Conformity: {}".format(mesh_info["conformity"]))
+    PETSc.Sys.Print("Boundary patches (tag, input faces, triangles): {}".format(mesh_info["patches"]))
+
+    patch_names = set(mesh_from_file.facet_tag_names)
+    component_patches = [p for patches in COMPONENTS.values() for p in patches]
+    missing = set(component_patches + FARFIELD_PATCHES + SYMMETRY_PATCHES) - patch_names
+    if missing:
+        raise ValueError("patches {} are not in the mesh (it has {})".format(sorted(missing), sorted(patch_names)))
+    # Every patch that is neither far field nor symmetry plane is wall
+    wall_patches = sorted(patch_names - set(FARFIELD_PATCHES) - set(SYMMETRY_PATCHES))
+    unassigned = set(wall_patches) - set(component_patches)
+    if unassigned:
+        PETSc.Sys.Print("Wall patches in no component (in the total only): {}".format(sorted(unassigned)))
+
+    # ------------------------------------------------------------------
+    # Reference quantities
+    # ------------------------------------------------------------------
+    tags = mesh_from_file.facet_tags
+    names = mesh_from_file.facet_tag_names
+    ds_patch = ufl.Measure("ds", domain=mesh_from_file, subdomain_data=tags)
+    n = ufl.FacetNormal(mesh_from_file)
+    wing_values = tuple(names[p] for p in COMPONENTS["wing"])
+    if S_REF is None:
+        # half of the projection of the half-wing's upper and lower surfaces, both sides
+        S_ref_full = 2.0 * 0.5 * assemble(abs(n[2]) * ds_patch(wing_values), comm)
+        PETSc.Sys.Print("S_REF not set: the exposed wing's projected area, {:.4f} m^2 (both sides; "
+                        "the part inside the fuselage is not included)".format(S_ref_full * LENGTH_UNIT ** 2))
+    else:
+        S_ref_full = S_REF / LENGTH_UNIT ** 2
+    if C_REF is None:
+        x = mesh_from_file.geometry.x
+        mesh_from_file.topology.create_connectivity(2, 0)
+        mesh_from_file.topology.create_connectivity(2, 3)
+        wing_facets = tags.indices[np.isin(tags.values, wing_values)]
+        wing_nodes = dolfinx.mesh.entities_to_geometry(mesh_from_file, 2, wing_facets).ravel()
+        semi_span = comm.allreduce(float(x[wing_nodes, 1].max()) if len(wing_nodes) else -np.inf, MPI.MAX)
+        C_ref = S_ref_full / (2.0 * semi_span)
+        PETSc.Sys.Print("C_REF not set: S_ref / span = {:.4f} m (semi-span {:.4f} m)".format(
+            C_ref * LENGTH_UNIT, semi_span * LENGTH_UNIT))
+    else:
+        C_ref = C_REF / LENGTH_UNIT
+
+    # ------------------------------------------------------------------
+    # Flow model
+    # ------------------------------------------------------------------
+    # The free stream in the solver's units; alpha sets the inflow direction
+    boundary_dict = {'rho': 1.0, 'M': MACH, 'p': 1.0, 'alpha': attack}
+
+    # DG_windtunnel_model is a CSDL operation, so a recorder must be active
+    recorder = csdl.Recorder(inline=False)
+    recorder.start()
+
+    suffix = "aircraft_rans_M={:.3f}_a={:.2f}".format(MACH, ALPHA_DEG).replace(".", "_")
+    csdl_flow_model = DG_windtunnel_model(
+        mesh_from_file, boundary_dict, shape_parameterization=None,
+        wall_tags=wall_patches, symmetry_tags=SYMMETRY_PATCHES,
+        poly_order=0, gamma=GAMMA,
+        filename_suffix=suffix,
+        asm_overlap=args.asm_overlap, ilu_levels=args.ilu_levels,
+        model_class=CompressibleRANSModel,
+        model_kwargs={'Re': Re_per_length, 'T_inf_dim': T_STATIC, 'limiter': LIMITER,
+                      'sutherland_S_dim': SUTHERLAND_S},
+        # The half model's reference area is half the aircraft's; forces in N with p_inf
+        postprocessor_kwargs={'ref_area_dim': 0.5 * S_ref_full, 'ref_chord_dim': C_ref,
+                              'p_inf_dim': P_STATIC, 'L_ref_dim': LENGTH_UNIT})
+    # Pseudo-transient continuation from the free stream needs many steps
+    # (a few hundred for a transonic configuration)
+    csdl_flow_model.max_newton_iterations = args.max_iterations
+    # If PTC stalls on a transient: these fixed one on the STW wing
+    # csdl_flow_model.sim_model.ptc_settings.update(reject_factor=2, max_growth=1.5)
+    # Free the solver's matrices after the solve (no adjoint follows)
+    csdl_flow_model.release_solver_memory = True
+    csdl_flow_model.write_mesh_deformation = False
+    csdl_flow_model.set_up_sim()
+
+    # ------------------------------------------------------------------
+    # Solve
+    # ------------------------------------------------------------------
+    u, converged, forces = csdl_flow_model.solve_forward(attack)
+    recorder.stop()
+    if not converged:
+        PETSc.Sys.Print("WARNING: the flow solve did not converge; the forces below are of the last state")
+
+    post = csdl_flow_model.postprocessor
+    groups = dict(COMPONENTS)
+    groups["tail"] = COMPONENTS["HTP"] + COMPONENTS["VTP"]
+    parts = post.component_forces(groups, u_dof_vec=u)
+    # the components without "tail" partition the wall (or part of it)
+    partition = {k: v for k, v in parts.items() if k in COMPONENTS}
+
+    # ------------------------------------------------------------------
+    # Report: forces in N (half model and full aircraft), coefficients of the aircraft
+    # ------------------------------------------------------------------
+    F = post.force_scale                   # solver force unit -> N
+    rows = []
+    for name in list(COMPONENTS) + ["tail", "sum", "wall"]:
+        if name == "sum":
+            r = {k: sum(p[k] for p in partition.values()) for k in partition[next(iter(partition))]}
+        elif name == "wall":
+            r = dict(forces)
+            r["area"] = float("nan")
+        else:
+            r = parts[name]
+        D_f = r.get("D_friction", 0.0)
+        rows.append(dict(
+            component=name,
+            L_half_N=r["L"] * F, D_half_N=r["D"] * F,
+            D_pressure_half_N=(r["D"] - D_f) * F, D_friction_half_N=D_f * F,
+            L_N=2 * r["L"] * F, D_N=2 * r["D"] * F,
+            c_l=r["c_l"], c_d=r["c_d"],
+            c_d_pressure=r["c_d"] - r.get("c_d_friction", 0.0), c_d_friction=r.get("c_d_friction", 0.0),
+            wetted_area_half_m2=r["area"] * LENGTH_UNIT ** 2))
+
+    PETSc.Sys.Print("\nForces at M {:.3f}, alpha {:.2f} deg, p {:.0f} Pa, T {:.2f} K "
+                    "(S_ref {:.3f} m^2, c_ref {:.4f} m; full aircraft = 2 x half model):".format(
+                        MACH, ALPHA_DEG, P_STATIC, T_STATIC, S_ref_full * LENGTH_UNIT ** 2, C_ref * LENGTH_UNIT))
+    header = "{:<6} {:>14} {:>14} {:>9} {:>9} {:>9} {:>9}".format(
+        "", "L [N]", "D [N]", "c_l", "c_d", "c_d,p", "c_d,f")
+    PETSc.Sys.Print(header)
+    for r in rows:
+        PETSc.Sys.Print("{:<6} {:>14.1f} {:>14.1f} {:>9.5f} {:>9.5f} {:>9.5f} {:>9.5f}".format(
+            r["component"], r["L_N"], r["D_N"], r["c_l"], r["c_d"], r["c_d_pressure"], r["c_d_friction"]))
+    mismatch = abs(rows[-2]["D_N"] - rows[-1]["D_N"]) / max(abs(rows[-1]["D_N"]), 1e-300)
+    PETSc.Sys.Print("(sum: the components; wall: the whole wall; relative drag difference {:.2e})"
+                    .format(mismatch))
+
+    if comm.rank == 0:
+        out = "aircraft_analysis_{}.csv".format(suffix)
+        with open(out, "w", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        print("Written {}".format(out))
