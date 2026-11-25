@@ -543,8 +543,27 @@ class GreenGaussReconstruction:
 
     def make_problem(self, F_newton, J_newton):
         self.set_up()
+        # matrix_free_problem (set by the host model before its solver is built,
+        # for jacobian_mode "matfree_pc"): no assembled condensed Jacobian
+        matrix_free = bool(getattr(self, "matrix_free_problem", False))
         return CondensedGradientProblem(F_newton, J_newton, self.model.u_vec, self.G, self.gg_rhs,
-                                        self.update_gradient, self.inv_mass, jit_options=_JIT)
+                                        self.update_gradient, self.inv_mass, jit_options=_JIT,
+                                        matrix_free=matrix_free,
+                                        state_operator=self.forward_state_operator if matrix_free else None)
+
+    def forward_state_operator(self):
+        """M_G^-1 db/dU at the current state for the matrix-free Newton
+        operator: the structured W (x) I operator for Green-Gauss (no 18-by-6
+        blocks), else the assembled matrix. Owned by the caller (destroy())."""
+        self.set_up()
+        if getattr(self, "gradient_method", "green_gauss") == "green_gauss":
+            return self.state_operator()
+        a = self.gradient._form("U", lambda: ufl.derivative(
+            self.gg_rhs, self.model.u_vec, ufl.TrialFunction(self.model.u_vec.function_space)))
+        B = dolfinx.fem.petsc.assemble_matrix(a)
+        B.assemble()
+        B.diagonalScale(L=self.inv_mass)
+        return B
 
     def compact_forms(self, F):
         """(a_UU, a_UG): the compiled forms of dR_U/dU and dR_U/dG, cached for F."""

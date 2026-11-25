@@ -43,8 +43,10 @@ Solver defaults
 Pseudo-transient continuation from the free stream (use_ptc, CFL0 5), one
 Newton step per pseudo step; FGMRES on the exact condensed Jacobian,
 preconditioned with ASM(1)/ILU(2) of the compact gradient-frozen part
-(jacobian_mode "compact_pc", utils/gradient_condensation.py). Set
-direct_linear_solver for MUMPS on the exact Jacobian instead.
+(jacobian_mode "compact_pc", utils/gradient_condensation.py). jacobian_mode
+"matfree_pc" is the same solve with the exact operator applied matrix-free
+instead of assembled (less memory). Set direct_linear_solver for MUMPS on
+the exact Jacobian instead.
 """
 import ufl
 import dolfinx
@@ -148,10 +150,13 @@ class CompressibleRANSModel:
     def set_up_solver(self):
         flow = self.flow
         was_set_up = flow.solver_is_set_up
+        mode = "exact" if flow.direct_linear_solver else self.jacobian_mode
+        if not was_set_up and self.reconstruction is not None:
+            # matfree_pc: the Newton problem never allocates the assembled condensed Jacobian
+            self.reconstruction.matrix_free_problem = mode == "matfree_pc"
         flow.set_up_solver()
         if was_set_up:
             return
-        mode = "exact" if flow.direct_linear_solver else self.jacobian_mode
         if mode != "exact":
             flow.problem.configure_snes(flow.solver.snes, mode)
             flow.solver.krylov_solver.setFromOptions()

@@ -98,6 +98,10 @@ SYMMETRY_PATCHES = ["Symmetry"]
 # corner cell to the pressure floor, and the van Albada limiter fixed it, so
 # it is on here. None: unlimited MUSCL.
 LIMITER = "vanalbada"
+# Initial CFL number of the pseudo-transient continuation (the RANS model's
+# default is 5). A smaller first step is easier for the first linear solve,
+# whose FGMRES basis (up to 300 vectors) otherwise dominates the memory.
+CFL0 = 1.0
 # Conformity check of the tetrahedral split while reading (a sort of all
 # 103M faces on rank 0, ~1 min, a few GB); the split conforms by
 # construction, so it can be turned off once the mesh is known to pass.
@@ -124,6 +128,10 @@ def parse_args():
     p.add_argument("--s-ref", type=float, default=S_REF, help="reference area of the aircraft [m^2]")
     p.add_argument("--c-ref", type=float, default=C_REF, help="reference chord [m]")
     p.add_argument("--max-iterations", type=int, default=600, help="PTC step budget")
+    p.add_argument("--jacobian-mode", default="matfree_pc", choices=["matfree_pc", "compact_pc"],
+                   help="matfree_pc: the exact Newton operator applied matrix-free (~19 kB per tetrahedron "
+                        "less memory); compact_pc: assembled (default: %(default)s)")
+    p.add_argument("--cfl0", type=float, default=CFL0, help="initial PTC CFL number (default: %(default)s)")
     p.add_argument("--ilu-levels", type=int, default=2,
                    help="ILU fill levels of the ASM blocks (memory: 2 > 1 > 0)")
     p.add_argument("--asm-overlap", type=int, default=1, help="ASM overlap")
@@ -232,13 +240,17 @@ if __name__ == '__main__':
         asm_overlap=args.asm_overlap, ilu_levels=args.ilu_levels,
         model_class=CompressibleRANSModel,
         model_kwargs={'Re': Re_per_length, 'T_inf_dim': T_STATIC, 'limiter': LIMITER,
-                      'sutherland_S_dim': SUTHERLAND_S},
+                      'sutherland_S_dim': SUTHERLAND_S,
+                      # FGMRES on the exact condensed Jacobian, applied matrix-free;
+                      # ASM/ILU on its compact part (utils/gradient_condensation.py)
+                      'jacobian_mode': args.jacobian_mode},
         # The half model's reference area is half the aircraft's; forces in N with p_inf
         postprocessor_kwargs={'ref_area_dim': 0.5 * S_ref_full, 'ref_chord_dim': C_ref,
                               'p_inf_dim': P_STATIC, 'L_ref_dim': LENGTH_UNIT})
     # Pseudo-transient continuation from the free stream needs many steps
     # (a few hundred for a transonic configuration)
     csdl_flow_model.max_newton_iterations = args.max_iterations
+    csdl_flow_model.sim_model.ptc_settings["cfl0"] = args.cfl0
     # If PTC stalls on a transient: these fixed one on the STW wing
     # csdl_flow_model.sim_model.ptc_settings.update(reject_factor=2, max_growth=1.5)
     # Free the solver's matrices after the solve (no adjoint follows)

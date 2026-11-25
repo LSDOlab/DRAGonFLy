@@ -1326,6 +1326,8 @@ class CompressibleEulerModel():
             condensed = getattr(self.problem, "_condensed", None)
             if condensed is not None:
                 self._destroy_condensed(condensed)
+            if hasattr(self.problem, "release_operator"):
+                self.problem.release_operator()    # jacobian_mode "matfree_pc"
             self.problem._A.destroy()
             self.problem._b.destroy()
             self.problem = None
