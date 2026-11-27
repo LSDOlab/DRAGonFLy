@@ -53,7 +53,33 @@ derivatives of the drag and of the constraints that the full-order evaluations c
 parameter in that distance by ||dF/dp_j||. Before the first gradient there are none, and the distance is
 unweighted.
 
+The mesh warp is the full IDW warp for every evaluation, ROM and full-order alike (--mesh-warp full, the default),
+with the kd-tree pruning tolerance err_tol = 5e-4 (--warp-err-tol). On the STW L3 mesh (3 ranks; examples/
+err_tol_study) a warp then takes ~4.2 s forward and ~6.0 s reverse, against ~22 s and ~30 s at 1e-5, with the same
+mesh quality at designs out to the variable bounds and interior motions within ~0.27 of the local node spacing
+of the 1e-5 warp's (gradients of near-wall functionals within ~3e-5 of 1e-4's).
+
+The reduced warp (--mesh-warp rom; core/meshwarping_rom.py) is the alternative: every evaluation the ROM solves
+(the subproblems) uses it, and every full-order evaluation (the centers, the trial points, and a subproblem design
+the ROM could not solve, which is then repeated) the full IDW warp at --warp-err-tol
+(utils/trust_region_optimization.py, _evaluate). On the November L3 runs (8
+ranks) a full IDW warp took ~23 s forward and ~30 s reverse, one reverse per output row of every gradient, which
+summed to more than the solves. The warp is exactly linear in its surface features, so the reduced warp projects
+each design's features onto earlier full warps instead, forward and reverse:
+- its displacement part is exact for every design: the wall moves by B (C - C0), the FFD basis at the wall times
+  the control-point change, whatever the planform, section and twist maps, so the rotation-free warps of the 50
+  control-point fields (one packed warp each, plus one) span it;
+- its rotation part comes from full warps at seed designs (each variable at its bounds, plus --warp-rom-seed-random
+  Latin-hypercube designs; evaluated outside the optimization graph); it approximates the full warp's.
+A reduced warp is accepted when its mesh is valid and meets the boundary motion: at every cell corner det J / det J0
+>= --warp-rom-min-jacobian-ratio and the scaled Jacobian over its baseline value >= --warp-rom-min-scaled-jacobian,
+and every wall node is within 1e-14 of its prescribed motion (the rows are written directly). Otherwise the design is warped in full and
+the warp added to the basis. --warp-rom-tol optionally also limits the estimated deviation from the full warp.
+The seeding costs ~50 + 2 x 43 + 10 ~ 150 warps on the first evaluation (--warp-rom-seed-one-sided: ~100); the
+wall rows stay exact either way, and the warp summary at the end gives the counts and times.
+
     OMP_NUM_THREADS=1 mpirun -n 8 python wing_opt_rans_pod.py [--hyper-reduction {mdeim,none}] [--rb-size 20]
+        [--mesh-warp {full,rom}] [--warp-err-tol 5e-4]
 
 The trust-region iterations are stored in data_store.trust_region_iterations, and the DataStore in
 Result_dicts/TRRB_<suffix>.npy (also when the run stops early).
@@ -144,6 +170,30 @@ if __name__ == '__main__':
     parser.add_argument("--write-every-iteration", action="store_true",
                         help="write the DataStore (Result_dicts/TRRB_<suffix>.npy) after every trust-region "
                              "iteration, replacing the previous one, instead of only at the end")
+    parser.add_argument("--mesh-warp", choices=["full", "rom"], default="full",
+                        help="the mesh warp: the full IDW warp for every evaluation (default), or its reduced-order "
+                             "model for the ROM's evaluations (DG_windtunnel_model(mesh_warp_rom=True), "
+                             "core/meshwarping_rom.py, module docstring)")
+    parser.add_argument("--warp-err-tol", type=float, default=5e-4,
+                        help="kd-tree pruning tolerance of the IDW warp (IDWarp_jax err_tol; default 5e-4), for the "
+                             "full warps (and the reduced warp's snapshots)")
+    parser.add_argument("--warp-rom-min-jacobian-ratio", type=float, default=0.1,
+                        help="reduced warp acceptance: smallest corner det J / det J0 (default 0.1)")
+    parser.add_argument("--warp-rom-min-scaled-jacobian", type=float, default=0.5,
+                        help="reduced warp acceptance: smallest corner scaled Jacobian over its baseline value "
+                             "(default 0.5)")
+    parser.add_argument("--warp-rom-tol", type=float, default=None,
+                        help="reduced warp: optional limit on its indicator, an estimate of the deviation from the "
+                             "full warp over the local node spacing (default: none; it is loose by ~1e4 on L3)")
+    parser.add_argument("--warp-rom-basis", choices=["global", "local_weighted"], default="global",
+                        help="reduced warp: the POD basis of the rotation part (default global)")
+    parser.add_argument("--warp-rom-rb-size", type=int, default=None,
+                        help="reduced warp: rotation basis width (default: every direction for global, 20 for "
+                             "local_weighted)")
+    parser.add_argument("--warp-rom-seed-random", type=int, default=10,
+                        help="reduced warp: Latin-hypercube seed designs on top of the +-bound ones (default 10)")
+    parser.add_argument("--warp-rom-seed-one-sided", action="store_true",
+                        help="reduced warp: seed each variable at its upper bound only (half the seed warps)")
     args = parser.parse_args()
 
     # The Simple Transonic Wing's L3 grid: 12 structured blocks in CGNS, read with PyVista and merged
@@ -209,7 +259,7 @@ if __name__ == '__main__':
     # FFD block: (chord, span, vertical). Three spanwise sections (root, mid-span, tip) are the
     # stations of the section variables; the chordwise basis is a quartic Bezier (5 control points),
     # which holds the thickness and camber modes below exactly.
-    ffd_bspline_deg = [4, 4, 1]
+    ffd_bspline_deg = [4, 2, 1]
     ffd_shape = [5, 5, 2]
     ffd_block_corner_list = [[(-0.1, -1e-8, 0.32), (5.1, -1e-8, -0.3)], [(7.4, 14.1, 0.32), (9.1, 14.1, -0.3)]]
 
@@ -280,12 +330,32 @@ if __name__ == '__main__':
         methods=("mdeim",), drive="mdeim", mdeim_n_modes=args.mdeim_modes, mdeim_max_rank=args.mdeim_max_rank,
         mdeim_max_snapshots_per_solve=args.mdeim_snapshots_per_solve) if args.hyper_reduction == "mdeim" else None
 
+    # The reduced-order mesh warp (module docstring): seeded on the first warp, rotation basis global
+    # unless asked otherwise
+    if args.mesh_warp == "rom":
+        warp_rb_size = args.warp_rom_rb_size
+        if warp_rb_size is None and args.warp_rom_basis == "local_weighted":
+            warp_rb_size = 20
+        mesh_warp_kwargs = dict(mesh_warp_rom=True, mesh_warp_rom_options=dict(
+            tol=args.warp_rom_tol, min_jacobian_ratio=args.warp_rom_min_jacobian_ratio,
+            min_scaled_jacobian_ratio=args.warp_rom_min_scaled_jacobian, basis_mode=args.warp_rom_basis, rb_size=warp_rb_size,
+            seed_random=args.warp_rom_seed_random, seed_one_sided=args.warp_rom_seed_one_sided))
+    else:
+        mesh_warp_kwargs = dict(mesh_warp_rom=False)
+    mesh_warp_kwargs["mesh_warp_err_tol"] = args.warp_err_tol
+    PETSc.Sys.Print("Mesh warp: {}, err_tol {:.0e}".format(
+        "full IDW warp" if args.mesh_warp == "full" else
+        "full IDW warp for the full-order evaluations, reduced-order for the ROM's, options {}".format(
+            mesh_warp_kwargs["mesh_warp_rom_options"]), args.warp_err_tol))
+
     csdl_flow_model = DG_windtunnel_model(mesh_from_file, boundary_dict, shape,
                                           mesh_inner_bdry_function=wing_inner_bdry_function,
                                           poly_order=poly_o, gamma=1.4,
-                                          filename_suffix="wing_opt_rans_fuelburn_trrb_frozen_{}{}{}_L3mesh_p=0_M=0_77".format(
+                                          filename_suffix="wing_opt_rans_fuelburn_trrb_frozen_{}{}{}{}_L3mesh_p=0_M=0_77".format(
                                               args.basis, args.rb_size,
-                                              "_mdeim" if hyper_reduction is not None else ""),
+                                              "_mdeim" if hyper_reduction is not None else "",
+                                              "_romwarp" if args.mesh_warp == "rom" else "")
+                                          + "_warptol{:.0e}".format(args.warp_err_tol),
                                           asm_overlap=1, ilu_levels=2,
                                           model_class=CompressibleRANSModel,
                                           model_kwargs={'Re': Re, 'T_inf_dim': T_dim},
@@ -296,7 +366,8 @@ if __name__ == '__main__':
                                           # solve is stored in the DataStore
                                           compute_all_adjoint_errors=False,
                                           profile_phases=True,
-                                          hyper_reduction=hyper_reduction)
+                                          hyper_reduction=hyper_reduction,
+                                          **mesh_warp_kwargs)
     # Pseudo-transient continuation from the free stream needs many more steps
     # than a plain Newton solve (~60 for a 2D airfoil at M 0.7; more for a
     # transonic wing).
@@ -599,6 +670,9 @@ if __name__ == '__main__':
                         "full-order solves".format(fuel_burn_fom, ", ".join(margins), trrb.reason,
                                                    len(trrb.iterations), trrb.n_full_order))
     finally:
+        # the warp's counts and times (full/reduced, forward/reverse, seeds), which the DataStore's phase
+        # times do not hold
+        PETSc.Sys.Print(csdl_flow_model.mesh_warper.rom_summary())
         # the DataStore also when the run stops early
         if mesh_from_file.comm.Get_rank() == 0:
             csdl_flow_model.data_store.write_store_to_numpy_file(save_filename=data_store_file)

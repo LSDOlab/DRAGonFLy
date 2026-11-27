@@ -309,6 +309,15 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
             self.windtunnel.previous_solution = center['solution']
         try:
             out = self._evaluate(x, np.inf, derivatives, bypass_repeat=True)
+            warper = getattr(self.windtunnel, 'mesh_warper', None)
+            if not out['rom'] and warper is not None and warper.last_warp_reduced:
+                # the full-order model solved on the reduced warp's mesh: a full-order query gets the full
+                # warp, so solve again on it (a repeat of the design the full-order model solved last,
+                # restarted from that solution; its snapshot is kept)
+                self.printer("TR-RB: the full-order model solved a subproblem design on the reduced mesh "
+                             "warp; repeating it with the full warp")
+                with self._rom_skipped():
+                    out = self._evaluate(x, 0.0, derivatives)
         except Exception as error:
             self.printer("TR-RB: model evaluation failed ({}: {})".format(
                 type(error).__name__, str(error).splitlines()[0][:160]))

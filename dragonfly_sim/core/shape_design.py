@@ -49,6 +49,36 @@ from dragonfly_sim.utils.ffd_dv_utils import (ShapeDVSet, cp_dv_directions, buil
 from dragonfly_sim.utils.meshwarping_utils import inner_bdry_function_from_corner_list
 
 
+def _release_recorder(recorder):
+    """Free a stopped, temporary csdl recorder's graphs. csdl's manager lists every
+    recorder ever built (for printing only), and its graphs, loop bodies included,
+    are rustworkx graphs, which the garbage collector does not traverse: the cycles
+    through them (node -> recorder -> graph -> node) are never collected unless
+    the graphs are emptied."""
+    built = recorder.manager.constructed_recorders
+    if recorder in built:
+        built.remove(recorder)
+    graphs = list(recorder.graph_to_tree_node_map)
+    seen = set()
+    while graphs:
+        graph = graphs.pop()
+        if id(graph) in seen:
+            continue
+        seen.add(id(graph))
+        for node in graph.rxgraph.nodes():
+            sub = getattr(node, "get_subgraph", None)
+            if callable(sub):
+                try:
+                    graphs.append(sub())
+                except Exception:
+                    pass
+        graph.rxgraph.clear()
+        graph.node_table.clear()
+    recorder.graph_to_tree_node_map.clear()
+    recorder.node_graph_map.clear()
+    recorder.active_graph_stack.clear()
+
+
 class FFDShapeParameterization:
     """An FFD block around the wall plus the design-variable layers that move it.
 
@@ -184,6 +214,12 @@ class FFDShapeParameterization:
             return self._coefficients
         if self.dvs is None:
             raise RuntimeError("call declare_design_variables() first")
+        self._coefficients = self._build_coefficients()
+        return self._coefficients
+
+    def _build_coefficients(self):
+        """The coefficient pipeline on the layers' current variables, in the
+        active recorder (uncached)."""
         coefficients = self.ffd.baseline_variable()
 
         sectional_layers = [layer for layer in self.layers if layer.principal_dim is not None]
@@ -203,7 +239,6 @@ class FFDShapeParameterization:
 
         for layer in self.layers:
             coefficients = layer.additive(coefficients)
-        self._coefficients = coefficients
         return coefficients
 
     def wall_displacement(self):
@@ -258,6 +293,121 @@ class FFDShapeParameterization:
             params.extend(scale * (lower + u * (upper - lower)))
         displacements = [np.tensordot(p, D, axes=1) for p in params]
         return displacements, params
+
+    def wall_displacements_at(self, parameter_vectors):
+        """Replicated ``(M_global, dim)`` numpy wall displacements at the given
+        designs (full ``parameter_vector()`` values, unscaled), for any layers.
+
+        The designs are evaluated in a temporary inline csdl recorder, on fresh
+        variables swapped into the layers: its graph is built once and
+        re-executed per design, so the drivers' graph and its variables are left
+        untouched. Call after declare_design_variables(); every rank gets the
+        same result.
+        """
+        if self.dvs is None:
+            raise RuntimeError("call declare_design_variables() first")
+        old = list(self.dvs.variables)
+        sizes = [int(np.prod(v.shape)) for v in old]
+        offsets = np.concatenate([[0], np.cumsum(sizes)])
+        designs = [np.asarray(p, dtype=np.float64).ravel() for p in parameter_vectors]
+        for p in designs:
+            if p.size != offsets[-1]:
+                raise ValueError("design vector of size {}, expected {}".format(p.size, offsets[-1]))
+        if not designs:
+            return []
+        saved = [(layer, dict(vars(layer))) for layer in self.layers]
+
+        def restore():
+            for layer, state in saved:
+                vars(layer).clear()
+                vars(layer).update(state)
+
+        def values(p):
+            return [p[a:b].reshape(v.shape).copy() for v, a, b in zip(old, offsets[:-1], offsets[1:])]
+
+        out = []
+        recorder = csdl.Recorder(inline=True)
+        recorder.start()
+        try:
+            fresh = [csdl.Variable(value=x) for x in values(designs[0])]
+            mapping = {id(v): f for v, f in zip(old, fresh)}
+            for layer, state in saved:
+                for key, value in state.items():
+                    if id(value) in mapping:
+                        setattr(layer, key, mapping[id(value)])
+                    elif isinstance(value, dict) and any(id(v) in mapping for v in value.values()):
+                        setattr(layer, key, {k: mapping.get(id(v), v) for k, v in value.items()})
+            disp = self.ffd.wall_displacement(self._build_coefficients())
+            restore()
+            for i, p in enumerate(designs):
+                if i > 0:
+                    for f, x in zip(fresh, values(p)):
+                        f.value = x
+                    recorder.execute()
+                out.append(np.array(disp.value, dtype=np.float64).reshape(self.ffd.M_global, self.ffd.dim))
+        finally:
+            recorder.stop()
+            restore()
+            _release_recorder(recorder)
+        return out
+
+    def control_point_wall_fields(self):
+        """(n_control_points, M_global): the wall displacement per unit motion of
+        each FFD control point (in any one coordinate direction) -- the columns
+        of the FFD basis matrix. Every wall displacement any layer produces is
+        B (C - C0) = sum_j B[:, j] (C_j - C0_j), so these fields, times each
+        coordinate direction, span them all."""
+        ffd = self._require_setup()
+        B = ffd.block.space.compute_basis_matrix(ffd.wall_parametric_coordinates)
+        B = B.toarray() if sps.issparse(B) else np.asarray(B)
+        if B.shape != (ffd.M_global, int(np.prod(ffd.shape))):
+            raise RuntimeError("unexpected FFD basis matrix shape {}".format(B.shape))
+        return np.ascontiguousarray(B.T)
+
+    def warp_rom_seeds(self, scale=1.0, n_random=10, one_sided=False, rng_seed=0):
+        """Initial snapshots of a reduced-order mesh warp (IDWarp_jax's
+        ``rom_seed_fn``): a dict with
+
+        ``designs``: ``(wall_displacements, parameter_vectors)`` at the baseline
+            design with one variable entry moved ``scale`` times the way to its
+            upper (and, unless ``one_sided``, lower) bound, plus ``n_random``
+            Latin-hypercube designs within ``scale`` times the bounds about the
+            baseline; entries whose bounds equal the baseline value are skipped.
+        ``displacement_fields``: with any nonlinear layer (planform, sectional),
+            ``control_point_wall_fields()``, whose rotation-free warps make the
+            displacement part of the reduced warp exact for every design (the
+            design seeds alone span only the displacements of linear layers).
+            None when every layer is a ControlPointMotions: its design seeds
+            already span them (seed_wall_displacements, unchanged).
+        ``baseline``: the baseline design vector (the fields' snapshots are
+            recorded at it).
+        """
+        if self.dvs is None:
+            raise RuntimeError("call declare_design_variables() first")
+        if all(isinstance(layer, ControlPointMotions) for layer in self.layers):
+            return {'designs': self.seed_wall_displacements(scale=scale, n_random=n_random,
+                                                            one_sided=one_sided, rng_seed=rng_seed),
+                    'displacement_fields': None, 'baseline': np.zeros(self.dvs.size)}
+        p0 = np.concatenate([np.asarray(v.value, dtype=np.float64).ravel() for v in self.dvs.variables])
+        lower = np.concatenate([np.broadcast_to(np.asarray(dv.lower, dtype=np.float64), dv.shape).ravel()
+                                for dv in self.dvs.dvs])
+        upper = np.concatenate([np.broadcast_to(np.asarray(dv.upper, dtype=np.float64), dv.shape).ravel()
+                                for dv in self.dvs.dvs])
+        params = []
+        for k in range(p0.size):
+            for bound in ((upper[k],) if one_sided else (upper[k], lower[k])):
+                if bound != p0[k]:
+                    p = p0.copy()
+                    p[k] = p0[k] + scale * (bound - p0[k])
+                    params.append(p)
+        if n_random:
+            rng = np.random.default_rng(rng_seed)
+            strata = np.stack([rng.permutation(n_random) for _ in range(p0.size)], axis=1)
+            u = (strata + rng.uniform(size=(n_random, p0.size))) / n_random
+            lo, hi = p0 + scale * (lower - p0), p0 + scale * (upper - p0)
+            params.extend(lo + u * (hi - lo))
+        return {'designs': (self.wall_displacements_at(params), params),
+                'displacement_fields': self.control_point_wall_fields(), 'baseline': p0}
 
     def outputs(self):
         """Constraint quantities of the layers: ``{layer.name: {...}}`` for the

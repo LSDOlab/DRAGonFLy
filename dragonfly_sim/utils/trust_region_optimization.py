@@ -155,11 +155,18 @@ class TrustRegionModelManagement:
     def _evaluate(self, x, eta, derivatives, bypass_repeat=False):
         """The problem's values (and gradients) at x, with the ROM's eta_threshold at eta for this
         evaluation (0: full order; inf: any finite ROM solution); bypass_repeat makes the windtunnel try
-        the ROM also at the design the full-order model solved last. Counts full-order solves."""
+        the ROM also at the design the full-order model solved last. Counts full-order solves.
+
+        The mesh warp follows the query (DG_windtunnel_model.mesh_warp_mode): a full-order query (eta 0, or
+        no ROM) gets the full IDW warp, a ROM query the reduced warp (with mesh_warp_rom; otherwise the full
+        warp throughout). A ROM query that falls back to the full-order solve has then solved on the reduced
+        warp's mesh; TrustRegionReducedBasis repeats such designs with the full warp."""
         if bypass_repeat:
             self.windtunnel._fom_design = None
         evals = self.prob.model_evals
-        with self._threshold(eta):
+        warp_mode = getattr(self.windtunnel, 'mesh_warp_mode', None)
+        warp = contextlib.nullcontext() if warp_mode is None else warp_mode(self.rom is not None and eta > 0.0)
+        with self._threshold(eta), warp:
             if derivatives:
                 self.prob.check_if_warm_and_compute_derivatives(x, force_rerun=True)
             else:

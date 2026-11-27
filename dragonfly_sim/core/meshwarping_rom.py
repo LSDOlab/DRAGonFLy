@@ -207,6 +207,74 @@ def warp_rom_node_data(mesh_obj, interior_local_idx, wall_coords, k=8):
     return nbr, weight, msh.comm.allreduce(local_h, op=MPI.MIN), h[idx] if idx.size else np.zeros(0)
 
 
+class CornerQuality:
+    """Corner-Jacobian quality of this rank's owned cells under node motions,
+    relative to the baseline mesh: the acceptance test of a reduced warp.
+
+    At every corner of a cell (every vertex of a hexahedron or quadrilateral,
+    the one Jacobian of a simplex) the Jacobian determinant det J is formed
+    from the edges to its neighbouring vertices, and the scaled Jacobian
+    det J / prod |edges|. ``evaluate(motions)`` returns the global minima over
+    all corners of det J / det J0 (positive and not collapsed) and of the scaled
+    Jacobian over its baseline value (not sheared), so a warp is judged on the
+    cells it produces, independently of how close it is to the full warp.
+    Ratios to the baseline make the test indifferent to the cell orientation
+    and to the anisotropy of boundary-layer cells. Collective (one ghost
+    scatter, one Allreduce).
+    """
+
+    def __init__(self, mesh_obj):
+        import dolfinx
+        self._dolfinx = dolfinx
+        msh = mesh_obj.mesh
+        self.comm = msh.comm
+        self.dim = msh.geometry.dim
+        self.n_owned = mesh_obj.n_owned_nodes
+        self.index_map = msh.geometry.index_map()
+        tdim = msh.topology.dim
+        n_cells = msh.topology.index_map(tdim).size_local
+        dofmap = np.asarray(msh.geometry.dofmaps[0] if hasattr(msh.geometry, "dofmaps")
+                            else msh.geometry.dofmap)[:n_cells]
+        name = msh.topology.cell_name()
+        if name in ("hexahedron", "quadrilateral"):
+            if dofmap.shape[1] != 2 ** tdim:
+                raise NotImplementedError("CornerQuality: {} with {} geometry nodes".format(name, dofmap.shape[1]))
+            # tensor-product vertex numbering: the neighbour of vertex i along axis k is i ^ 2^k
+            corners = [[i] + [i ^ (1 << k) for k in range(tdim)] for i in range(2 ** tdim)]
+        elif name in ("triangle", "tetrahedron"):
+            if dofmap.shape[1] != tdim + 1:
+                raise NotImplementedError("CornerQuality: {} with {} geometry nodes".format(name, dofmap.shape[1]))
+            corners = [list(range(tdim + 1))]
+        else:
+            raise NotImplementedError("CornerQuality: cell type {}".format(name))
+        if tdim != self.dim:
+            raise NotImplementedError("CornerQuality: manifold meshes")
+        corners = np.asarray(corners)
+        self.origin = dofmap[:, corners[:, 0]]                   # (n_cells, n_corners)
+        self.ends = dofmap[:, corners[:, 1:]]                    # (n_cells, n_corners, tdim)
+        self.X0 = np.array(mesh_obj.baseline_nodes[:, :self.dim], copy=True)
+        self.det0, self.sj0 = self._corners(self.X0)
+        if self.det0.size and np.any(self.det0 == 0.0):
+            raise RuntimeError("CornerQuality: degenerate baseline cells")
+        self._vec = dolfinx.la.vector(self.index_map, bs=self.dim)
+
+    def _corners(self, X):
+        E = X[self.ends] - X[self.origin][:, :, None, :]        # (n_cells, n_corners, tdim, dim)
+        det = np.linalg.det(E)
+        sj = det / np.prod(np.linalg.norm(E, axis=-1), axis=-1)
+        return det, sj
+
+    def evaluate(self, motions_owned):
+        """(min det J / det J0, min scaled Jacobian / its baseline value) over all
+        corners of all cells, for owned-node motions (n_owned, dim). Collective."""
+        self._vec.array[:self.n_owned * self.dim] = np.asarray(motions_owned)[:, :self.dim].ravel()
+        self._vec.scatter_forward()
+        X = self.X0 + self._vec.array.reshape(-1, self.dim)
+        det, sj = self._corners(X)
+        local = (float((det / self.det0).min()), float((sj / self.sj0).min())) if det.size else (np.inf, np.inf)
+        return tuple(self.comm.allreduce(v, op=MPI.MIN) for v in local)
+
+
 class _FeatureBlock:
     """One part of the features (u: 3 per row, or M - I: 9 per row) in a
     PODBasis with companions: its distributed Vec (whole rows per rank), the
@@ -234,16 +302,23 @@ class _FeatureBlock:
     def n_snapshots(self):
         return self.pod.snapshot_matrix.n_snapshots
 
-    def add(self, z_rows, v_local, p):
+    def add(self, z_rows, v_local, p, tag=None):
         self.set(z_rows)
+        if self.vec.norm(PETSc.NormType.INFINITY) == 0.0:
+            # z = 0 has the response A z = 0: nothing to add (e.g. the symmetry
+            # offset on an exact symmetry plane), and an empty first snapshot
+            # would leave the POD's snapshot count behind its parameter list
+            return False
         self.companion.getArray()[:] = np.asarray(v_local, dtype=np.float64).ravel()
         added = self.pod.snapshot_matrix.process_and_append_to_snapshot_lists(
-            self.vec, np.asarray(p, dtype=np.float64).ravel().copy(), companion=self.companion)
+            self.vec, np.asarray(p, dtype=np.float64).ravel().copy(), tag=tag, companion=self.companion)
         self.n_added += 1
         self.basis_key = None
         return added
 
     def ensure_basis(self, p, rb_size, basis_kwargs):
+        if self.n_snapshots == 0:
+            return              # project/reverse treat an empty block as a zero map
         p = np.asarray(p, dtype=np.float64).ravel()
         mode = self.pod.basis_mode
         key = (self.n_added,) if mode == 'global' else (self.n_added, p.tobytes())
@@ -278,8 +353,9 @@ class _FeatureBlock:
 class WarpROM:
     """The reduced warp: a displacement block and a rotation block (module docstring).
 
-    The displacement block is always a global basis (its job is to be exact on
-    the span of the shape variables). The rotation block takes PODBasis's
+    The displacement block is always a global, untruncated basis (its job is to
+    be exact on the span of the shape variables; ``max_rank`` applies to the
+    rotation block only). The rotation block takes PODBasis's
     options: ``basis_mode`` 'global' (every direction, rebuilt when a snapshot
     is added) or 'local_weighted' (distance-weighted around the current design
     ``p``, rebuilt per design), ``rb_size``, ``weightfunction``,
@@ -305,7 +381,7 @@ class WarpROM:
         self.basis_kwargs = dict(weightfunction=weightfunction, n_nonzero_weights=n_nonzero_weights,
                                  cubic_cutoff=cubic_cutoff)
         self.u = _FeatureBlock(comm, self.n_rows, slice(0, 3), self.n_comp, basis_mode='global',
-                               max_rank=max_rank, qr_rank_tol=qr_rank_tol)
+                               max_rank=None, qr_rank_tol=qr_rank_tol)
         self.m = _FeatureBlock(comm, self.n_rows, slice(3, 12), self.n_comp, basis_mode=basis_mode,
                                centering=centering, max_rank=max_rank, qr_rank_tol=qr_rank_tol) \
             if rotations else None
@@ -339,9 +415,11 @@ class WarpROM:
         res_max = self.comm.allreduce(float(res.max()) if res.size else 0.0, op=MPI.MAX)
         return v.reshape(self.n_interior_local, self.dim), res_max
 
-    def add_displacement_snapshot(self, z, v_u, p):
-        """A rotation-free warp v_u = A_u u of the features' u. Collective."""
-        return self.u.add(self._rows(z), v_u, p)
+    def add_displacement_snapshot(self, z, v_u, p, tag=None):
+        """A rotation-free warp v_u = A_u u of the features' u. Collective. Snapshots
+        of one design (``p``) are told apart by ``tag`` (PODBasis drops a repeated
+        parameter vector among snapshots of one tag)."""
+        return self.u.add(self._rows(z), v_u, p, tag=tag)
 
     def add_rotation_snapshot(self, z, v_m, p):
         """v_m = full warp - A_u u, the rotation part of the warp of z. Collective."""

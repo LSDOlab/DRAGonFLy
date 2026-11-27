@@ -43,7 +43,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                  asm_overlap=None, ilu_levels=None,
                  model_class=CompressibleEulerModel, model_kwargs=None,
                  reduced_order_model=None, compute_all_adjoint_errors=False, profile_phases=False,
-                 hyper_reduction=None, mesh_warp_rom=False, mesh_warp_rom_options=None):
+                 hyper_reduction=None, mesh_warp_rom=False, mesh_warp_rom_options=None,
+                 mesh_warp_err_tol=1e-5):
         """
         boundary_dict: the free-stream state {'rho', 'p', 'M', 'alpha'} (density,
         pressure, Mach number, angle of attack in rad). The whole outer boundary
@@ -122,20 +123,33 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         kd-tree warp, forward and reverse. Wall displacements stay exact; a design
         whose error indicator exceeds the tolerance is warped in full and added.
         The basis is seeded on the first warp from the shape parameterization
-        (FFDShapeParameterization.seed_wall_displacements).
-        mesh_warp_rom_options: dict with 'tol' (default 1: IDWarp_jax's rom_tol, the
-        bound on a conservative estimate of the interior motion error over the local
-        node spacing), the seeding options 'seed_scale' (1.0: seeds at the
+        (FFDShapeParameterization.warp_rom_seeds: designs at the bounds, and with
+        nonlinear layers such as WingShape also the FFD control-point fields,
+        which make the reduced warp's wall-displacement part exact).
+        mesh_warp_rom_options: dict with the acceptance test of a reduced warp (a valid
+        mesh that meets the boundary motion; IDWarp_jax): 'min_jacobian_ratio' (0.1)
+        and 'min_scaled_jacobian_ratio' (0.5), the corner det J and scaled Jacobian
+        over their baseline values, 'boundary_tol' (1e-14: the largest offset of a
+        wall or anchor node from its prescribed motion), and the optional 'tol' (None: IDWarp_jax's
+        rom_tol, a limit on the estimated deviation from the full warp), the seeding options 'seed_scale' (1.0: seeds at the
         design-variable bounds), 'seed_random' (10 Latin-hypercube designs on top of
         the +-bound ones) and 'seed_one_sided' (False), and WarpROM's options for
         the rotation part ('basis_mode' 'global' or 'local_weighted', 'rb_size',
         'weightfunction', 'n_nonzero_weights', 'cubic_cutoff', 'centering',
         'max_rank', 'qr_rank_tol').
+        Which warp a query gets is set by mesh_warp_mode(reduced): an optimizer that
+        knows whether it queries the full-order model or the ROM (utils/
+        trust_region_optimization.py) warps full-order queries in full and ROM
+        queries with the reduced warp.
+        mesh_warp_err_tol: the kd-tree pruning tolerance of the IDW warp (default
+        1e-5; IDWarp_jax err_tol), for the full warps and the reduced warp's
+        snapshots alike.
         """
         super().__init__()
 
         self.mesh_warp_rom = bool(mesh_warp_rom)
         self.mesh_warp_rom_options = dict(mesh_warp_rom_options or {})
+        self.mesh_warp_err_tol = float(mesh_warp_err_tol)
 
         self.asm_overlap = asm_overlap
         self.ilu_levels = ilu_levels
@@ -366,15 +380,19 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             rom_kwargs = {}
             if self.mesh_warp_rom:
                 opts = dict(self.mesh_warp_rom_options)
-                tol = opts.pop('tol', 1.0)
+                tol = opts.pop('tol', None)
+                quality_kw = dict(rom_min_jacobian_ratio=opts.pop('min_jacobian_ratio', 0.1),
+                                  rom_min_scaled_jacobian_ratio=opts.pop('min_scaled_jacobian_ratio', 0.5),
+                                  rom_boundary_tol=opts.pop('boundary_tol', 1e-14))
                 seed_kw = dict(scale=opts.pop('seed_scale', 1.0), n_random=opts.pop('seed_random', 10),
                                one_sided=opts.pop('seed_one_sided', False))
                 shape = self.shape_parameterization
                 # lazily: the design variables are declared after set_up_sim
-                rom_kwargs = dict(rom=True, rom_tol=tol, rom_options=opts,
-                                  rom_seed_fn=lambda: shape.seed_wall_displacements(**seed_kw))
+                rom_kwargs = dict(rom=True, rom_tol=tol, rom_options=opts, **quality_kw,
+                                  rom_seed_fn=lambda: shape.warp_rom_seeds(**seed_kw))
             self.mesh_warper = IDWarp_jax(self.mesh, wall_meshtag_val=self.WALL_TAG,
-                                          anchor_meshtag_vals=(self.FARFIELD_TAG,), err_tol=1e-5,
+                                          anchor_meshtag_vals=(self.FARFIELD_TAG,),
+                                          err_tol=self.mesh_warp_err_tol,
                                           **rom_kwargs)
 
             PETSc.Sys.Print("Initialized mesh warping object")
@@ -474,6 +492,21 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             raise RuntimeError("deform_mesh needs a shape parameterization")
         shape = self.shape_parameterization
         return self.mesh_warper.evaluate(shape.wall_displacement(), shape.parameter_vector())
+
+    @contextlib.contextmanager
+    def mesh_warp_mode(self, reduced):
+        """Within the block, the mesh warp is the reduced one (reduced=True; the
+        default with mesh_warp_rom) or the full IDW warp (False), forward and
+        reverse. Nothing changes without mesh_warp_rom."""
+        warper = getattr(self, 'mesh_warper', None)
+        if warper is None or getattr(warper, 'rom', None) is None:
+            yield
+            return
+        before, warper.rom_enabled = warper.rom_enabled, bool(reduced)
+        try:
+            yield
+        finally:
+            warper.rom_enabled = before
 
     def evaluate(self, mesh_node_motions:csdl.Variable = None, shape_parameters:csdl.Variable = None,
                  alpha:csdl.Variable = None):
