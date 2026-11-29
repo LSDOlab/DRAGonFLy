@@ -292,6 +292,15 @@ class TimeIntegrator:
         a little, so the flow is near its new steady state, and ramping the
         CFL up from cfl0 again would only repeat the early steps. A step
         that is too bold is rejected and the CFL cut, as always.
+
+        Convergence: |R| < tol, tol = model.residual_conv_limit (absolute),
+        or with model.residual_conv_rtol set, max(that, rtol |R_ref|):
+        R_ref is model.residual_reference if set (e.g. the initial residual
+        of the run a restart continues), else this solve's initial |R|; it
+        is kept as self.residual_reference.
+        model.ptc_step_callback, if set, is called after every accepted step
+        as callback(step, cfl, residual, controller); step counts this
+        solve's pseudo steps, rejected ones included.
         """
         m = self.model
         if self.term.physical:
@@ -314,6 +323,16 @@ class TimeIntegrator:
         max_it_saved, m.solver.max_it = m.solver.max_it, 1
         r_prev = m._assemble_physical_residual()
         self._print("[ptc] initial |R| = {:.6e}".format(r_prev))
+        rtol = getattr(m, "residual_conv_rtol", None)
+        # the reference of the relative tolerance (None without one), e.g. for a checkpoint
+        self.residual_reference = None
+        if rtol is not None:
+            ref = getattr(m, "residual_reference", None)
+            ref = r_prev if ref is None else float(ref)
+            self.residual_reference = ref
+            tol = max(tol, float(rtol) * ref)
+            self._print("[ptc] tolerance |R| < {:.3e} (relative {:.1e} of {:.6e})".format(tol, rtol, ref))
+        callback = getattr(m, "ptc_step_callback", None)
         m.solver_converged = r_prev < tol
         it = 0
         while not m.solver_converged and it < max_steps:
@@ -340,6 +359,8 @@ class TimeIntegrator:
                 continue
             m.solver_converged = r < tol
             r_prev = r
+            if callback is not None:
+                callback(it, cfl, r, ctrl)
             if ctrl.exhausted:
                 self._print("[ptc]   no update for {} steps (positivity limiter theta = 0); "
                             "stopping".format(ctrl.frozen_steps))

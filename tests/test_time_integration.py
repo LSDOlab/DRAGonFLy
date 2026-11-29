@@ -290,3 +290,30 @@ def test_ptc_warm_start_needs_the_end_state_of_the_last_solve():
     model.u_vec.x.array[:] *= 1.0 + 1e-9
     model.u_vec.x.scatter_forward()
     assert integrator._warm_start_cfl() is None
+
+
+@pytest.mark.unit_test
+def test_ptc_step_callback_and_relative_tolerance():
+    """model.ptc_step_callback sees every accepted step; model.residual_conv_rtol stops PTC at
+    rtol |R_0| (|R_0|: the solve's initial residual, or model.residual_reference)."""
+    model = _ptc_channel(False)
+    integrator = model.time_integrator
+    model.residual_conv_limit = 1e-30                     # only the relative tolerance can stop it
+    model.residual_conv_rtol = 1e-3
+    seen = []
+    model.ptc_step_callback = lambda step, cfl, r, ctrl: seen.append((step, cfl, r, ctrl.cfl))
+    model.solve_system()
+    assert model.solver_converged
+    r0 = integrator.residual_reference
+    assert r0 > 0
+    steps = [s for s, _, _, _ in seen]
+    assert steps == sorted(steps) and steps[-1] == integrator.last_steady_steps
+    assert seen[-1][2] < 1e-3 * r0 <= seen[-2][2]         # stopped at the first step below rtol |R_0|
+    # a reference from elsewhere (a restart): a looser tolerance relative to a larger |R_ref|
+    model2 = _ptc_channel(False)
+    model2.residual_conv_limit = 1e-30
+    model2.residual_conv_rtol = 1e-3
+    model2.residual_reference = 10.0 * r0
+    model2.solve_system()
+    assert model2.time_integrator.residual_reference == 10.0 * r0
+    assert model2.time_integrator.last_steady_steps < integrator.last_steady_steps

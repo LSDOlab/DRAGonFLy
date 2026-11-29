@@ -37,6 +37,23 @@ many cells. This is a cluster run, e.g.
 
 The defaults of the options are the constants below. Output: the table on
 the console, aircraft_analysis_<suffix>.csv, and the solution files.
+
+Convergence and monitoring:
+  - PTC stops at |R| < max(--atol, --rtol |R_0|), |R_0| the residual of the
+    free stream (of the original run, also after a restart). The absolute
+    residual norm of this mesh is not normalised and its round-off floor may
+    lie above a fixed 1e-9.
+  - Every --force-every accepted PTC steps the total c_l, c_d and friction
+    drag are printed ("[forces]") and appended to history_<suffix>.csv
+    (step, CFL, |R|, coefficients, forces in N): converged forces are the
+    criterion that matters.
+  - Every --checkpoint-every steps (and at the end) the state is written to
+    checkpoint_<suffix>.npz (rank 0 gathers it: ~2 GB of fields and a few GB
+    transient for 25.7M cells), atomically, so a job killed mid-write keeps
+    the previous one. Restart with --restart checkpoint_<suffix>.npz, on any
+    number of ranks: the state, PTC step, CFL and |R_0| continue; the flight
+    condition must match. --max-iterations is the budget of the whole run,
+    restarts included.
 """
 import argparse
 import os
@@ -53,6 +70,7 @@ import csdl_alpha as csdl
 from dragonfly_sim.utils.mesh_io_utils import load_dolfinx_mesh
 from dragonfly_sim.core.windtunnel_model import DG_windtunnel_model
 from dragonfly_sim.core.RANS_model import CompressibleRANSModel
+from dragonfly_sim.utils.checkpoint import save_checkpoint, load_checkpoint
 
 
 # Meshes are read from the repository's meshes/ directory
@@ -102,6 +120,23 @@ LIMITER = "vanalbada"
 # default is 5). A smaller first step is easier for the first linear solve,
 # whose FGMRES basis (up to 300 vectors) otherwise dominates the memory.
 CFL0 = 1.0
+# PTC step control (core/time_integration.py:CFLController): reject a step
+# whose |R| grows more than REJECT_FACTOR-fold and grow the CFL by at most
+# MAX_GROWTH per step (CFLController defaults 10 and 2). These fixed a
+# transient on the STW wing. On a toy wing-body-tail they made PTC give up
+# instead: some steps raise |R| ~2.3-fold whatever the CFL (a switch in the
+# residual flipping), so every retry was rejected until the CFL collapsed
+# ("exhausted"; step 107, |R| 2.4e-5, while 10 / 2 converged in 53 steps).
+# If the run stops that way, restart from its checkpoint with
+# --reject-factor 10 --max-growth 2.
+REJECT_FACTOR = 2.0
+MAX_GROWTH = 1.5
+# Convergence: |R| < max(ATOL, RTOL |R_0|)
+RTOL = 1e-6
+ATOL = 1e-9
+# Monitoring and restart (in PTC steps)
+FORCE_EVERY = 5
+CHECKPOINT_EVERY = 20
 # Conformity check of the tetrahedral split while reading (a sort of all
 # 103M faces on rank 0, ~1 min, a few GB); the split conforms by
 # construction, so it can be turned off once the mesh is known to pass.
@@ -132,6 +167,20 @@ def parse_args():
                    help="matfree_pc: the exact Newton operator applied matrix-free (~19 kB per tetrahedron "
                         "less memory); compact_pc: assembled (default: %(default)s)")
     p.add_argument("--cfl0", type=float, default=CFL0, help="initial PTC CFL number (default: %(default)s)")
+    p.add_argument("--reject-factor", type=float, default=REJECT_FACTOR,
+                   help="reject a PTC step whose |R| grows more than this factor (default: %(default)s)")
+    p.add_argument("--max-growth", type=float, default=MAX_GROWTH,
+                   help="largest CFL growth per PTC step (default: %(default)s)")
+    p.add_argument("--rtol", type=float, default=RTOL,
+                   help="converged at |R| < rtol |R_0| (default: %(default)s)")
+    p.add_argument("--atol", type=float, default=ATOL,
+                   help="... or at |R| < atol (default: %(default)s)")
+    p.add_argument("--force-every", type=int, default=FORCE_EVERY,
+                   help="print and log the forces every N PTC steps (0: off; default: %(default)s)")
+    p.add_argument("--checkpoint-every", type=int, default=CHECKPOINT_EVERY,
+                   help="write a checkpoint every N PTC steps (0: off; default: %(default)s)")
+    p.add_argument("--restart", default=None, metavar="CHECKPOINT",
+                   help="continue from a checkpoint_<suffix>.npz of this script")
     p.add_argument("--ilu-levels", type=int, default=2,
                    help="ILU fill levels of the ASM blocks (memory: 2 > 1 > 0)")
     p.add_argument("--asm-overlap", type=int, default=1, help="ASM overlap")
@@ -141,6 +190,62 @@ def parse_args():
 
 def assemble(form, comm):
     return comm.allreduce(dolfinx.fem.assemble_scalar(dolfinx.fem.form(form)), MPI.SUM)
+
+
+def write_checkpoint(path, u_vec, meta, comm):
+    """save_checkpoint to a temporary file, then renamed over `path` on rank 0:
+    a job killed while writing keeps the previous checkpoint. Collective."""
+    tmp = path[:-len(".npz")] + ".tmp.npz"
+    save_checkpoint(tmp, [u_vec], meta)
+    if comm.rank == 0:
+        os.replace(tmp, path)
+    comm.Barrier()
+
+
+class PTCMonitor:
+    """
+    The PTC step callback (model.ptc_step_callback): every `force_every`
+    accepted steps the total forces are printed and appended to the history
+    CSV, every `checkpoint_every` steps the state is checkpointed, and both
+    happen on the converged step. Steps are numbered across restarts
+    (`step_offset`).
+    """
+
+    FIELDS = ["step", "cfl", "residual", "c_l", "c_d", "c_d_friction", "L_N", "D_N", "D_friction_N"]
+
+    def __init__(self, wt, comm, history_path, checkpoint_path, meta, force_every, checkpoint_every,
+                 step_offset=0, append=False):
+        self.wt, self.comm = wt, comm
+        self.history_path, self.checkpoint_path, self.meta = history_path, checkpoint_path, meta
+        self.force_every, self.checkpoint_every = force_every, checkpoint_every
+        self.step_offset = step_offset
+        self.last_checkpoint = None
+        self.last_cfl = None          # the controller's CFL for the next step
+        if comm.rank == 0 and not append:
+            with open(history_path, "w", newline="") as fh:
+                csv.writer(fh).writerow(self.FIELDS)
+
+    def __call__(self, step, cfl, residual, controller):
+        flow = self.wt.sim_model
+        n = self.step_offset + step
+        done = bool(flow.solver_converged)
+        self.last_cfl = float(controller.cfl)
+        if self.force_every and (n % self.force_every == 0 or done):
+            f = self.wt.postprocessor.forces_and_coefficients()
+            F = 2.0 * self.wt.postprocessor.force_scale     # full aircraft, N
+            row = [n, cfl, residual, f["c_l"], f["c_d"], f.get("c_d_friction", 0.0),
+                   F * f["L"], F * f["D"], F * f.get("D_friction", 0.0)]
+            PETSc.Sys.Print("[forces] step {:4d}  CFL {:.3e}  |R| {:.6e}  c_l {:.6f}  c_d {:.6f}  "
+                            "c_d,f {:.6f}".format(n, cfl, residual, row[3], row[4], row[5]))
+            if self.comm.rank == 0:
+                with open(self.history_path, "a", newline="") as fh:
+                    csv.writer(fh).writerow(row)
+        if self.checkpoint_every and (n % self.checkpoint_every == 0 or done):
+            meta = dict(self.meta, step=n, cfl=float(controller.cfl), residual=float(residual),
+                        residual_reference=flow.time_integrator.residual_reference, converged=done)
+            write_checkpoint(self.checkpoint_path, flow.u_vec, meta, self.comm)
+            self.last_checkpoint = n
+            PETSc.Sys.Print("[checkpoint] step {} -> {}".format(n, self.checkpoint_path))
 
 
 if __name__ == '__main__':
@@ -249,20 +354,60 @@ if __name__ == '__main__':
                               'p_inf_dim': P_STATIC, 'L_ref_dim': LENGTH_UNIT})
     # Pseudo-transient continuation from the free stream needs many steps
     # (a few hundred for a transonic configuration)
-    csdl_flow_model.max_newton_iterations = args.max_iterations
-    csdl_flow_model.sim_model.ptc_settings["cfl0"] = args.cfl0
-    # If PTC stalls on a transient: these fixed one on the STW wing
-    # csdl_flow_model.sim_model.ptc_settings.update(reject_factor=2, max_growth=1.5)
+    flow = csdl_flow_model.sim_model
+    # PTC step control (see REJECT_FACTOR, MAX_GROWTH)
+    flow.ptc_settings.update(cfl0=args.cfl0, reject_factor=args.reject_factor, max_growth=args.max_growth)
+    # Convergence: |R| < max(atol, rtol |R_0|) (core/time_integration.py:solve_steady)
+    csdl_flow_model.euler_residual_conv_limit = args.atol
     # Free the solver's matrices after the solve (no adjoint follows)
     csdl_flow_model.release_solver_memory = True
     csdl_flow_model.write_mesh_deformation = False
     csdl_flow_model.set_up_sim()
+    flow.residual_conv_rtol = args.rtol
+
+    # ------------------------------------------------------------------
+    # Monitoring, checkpoints, restart
+    # ------------------------------------------------------------------
+    run_meta = dict(mesh=os.path.abspath(MESH_FILE), mach=MACH, alpha_deg=ALPHA_DEG, p=P_STATIC,
+                    T=T_STATIC, jacobian_mode=args.jacobian_mode)
+    checkpoint_path = os.path.abspath("checkpoint_{}.npz".format(suffix))
+    history_path = "history_{}.csv".format(suffix)
+    step_offset = 0
+    if args.restart is not None:
+        meta = load_checkpoint(args.restart, [flow.u_vec])
+        for key in ("mach", "alpha_deg", "p", "T"):
+            if not np.isclose(meta[key], run_meta[key], rtol=1e-12, atol=0.0):
+                raise ValueError("--restart {}: {} is {} there, {} here".format(
+                    args.restart, key, meta[key], run_meta[key]))
+        step_offset = int(meta["step"])
+        # continue at the checkpoint's CFL, and converge relative to the original |R_0|
+        flow.ptc_settings["cfl0"] = float(meta["cfl"])
+        flow.residual_reference = meta["residual_reference"]
+        # the solve starts from the loaded state (DG_windtunnel_model's warm start)
+        csdl_flow_model.previous_solution = flow.u_vec.x.petsc_vec.getArray().copy()
+        PETSc.Sys.Print("Restart from {}: PTC step {}, CFL {:.3e}, |R| {:.6e}, |R_0| {}".format(
+            args.restart, step_offset, meta["cfl"], meta["residual"], meta["residual_reference"]))
+    # the PTC step budget left (set_up_sim copied the windtunnel's value into the flow model)
+    csdl_flow_model.max_newton_iterations = flow.max_newton_iterations = max(args.max_iterations - step_offset, 0)
+    monitor = PTCMonitor(csdl_flow_model, comm, history_path, checkpoint_path, run_meta,
+                         args.force_every, args.checkpoint_every, step_offset=step_offset,
+                         append=args.restart is not None and os.path.exists(history_path))
+    flow.ptc_step_callback = monitor
 
     # ------------------------------------------------------------------
     # Solve
     # ------------------------------------------------------------------
     u, converged, forces = csdl_flow_model.solve_forward(attack)
     recorder.stop()
+    steps = step_offset + getattr(flow.time_integrator, "last_steady_steps", 0)
+    if args.checkpoint_every and monitor.last_checkpoint != steps and steps > step_offset:
+        # the run ended between checkpoints (step budget, or PTC gave up): keep its last state
+        write_checkpoint(checkpoint_path, flow.u_vec, dict(
+            run_meta, step=steps,
+            cfl=monitor.last_cfl if monitor.last_cfl is not None else float(flow.ptc_settings["cfl0"]),
+            residual=float(flow.residual_vec_physical.norm()),
+            residual_reference=flow.time_integrator.residual_reference, converged=bool(converged)), comm)
+        PETSc.Sys.Print("[checkpoint] step {} -> {}".format(steps, checkpoint_path))
     if not converged:
         PETSc.Sys.Print("WARNING: the flow solve did not converge; the forces below are of the last state")
 
