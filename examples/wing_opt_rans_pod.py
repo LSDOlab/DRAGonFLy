@@ -39,15 +39,20 @@ L, D and the two moments; the fuel model and the geometry are exact CSDL):
 - The subproblem is SLSQP on the fuel burn and constraints from the model's drag, lift and moments within a box around the center, cut back to the
   trust region, the designs where the ROM's calibrated relative error estimate (its residual) stays below
   delta. The full-order model at the result decides by the ratio rho of the actual to the predicted decrease
-  of the L1 merit (constraint weight --merit-weight, default 2) whether it becomes the next center; every
-  full-order solve is also a snapshot.
-- The box is scaled per design variable by the center's full-order gradients (--radius-scaling gradient, the
-  default): half-widths r_k w_i with w_i = median(s) / s_i, s_i the norm of the objective gradient and
-  constraint Jacobian column of variable i (scaled), clipped to [1/10, 10]. The insensitive variables (the
-  planform) then move further per iteration than the sensitive ones (alpha, twist, camber); with one radius
-  for all of them (--radius-scaling uniform, the November L3 run) the planform crept along at the box radius
-  in 59 of 66 iterations. r_k doubles when an accepted step with rho >= 0.5 reached it (--radius-expand-rho)
-  and becomes 0.7 times the step on a rejection (--radius-shrink); delta keeps Algorithm 1's 0.75 and 0.5.
+  of the L1 merit whether it becomes the next center; every full-order solve is also a snapshot. The lift
+  equality goes to SLSQP as an equality. The merit weight starts at --merit-weight (2) and is raised to 1.5 x
+  the largest multiplier SLSQP returns (--merit-weight-update multipliers): below the multipliers the merit's
+  minimum is infeasible, which stalled the 30 November run 2e-5 outside the lift and wing-loading limits.
+- Convergence is a first-order test on the full-order center: the projected gradient of the Lagrangian (least-
+  squares multipliers of the active constraints) over max(1, |grad f|) at most --first-order-tol and the
+  violation at most --feasibility-tol. At an infeasible center without a step, a restoration step (the shortest
+  step to the model's constraints) is tried; after --max-no-step iterations without a step the run stops and
+  reports both values.
+- One box radius r_k for every scaled variable (--radius-scaling uniform, the default; 'gradient' scales it per
+  variable by the center's gradients, which on the STW gave aspect ratio and span the smallest boxes). r_k
+  doubles when an accepted step with rho >= 0.5 reached it (--radius-expand-rho) and becomes 0.7 times the step
+  on a rejection (--radius-shrink); in the 28 November run (0.75 and 0.5) it fell to 0.002-0.008 and the
+  planform crept along at the box in 59 of 66 iterations. delta keeps Algorithm 1's 0.75 and 0.5.
 - --hyper-reduction mdeim (the default) gives the ROM's Newton loop the Jacobian of an MDEIM
   (core/hyper_reduction.py, HyperReductionComparison drive='mdeim'), trained on the Jacobians of the
   full-order Newton iterates and rebuilt at every center like the ROM's basis. The residual and the frozen
@@ -172,9 +177,10 @@ if __name__ == '__main__':
                         help="Newton Jacobians harvested per full-order solve, besides the converged one (default 1)")
     parser.add_argument("--delta0", type=float, default=0.1,
                         help="initial trust region: the ROM's estimated relative error (default 0.1)")
-    parser.add_argument("--radius-scaling", choices=["gradient", "uniform"], default="gradient",
-                        help="box half-widths per design variable from the center's full-order gradients "
-                             "(default) or one radius for every variable")
+    parser.add_argument("--radius-scaling", choices=["gradient", "uniform"], default="uniform",
+                        help="one box radius for every (scaled) design variable (default), or half-widths per "
+                             "variable from the center's full-order gradients (on the STW these gave aspect ratio "
+                             "and span the smallest boxes)")
     parser.add_argument("--radius-weight-clip", type=float, default=10.0,
                         help="--radius-scaling gradient: largest ratio of a box weight to the median (default 10)")
     parser.add_argument("--radius-expand-rho", type=float, default=0.5,
@@ -183,9 +189,20 @@ if __name__ == '__main__':
     parser.add_argument("--radius-shrink", type=float, default=0.7,
                         help="the box radius after a rejection, as a fraction of the step (default 0.7)")
     parser.add_argument("--merit-weight", type=float, default=2.0,
-                        help="L1 merit weight of the (scaled) constraint violations (default 2)")
-    parser.add_argument("--subproblem-maxiter", type=int, default=10, help="SLSQP iterations per subproblem "
-                                                                          "(default 10)")
+                        help="initial L1 merit weight of the (scaled) constraint violations (default 2)")
+    parser.add_argument("--merit-weight-update", choices=["multipliers", "fixed"], default="multipliers",
+                        help="raise the merit weight to 1.5 x the largest multiplier of the subproblems' constraints "
+                             "(default; the L1 merit is exact only above it), or keep --merit-weight")
+    parser.add_argument("--first-order-tol", type=float, default=1e-4,
+                        help="convergence: the projected gradient of the Lagrangian at the full-order center, over "
+                             "max(1, |grad f|), at most this (default 1e-4)")
+    parser.add_argument("--feasibility-tol", type=float, default=1e-5,
+                        help="convergence: the largest scaled constraint violation (default 1e-5)")
+    parser.add_argument("--max-no-step", type=int, default=2,
+                        help="stop after this many consecutive iterations without a step (default 2)")
+    parser.add_argument("--subproblem-maxiter", type=int, default=30,
+                        help="SLSQP iterations per subproblem (default 30; at 10, 31 of the 40 subproblem exits of the "
+                             "30 November run were the iteration limit)")
     parser.add_argument("--max-iterations", type=int, default=100, help="trust-region iterations (default 100)")
     parser.add_argument("--max-full-order", type=int, default=150,
                         help="full-order solves of new designs, at most (default 150)")
@@ -284,7 +301,7 @@ if __name__ == '__main__':
     # stations of the section variables; the chordwise basis is a quartic Bezier (5 control points),
     # which holds the thickness and camber modes below exactly.
     ffd_bspline_deg = [4, 2, 1]
-    ffd_shape = [5, 3, 2]
+    ffd_shape = [5, 5, 2]
     ffd_block_corner_list = [[(-0.1, -1e-8, 0.32), (5.1, -1e-8, -0.3)], [(7.4, 14.1, 0.32), (9.1, 14.1, -0.3)]]
 
     # The shape design variables and their bounds (see shape_design.WingShape).
@@ -667,6 +684,9 @@ if __name__ == '__main__':
                                    radius_weight_clip=args.radius_weight_clip,
                                    radius_expand_rho=args.radius_expand_rho, radius_shrink=args.radius_shrink,
                                    merit_weight=args.merit_weight,
+                                   merit_weight_update=None if args.merit_weight_update == 'fixed' else 'multipliers',
+                                   tau_foc=args.first_order_tol, feasibility_tol=args.feasibility_tol,
+                                   max_no_step=args.max_no_step,
                                    max_subproblem_iterations=args.subproblem_maxiter,
                                    max_iterations=args.max_iterations, max_full_order=args.max_full_order,
                                    data_store_file=data_store_file if args.write_every_iteration else None,

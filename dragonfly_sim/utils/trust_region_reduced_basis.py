@@ -64,9 +64,14 @@ Two departures from Algorithm 1, as options:
   Algorithm 1 (not without a step: the model was not tested); the box radius r_k doubles when rho >=
   radius_expand_rho and the step reached it, and becomes radius_shrink times the step on a rejection (both
   default to delta's eta_rho and beta1). With radius_scaling='gradient' the box is |s_i| <= r_k w_i, with
-  per-variable weights from the center's full-order gradients (the class docstring), set at every center. The iteration stops when the model
-  predicts a merit decrease below ftol * max(1, |phi|) at a feasible center with SLSQP's converged step
-  within the box and the trust region, or when SLSQP converges within the box without a decrease.
+  per-variable weights from the center's full-order gradients (the class docstring), set at every center.
+  SLSQP gets the equality constraints as equalities. Its multipliers raise the merit weight
+  (merit_weight_update='multipliers') to a margin over the largest one: the L1 merit is exact only above it,
+  and below it a step that closes a violation raises the merit. The iteration stops on a first-order test of
+  the full-order center (its gradients are exact): the projected gradient of the Lagrangian, with
+  least-squares multipliers of the active constraints, below tau_foc and the violation below feasibility_tol.
+  At an infeasible center without a step a restoration step (the shortest step to the model's constraints)
+  is tried; after max_no_step iterations without a step the run stops and reports that test's values.
 """
 import contextlib
 
@@ -189,7 +194,32 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         a rejected one (or no step) sets it to radius_shrink times the step (times r_k). None: eta_rho and
         beta1, the factors of delta.
     merit_weight, ftol : float
-        constraints='sqp': the L1 merit's constraint weight, and SLSQP's ftol (also the stopping test).
+        constraints='sqp': the L1 merit's (initial) constraint weight, and SLSQP's ftol.
+    merit_weight_update : 'multipliers' or None
+        constraints='sqp': 'multipliers' raises the merit weight to merit_weight_factor times the largest
+        multiplier SLSQP returns for the model constraints (never lowering it, at most merit_weight_max), so that
+        the L1 merit is exact: below the largest multiplier, its minimum is infeasible and a step that closes a
+        violation can raise it. None keeps merit_weight fixed.
+    merit_weight_factor, merit_weight_max : float
+        merit_weight_update='multipliers': the margin over the largest multiplier, and the cap.
+    tau_foc, active_eps : float
+        Also constraints='sqp': the stopping test is first order on the full-order center. Its multipliers
+        come from a least-squares fit of the objective gradient by the gradients of the equality constraints
+        and of the inequality constraints within active_eps of their bound (or violated), nonnegative for the
+        inequalities, on the variables more than active_eps (scaled) from their bounds; the stationarity
+        residual is the largest entry of the gradient of the Lagrangian, projected on the bounds, over
+        max(1, |grad f|_inf). The run converges when it is at most tau_foc and the violation at most
+        feasibility_tol.
+    restoration : bool
+        constraints='sqp': at an infeasible center where the subproblem finds no step, try a restoration step
+        (the shortest step to the model's constraints in the box), accepted if it lowers the full-order
+        violation by a tenth.
+    max_no_step : int
+        constraints='sqp': stop after this many consecutive iterations without a step (and without a successful
+        restoration), with the first-order test's result as the reason.
+    radius_min : float
+        constraints='sqp': an iteration without a step does not shrink the box below this (rejections still
+        do: they tested the model).
     data_store_file : str or None
         Write the DataStore after every iteration, as TrustRegionModelManagement.
     """
@@ -204,8 +234,9 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                  max_iterations=40, max_full_order=80, delta_min=1e-8, delta_max=1.0, calibration_window=3,
                  active_eps=1e-3, constraints='augmented_lagrangian', acceptance=None, eta_accept=0.1,
                  radius0=0.25, radius_max=2.0, radius_scaling=None, radius_weight_clip=10.0,
-                 radius_expand_rho=None, radius_shrink=None, merit_weight=10.0, ftol=1e-6, data_store_file=None,
-                 printer=print):
+                 radius_expand_rho=None, radius_shrink=None, merit_weight=10.0, ftol=1e-6,
+                 merit_weight_update='multipliers', merit_weight_factor=1.5, merit_weight_max=1e4, restoration=True,
+                 max_no_step=2, radius_min=1e-4, data_store_file=None, printer=print):
         super().__init__(prob, windtunnel, model='rom', delta0=delta0, delta_max=delta_max, delta_min=delta_min,
                          eta_accept=eta_accept, merit_weight=merit_weight, subproblem_maxiter=max_subproblem_iterations,
                          ftol=ftol, max_iterations=max_iterations, max_full_order=max_full_order,
@@ -237,6 +268,18 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
             raise ValueError("radius_shrink must be in (0, 1), got {!r}".format(self.radius_shrink))
         # per-variable box weights w_i (radius_scaling='gradient'; ones otherwise), set at every center
         self.radius_weights = None
+        if merit_weight_update not in (None, 'multipliers'):
+            raise ValueError("merit_weight_update must be None or 'multipliers', got {!r}".format(merit_weight_update))
+        if not merit_weight_factor >= 1.0:
+            raise ValueError("merit_weight_factor must be at least 1, got {!r}".format(merit_weight_factor))
+        self.merit_weight_update = merit_weight_update
+        self.merit_weight_factor = float(merit_weight_factor)
+        self.merit_weight_max = float(merit_weight_max)
+        self.restoration = bool(restoration)
+        self.max_no_step = int(max_no_step)
+        self.radius_min = float(radius_min)
+        # the first-order test at the last center (constraints='sqp'): dict(residual, violation, multipliers)
+        self.kkt = None
         self.indicator = indicator
         self.output_names = None if output_names is None else list(output_names)
         self.output_scales = None if output_scales is None else np.asarray(output_scales, dtype=float)
@@ -494,6 +537,123 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                      "(clip {:.3g}); first entries {}".format(q[0], q[1], q[2], self.radius_weight_clip,
                                                               np.array2string(w[:min(n, 8)], precision=3)))
 
+    def _constraint_sets(self):
+        """Boolean masks of the equality constraints (c_lower == c_upper) and of the other lower- and
+        upper-bounded ones."""
+        p = self.prob
+        if not getattr(p, "constrained", False):
+            return np.zeros(0, bool), np.zeros(0, bool), np.zeros(0, bool)
+        lower, upper = np.ravel(p.c_lower).astype(float), np.ravel(p.c_upper).astype(float)
+        eq = np.isfinite(lower) & np.isfinite(upper) & (lower == upper)
+        return eq, np.isfinite(lower) & ~eq, np.isfinite(upper) & ~eq
+
+    def _slsqp_constraints(self, model):
+        """The model's constraints for SLSQP: the equalities as 'eq' (two opposite inequalities make the
+        multipliers non-unique and SLSQP's line search fail), the rest as 'ineq' (g >= 0)."""
+        p = self.prob
+        eq, lo, hi = self._constraint_sets()
+        out = []
+        if np.any(eq):
+            out.append(dict(type='eq', fun=lambda x: (model(x, False)['c'] - p.c_lower)[eq],
+                            jac=lambda x: model(x, True)['J'][eq]))
+        if np.any(lo) or np.any(hi):
+            out.append(dict(type='ineq',
+                            fun=lambda x: np.concatenate([(model(x, False)['c'] - p.c_lower)[lo],
+                                                          (p.c_upper - model(x, False)['c'])[hi]]),
+                            jac=lambda x: np.vstack([model(x, True)['J'][lo], -model(x, True)['J'][hi]])))
+        return out
+
+    def _kkt(self, x, center):
+        """The first-order test at a full-order center (the class docstring, tau_foc): dict(residual,
+        violation, multipliers, active)."""
+        from scipy.optimize import lsq_linear
+        p = self.prob
+        g = np.ravel(center['g']).astype(float)
+        x = np.ravel(x).astype(float)
+        lower, upper = self._bounds()
+        eps = self.active_eps
+        rows, signs = [], []
+        if getattr(p, "constrained", False):
+            c = np.ravel(center['c']).astype(float)
+            J = np.asarray(center['J'], dtype=float).reshape(c.size, -1)
+            eq, lo, hi = self._constraint_sets()
+            for i in np.flatnonzero(eq):
+                rows.append(J[i])
+                signs.append(False)
+            for i in np.flatnonzero(lo):
+                if c[i] - p.c_lower[i] <= eps:
+                    rows.append(J[i])
+                    signs.append(True)
+            for i in np.flatnonzero(hi):
+                if p.c_upper[i] - c[i] <= eps:
+                    rows.append(-J[i])
+                    signs.append(True)
+        pinned = ~(upper > lower)
+        at_lower = (x - lower <= eps) & ~pinned
+        at_upper = (upper - x <= eps) & ~pinned & ~at_lower
+        free = ~(pinned | at_lower | at_upper)
+        lam = np.zeros(len(rows))
+        if rows and np.any(free):
+            A = np.array(rows)
+            lb = np.where(signs, 0.0, -np.inf)
+            sol = lsq_linear(A[:, free].T, g[free], bounds=(lb, np.full(len(rows), np.inf)))
+            lam = sol.x
+        r = g - (np.array(rows).T @ lam if rows else 0.0)
+        # on a bound the gradient of the Lagrangian may point out of the box (its bound multiplier)
+        r = np.where(at_lower, np.minimum(r, 0.0), np.where(at_upper, np.maximum(r, 0.0), r))
+        r[pinned] = 0.0
+        residual = float(np.max(np.abs(r), initial=0.0) / max(1.0, float(np.max(np.abs(g), initial=0.0))))
+        violation = self.al.violation(center['c']) if getattr(p, "constrained", False) else 0.0
+        return dict(residual=residual, violation=violation, multipliers=lam, active=len(rows))
+
+    def _update_merit_weight(self, result):
+        """merit_weight_update='multipliers': raise the merit weight to merit_weight_factor times SLSQP's largest
+        model-constraint multiplier (never lower it, at most merit_weight_max). Returns whether it changed."""
+        if self.merit_weight_update != 'multipliers':
+            return False
+        lam = np.ravel(getattr(result, 'multipliers', np.zeros(0)) if result is not None else np.zeros(0))
+        if lam.size == 0 or not np.all(np.isfinite(lam)):
+            return False
+        new = min(max(self.merit_weight, self.merit_weight_factor * float(np.max(np.abs(lam)))), self.merit_weight_max)
+        if new > self.merit_weight * (1.0 + 1e-12):
+            self.printer("TR-RB: merit weight {:.4g} -> {:.4g} (largest model-constraint multiplier {:.4g})".format(
+                self.merit_weight, new, float(np.max(np.abs(lam)))))
+            self.merit_weight = new
+            return True
+        return False
+
+    def _restoration_step(self, x_k, delta, radius):
+        """The shortest (box-weighted) step to the model's constraints within the box of the given radius, cut back
+        to q <= delta, if the model's violation there is below the center's: (x, model there) or None. Uses the
+        model of the subproblem just solved (same center and freeze)."""
+        ctx = getattr(self, '_sqp_ctx', None)
+        if ctx is None or not ctx['constraints']:
+            return None
+        model, m0 = ctx['model'], ctx['m0']
+        lower, upper = self._bounds()
+        w = self._weights(x_k.size)
+        box_lower, box_upper = np.maximum(lower, x_k - radius * w), np.minimum(upper, x_k + radius * w)
+        try:
+            result = minimize(lambda x: 0.5 * float(np.sum(((x - x_k) / w)**2)), x_k, jac=lambda x: (x - x_k) / w**2,
+                              method='SLSQP', bounds=list(zip(box_lower, box_upper)), constraints=ctx['constraints'],
+                              options=dict(maxiter=self.subproblem_maxiter, ftol=self.ftol))
+        except _ModelFailed:
+            return None
+        s = np.clip(result.x, box_lower, box_upper) - x_k
+        if not np.any(s):
+            return None
+        v0 = self.al.violation(m0['c'])
+        t = 1.0
+        for _ in range(self.max_armijo + 1):
+            try:
+                m = model(x_k + t * s, False)
+            except _ModelFailed:
+                m = None
+            if m is not None and self._q(m) <= delta:
+                return (m['x'], m) if self.al.violation(m['c']) < v0 else None
+            t *= self.kappa
+        return None
+
     def _sqp_subproblem(self, x_k, center, delta, radius):
         """constraints='sqp' (module docstring): SLSQP on the corrected ROM within the box of the given radius,
         then cut back to q <= delta; the step is that point if its model merit is below the center's, else SLSQP
@@ -526,14 +686,8 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         except _ModelFailed:
             return dict(x=x_k.copy(), m=None, iterations=0, radius=radius, stationary=False, uncut=False,
                         message="the model evaluation at the center failed")
-        constraints = []
-        if getattr(p, "constrained", False):
-            lo, hi = np.isfinite(p.c_lower), np.isfinite(p.c_upper)
-            constraints.append(dict(
-                type='ineq',
-                fun=lambda x: np.concatenate([(model(x, False)['c'] - p.c_lower)[lo],
-                                              (p.c_upper - model(x, False)['c'])[hi]]),
-                jac=lambda x: np.vstack([model(x, True)['J'][lo], -model(x, True)['J'][hi]])))
+        constraints = self._slsqp_constraints(model)
+        self._sqp_ctx = dict(model=model, m0=m0, constraints=constraints)
         iterations, message, stationary = 0, "", False
         weights = self._weights(x_k.size)
         for attempt in range(self.MAX_BOX_SHRINKS + 1):
@@ -546,6 +700,9 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                 x_s, note = np.clip(result.x, box_lower, box_upper), str(result.message)
                 iterations += int(result.nit)
                 success = bool(result.success)
+                if self._update_merit_weight(result):
+                    # the comparisons below and the predicted decrease use the new weight
+                    m0['l'] = self.merit(m0['f'], m0['c'])
             except _ModelFailed:
                 # every rank fails alike: the evaluations so far are the candidates
                 x_s, note = x_k.copy(), "a model evaluation failed"
@@ -604,93 +761,150 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         center = self._full_order(x_k, None, required=True)
         delta, radius = self.delta0, self.radius0
         self.printer("TR-RB: start, SLSQP subproblems, {} indicator, delta {:.3e}, box radius {:.3e}{}, merit weight "
-                     "{:.3g}; box expands at rho >= {:.3g}, shrinks to {:.3g} of the step".format(
+                     "{:.3g}{}; box expands at rho >= {:.3g}, shrinks to {:.3g} of the step; first-order tolerance "
+                     "{:.1e}, feasibility {:.1e}".format(
                          self.indicator, delta, radius,
-                         " (gradient-scaled)" if self.radius_scaling == 'gradient' else "",
-                         self.merit_weight, self.radius_expand_rho, self.radius_shrink))
+                         " (gradient-scaled)" if self.radius_scaling == 'gradient' else "", self.merit_weight,
+                         " (raised to {:.3g} x the largest multiplier)".format(self.merit_weight_factor)
+                         if self.merit_weight_update == 'multipliers' else "",
+                         self.radius_expand_rho, self.radius_shrink, self.tau_foc, self.feasibility_tol))
         self._set_radius_weights(center)
-        k = 0
+        k, no_step = 0, 0
         self.reason = "iteration limit"
-        while k < self.max_iterations:
+        while True:
+            # the first-order test on the full-order center (exact gradients): the only convergence test
+            self.kkt = self._kkt(x_k, center)
+            violation = self.kkt['violation']
+            if violation <= self.feasibility_tol and self.kkt['residual'] <= self.tau_foc:
+                self.reason = "converged"
+                self.printer("TR-RB: first-order residual {:.3e} <= {:.1e} and violation {:.3e} <= {:.1e} at the "
+                             "center: converged".format(self.kkt['residual'], self.tau_foc, violation,
+                                                        self.feasibility_tol))
+                break
+            if k >= self.max_iterations:
+                break
             if self.n_full_order >= self.max_full_order:
                 self.reason = "full-order budget"
                 break
             k += 1
             self._counts = dict(evals=0, full_order=0, failures=0)
-            phi_k = self.merit(center['f'], center['c'])
-            violation = self.al.violation(center['c'])
+            radius_k = radius
             sub = self._sqp_subproblem(x_k, center, delta, radius)
             x_t, m_t, radius = sub['x'], sub['m'], sub['radius']
+            # after the subproblem: its multipliers may have raised the merit weight
+            phi_k = self.merit(center['f'], center['c'])
+            if m_t is not None:
+                m_t['l'] = self.merit(m_t['f'], m_t['c'])
             step = self._box_step(x_t - x_k) if x_t.size else 0.0
             base = dict(iteration=k, delta=delta, radius=radius, merit=phi_k, violation=violation,
                         subproblem_iterations=sub['iterations'], evaluations=self._counts['evals'],
                         failures=self._counts['failures'], message=sub['message'], step=step,
-                        effectivity=self.effectivity)
+                        effectivity=self.effectivity, merit_weight=self.merit_weight,
+                        first_order_residual=self.kkt['residual'])
             pred = phi_k - m_t['l'] if m_t is not None and step > 0.0 else np.nan
-            if violation <= self.feasibility_tol and ((sub['uncut'] and pred <= self.ftol * max(1.0, abs(phi_k))) or
-                                                      (step == 0.0 and sub['stationary'])):
-                self._record_trrb(base, kind="converged", accepted=False)
-                self.printer("TR-RB: iteration {}: the model predicts a merit decrease of {:.3e} (step {:.3e}): "
-                             "converged".format(k, pred, step))
-                self.reason = "converged"
-                break
             if not (np.isfinite(pred) and pred > 0.0):
-                # the model was not tested against the full-order model: delta stays
-                radius *= self.radius_shrink
+                restored = False
+                if self.restoration and violation > self.feasibility_tol:
+                    restored, x_k, center = self._restore(k, x_k, center, delta, radius_k, base)
+                if restored:
+                    no_step = 0
+                    radius = radius_k
+                    self._set_radius_weights(center)
+                    continue
+                # the model was not tested against the full-order model: delta stays, the box shrinks (not below
+                # radius_min)
+                no_step += 1
+                radius = max(self.radius_shrink * radius, self.radius_min)
                 self._record_trrb(base, kind="no step", accepted=False)
-                self.printer("TR-RB: iteration {}: no step ({}); box radius -> {:.3e}".format(k, sub['message'],
-                                                                                            radius))
+                self.printer("TR-RB: iteration {}: no step ({}); box radius -> {:.3e}; first-order residual {:.3e}, "
+                             "violation {:.3e}".format(k, sub['message'], radius, self.kkt['residual'], violation))
+                if no_step >= self.max_no_step:
+                    self.reason = ("no step in {} iterations at a center with first-order residual {:.3e} (tolerance "
+                                   "{:.1e}) and violation {:.3e} (tolerance {:.1e})".format(
+                                       no_step, self.kkt['residual'], self.tau_foc, violation, self.feasibility_tol))
+                    break
+                continue
+            no_step = 0
+            trial = self._full_order(x_t, center['solution'])
+            phi_t = self.merit(trial['f'], trial['c'])
+            if self._full_order_failed():
+                delta *= self.beta1
+                radius = self.radius_shrink * step
+                self._record_trrb(base, kind="full-order solve failed", accepted=False, model_merit=m_t['l'],
+                                  trial_merit=phi_t)
+                self.printer("TR-RB: iteration {}: the full-order solve at the step ({:.3e}) failed; rejected, "
+                             "delta -> {:.3e}, box radius -> {:.3e}".format(k, step, delta, radius))
             else:
-                trial = self._full_order(x_t, center['solution'])
-                phi_t = self.merit(trial['f'], trial['c'])
-                if self._full_order_failed():
+                error = abs(phi_t - m_t['l'])
+                # the estimate as the subproblem saw it, before this trial calibrates it
+                q_t, estimate_t = self._q(m_t), self.effectivity * m_t['estimate']
+                if np.isfinite(m_t['estimate']) and m_t['estimate'] > 0.0:
+                    self.ratios.append(error / m_t['estimate'])
+                    self.effectivity = max(self.ratios[-self.calibration_window:])
+                rho = (phi_k - phi_t) / pred
+                accepted = bool(np.isfinite(rho) and rho >= self.eta_accept)
+                if accepted:
+                    # delta as in Algorithm 1; the box on its own threshold (radius_expand_rho)
+                    if rho >= self.eta_rho:
+                        delta = min(delta / self.beta1, self.delta_max)
+                    if rho >= self.radius_expand_rho and step >= 0.99 * radius:
+                        radius = min(2.0 * radius, self.radius_max)
+                else:
                     delta *= self.beta1
                     radius = self.radius_shrink * step
-                    self._record_trrb(base, kind="full-order solve failed", accepted=False, model_merit=m_t['l'],
-                                      trial_merit=phi_t)
-                    self.printer("TR-RB: iteration {}: the full-order solve at the step ({:.3e}) failed; rejected, "
-                                 "delta -> {:.3e}, box radius -> {:.3e}".format(k, step, delta, radius))
-                else:
-                    error = abs(phi_t - m_t['l'])
-                    # the estimate as the subproblem saw it, before this trial calibrates it
-                    q_t, estimate_t = self._q(m_t), self.effectivity * m_t['estimate']
-                    if np.isfinite(m_t['estimate']) and m_t['estimate'] > 0.0:
-                        self.ratios.append(error / m_t['estimate'])
-                        self.effectivity = max(self.ratios[-self.calibration_window:])
-                    rho = (phi_k - phi_t) / pred
-                    accepted = bool(np.isfinite(rho) and rho >= self.eta_accept)
-                    if accepted:
-                        # delta as in Algorithm 1; the box on its own threshold (radius_expand_rho)
-                        if rho >= self.eta_rho:
-                            delta = min(delta / self.beta1, self.delta_max)
-                        if rho >= self.radius_expand_rho and step >= 0.99 * radius:
-                            radius = min(2.0 * radius, self.radius_max)
-                    else:
-                        delta *= self.beta1
-                        radius = self.radius_shrink * step
-                    self._record_trrb(base, kind="ratio", accepted=accepted, model_merit=m_t['l'], trial_merit=phi_t,
-                                      rho=rho, model_error=error, estimate=estimate_t, q=q_t,
-                                      trial_violation=self.al.violation(trial['c']))
-                    self.printer("TR-RB: iteration {}: {} SLSQP iterations, {} model evaluations ({}), step {:.3e}; "
-                                 "merit {:.8f} -> {:.8f} (model {:.8f}; model error {:.3e}, estimate {:.3e}; violation "
-                                 "{:.3e} -> {:.3e}): rho {:.3f}, {}; delta -> {:.3e}, box radius -> {:.3e}, effectivity "
-                                 "{:.3e}".format(k, sub['iterations'], self._counts['evals'], sub['message'], step,
-                                                 phi_k, phi_t, m_t['l'], error, estimate_t,
-                                                 violation, self.al.violation(trial['c']), rho,
-                                                 "accepted" if accepted else "rejected", delta, radius,
-                                                 self.effectivity))
-                    if accepted:
-                        x_k, center = x_t, trial
-                        self._set_radius_weights(center)
+                self._record_trrb(base, kind="ratio", accepted=accepted, model_merit=m_t['l'], trial_merit=phi_t,
+                                  rho=rho, model_error=error, estimate=estimate_t, q=q_t,
+                                  trial_violation=self.al.violation(trial['c']))
+                self.printer("TR-RB: iteration {}: {} SLSQP iterations, {} model evaluations ({}), step {:.3e}; "
+                             "merit {:.8f} -> {:.8f} (model {:.8f}; model error {:.3e}, estimate {:.3e}; violation "
+                             "{:.3e} -> {:.3e}): rho {:.3f}, {}; delta -> {:.3e}, box radius -> {:.3e}, effectivity "
+                             "{:.3e}; merit weight {:.4g}, first-order residual at the center {:.3e}".format(
+                                 k, sub['iterations'], self._counts['evals'], sub['message'], step,
+                                 phi_k, phi_t, m_t['l'], error, estimate_t,
+                                 violation, self.al.violation(trial['c']), rho,
+                                 "accepted" if accepted else "rejected", delta, radius,
+                                 self.effectivity, self.merit_weight, self.kkt['residual']))
+                if accepted:
+                    x_k, center = x_t, trial
+                    self._set_radius_weights(center)
             if delta < self.delta_min or radius < self.delta_min:
                 self.reason = "small trust region"
                 break
         self.x, self.fun, self.center, self.delta = x_k, center['f'], center, delta
         self.printer("TR-RB: {} after {} iterations and {} full-order solves; merit {:.8f}, objective {:.8f}, "
-                     "violation {:.3e}".format(self.reason, k, self.n_full_order, self.merit(center['f'], center['c']),
-                                               center['f'], self.al.violation(center['c'])))
+                     "violation {:.3e}, first-order residual {:.3e}, merit weight {:.4g}".format(
+                         self.reason, k, self.n_full_order, self.merit(center['f'], center['c']), center['f'],
+                         self.al.violation(center['c']), self.kkt['residual'], self.merit_weight))
         self.windtunnel.mesh.mesh.comm.Barrier()
         return x_k
+
+    def _restore(self, k, x_k, center, delta, radius, base):
+        """A restoration step at an infeasible center without a step (restoration=True): the full-order model
+        at _restoration_step's point, accepted (as the new center) if it lowers the full-order violation by a
+        tenth. Returns (accepted, x, center)."""
+        found = self._restoration_step(x_k, delta, radius)
+        if found is None:
+            self.printer("TR-RB: iteration {}: no restoration step lowers the model's violation".format(k))
+            return False, x_k, center
+        x_r, m_r = found
+        step = self._box_step(x_r - x_k)
+        trial = self._full_order(x_r, center['solution'])
+        phi_t = self.merit(trial['f'], trial['c'])
+        if self._full_order_failed():
+            self._record_trrb(dict(base, step=step), kind="restoration failed", accepted=False,
+                              model_merit=m_r['l'], trial_merit=phi_t)
+            self.printer("TR-RB: iteration {}: the full-order solve at the restoration step ({:.3e}) failed".format(
+                k, step))
+            return False, x_k, center
+        v_k, v_t = self.al.violation(center['c']), self.al.violation(trial['c'])
+        accepted = bool(v_t <= 0.9 * v_k)
+        self._record_trrb(dict(base, step=step), kind="restoration", accepted=accepted, model_merit=m_r['l'],
+                          trial_merit=phi_t, trial_violation=v_t)
+        self.printer("TR-RB: iteration {}: restoration step {:.3e}; violation {:.3e} -> {:.3e} (model {:.3e}), merit "
+                     "{:.8f} -> {:.8f}: {}".format(k, step, v_k, v_t, self.al.violation(m_r['c']),
+                                                   self.merit(center['f'], center['c']), phi_t,
+                                                   "accepted" if accepted else "rejected"))
+        return (True, x_r, trial) if accepted else (False, x_k, center)
 
     # -- the iteration -------------------------------------------------------------------------
     def solve(self):
