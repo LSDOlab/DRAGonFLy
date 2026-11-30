@@ -72,6 +72,9 @@ Two departures from Algorithm 1, as options:
   least-squares multipliers of the active constraints, below tau_foc and the violation below feasibility_tol.
   At an infeasible center without a step a restoration step (the shortest step to the model's constraints)
   is tried; after max_no_step iterations without a step the run stops and reports that test's values.
+  estimate_mode='diagnostic' drops the cut-back to q <= delta (the estimate is still calibrated and reported),
+  leaving the step to rho and the box. A failed full-order solve at a trial point shrinks the box by
+  radius_shrink_failed, and trial_max_steps limits the pseudo-transient steps of those solves.
 """
 import contextlib
 
@@ -220,6 +223,19 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
     radius_min : float
         constraints='sqp': an iteration without a step does not shrink the box below this (rejections still
         do: they tested the model).
+    radius_shrink_failed : float or None
+        constraints='sqp': after a failed full-order solve at a trial point the box becomes this times the step
+        (None: radius_shrink). A failure says the step went where the flow solver cannot follow, not only that
+        the model erred.
+    trial_max_steps : int or None
+        constraints='sqp': the pseudo-transient step limit (the flow model's max_newton_iterations) of the
+        full-order solves at trial and restoration points, so that a solve that will not converge fails early;
+        the start keeps the model's own limit. None: no change.
+    estimate_mode : 'bound' or 'diagnostic'
+        constraints='sqp': 'bound' (Algorithm 1) cuts the step back to q <= delta and stops when delta falls
+        below delta_min; 'diagnostic' keeps calibrating and reporting the estimate and delta but lets rho and
+        the box alone set the step. On the STW the calibrated effectivity of the residual indicator swung
+        between 2e3 and 9e3, so the cut-back was close to arbitrary.
     data_store_file : str or None
         Write the DataStore after every iteration, as TrustRegionModelManagement.
     """
@@ -236,7 +252,8 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                  radius0=0.25, radius_max=2.0, radius_scaling=None, radius_weight_clip=10.0,
                  radius_expand_rho=None, radius_shrink=None, merit_weight=10.0, ftol=1e-6,
                  merit_weight_update='multipliers', merit_weight_factor=1.5, merit_weight_max=1e4, restoration=True,
-                 max_no_step=2, radius_min=1e-4, data_store_file=None, printer=print):
+                 max_no_step=2, radius_min=1e-4, radius_shrink_failed=None, trial_max_steps=None,
+                 estimate_mode='bound', data_store_file=None, printer=print):
         super().__init__(prob, windtunnel, model='rom', delta0=delta0, delta_max=delta_max, delta_min=delta_min,
                          eta_accept=eta_accept, merit_weight=merit_weight, subproblem_maxiter=max_subproblem_iterations,
                          ftol=ftol, max_iterations=max_iterations, max_full_order=max_full_order,
@@ -278,6 +295,15 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         self.restoration = bool(restoration)
         self.max_no_step = int(max_no_step)
         self.radius_min = float(radius_min)
+        self.radius_shrink_failed = self.radius_shrink if radius_shrink_failed is None else float(radius_shrink_failed)
+        if not 0.0 < self.radius_shrink_failed < 1.0:
+            raise ValueError("radius_shrink_failed must be in (0, 1), got {!r}".format(self.radius_shrink_failed))
+        if trial_max_steps is not None and int(trial_max_steps) < 1:
+            raise ValueError("trial_max_steps must be positive, got {!r}".format(trial_max_steps))
+        self.trial_max_steps = None if trial_max_steps is None else int(trial_max_steps)
+        if estimate_mode not in ('bound', 'diagnostic'):
+            raise ValueError("estimate_mode must be 'bound' or 'diagnostic', got {!r}".format(estimate_mode))
+        self.estimate_mode = estimate_mode
         # the first-order test at the last center (constraints='sqp'): dict(residual, violation, multipliers)
         self.kkt = None
         self.indicator = indicator
@@ -537,6 +563,24 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                      "(clip {:.3g}); first entries {}".format(q[0], q[1], q[2], self.radius_weight_clip,
                                                               np.array2string(w[:min(n, 8)], precision=3)))
 
+    def _in_trust_region(self, m, delta):
+        """constraints='sqp': whether a model evaluation is inside the error-estimate trust region (always, with
+        estimate_mode='diagnostic')."""
+        return self.estimate_mode == 'diagnostic' or self._q(m) <= delta
+
+    @contextlib.contextmanager
+    def _trial_limits(self):
+        """trial_max_steps: the flow model's pseudo-transient step limit within the block."""
+        sim = getattr(self.windtunnel, 'sim_model', None)
+        if self.trial_max_steps is None or sim is None or not hasattr(sim, 'max_newton_iterations'):
+            yield
+            return
+        before, sim.max_newton_iterations = sim.max_newton_iterations, self.trial_max_steps
+        try:
+            yield
+        finally:
+            sim.max_newton_iterations = before
+
     def _constraint_sets(self):
         """Boolean masks of the equality constraints (c_lower == c_upper) and of the other lower- and
         upper-bounded ones."""
@@ -649,7 +693,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                 m = model(x_k + t * s, False)
             except _ModelFailed:
                 m = None
-            if m is not None and self._q(m) <= delta:
+            if m is not None and self._in_trust_region(m, delta):
                 return (m['x'], m) if self.al.violation(m['c']) < v0 else None
             t *= self.kappa
         return None
@@ -716,7 +760,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                 for _ in range(self.max_armijo + 1):
                     try:
                         m = model(x_k + t * s, False)
-                        if self._q(m) <= delta:
+                        if self._in_trust_region(m, delta):
                             cut = (t, m)
                             break
                     except _ModelFailed:
@@ -747,7 +791,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                     m = model(out['x'], False)
                 except _ModelFailed:
                     continue
-                if m['l'] < m0['l'] and self._q(m) <= delta and (best is None or m['l'] < best['l']):
+                if m['l'] < m0['l'] and self._in_trust_region(m, delta) and (best is None or m['l'] < best['l']):
                     best = m
             if best is not None:
                 return dict(x=best['x'], m=best, iterations=iterations, radius=radius, stationary=False, uncut=False,
@@ -761,13 +805,17 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         center = self._full_order(x_k, None, required=True)
         delta, radius = self.delta0, self.radius0
         self.printer("TR-RB: start, SLSQP subproblems, {} indicator, delta {:.3e}, box radius {:.3e}{}, merit weight "
-                     "{:.3g}{}; box expands at rho >= {:.3g}, shrinks to {:.3g} of the step; first-order tolerance "
-                     "{:.1e}, feasibility {:.1e}".format(
+                     "{:.3g}{}; box expands at rho >= {:.3g}, shrinks to {:.3g} of the step ({:.3g} after a failed "
+                     "solve), at most {:.3g}; error estimate: {}; trial solves at most {} pseudo steps; first-order "
+                     "tolerance {:.1e}, feasibility {:.1e}".format(
                          self.indicator, delta, radius,
                          " (gradient-scaled)" if self.radius_scaling == 'gradient' else "", self.merit_weight,
                          " (raised to {:.3g} x the largest multiplier)".format(self.merit_weight_factor)
                          if self.merit_weight_update == 'multipliers' else "",
-                         self.radius_expand_rho, self.radius_shrink, self.tau_foc, self.feasibility_tol))
+                         self.radius_expand_rho, self.radius_shrink, self.radius_shrink_failed, self.radius_max,
+                         "cuts the step to q <= delta" if self.estimate_mode == 'bound' else "diagnostic only",
+                         self.trial_max_steps if self.trial_max_steps is not None else "the model's",
+                         self.tau_foc, self.feasibility_tol))
         self._set_radius_weights(center)
         k, no_step = 0, 0
         self.reason = "iteration limit"
@@ -825,11 +873,12 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                     break
                 continue
             no_step = 0
-            trial = self._full_order(x_t, center['solution'])
+            with self._trial_limits():
+                trial = self._full_order(x_t, center['solution'])
             phi_t = self.merit(trial['f'], trial['c'])
             if self._full_order_failed():
                 delta *= self.beta1
-                radius = self.radius_shrink * step
+                radius = self.radius_shrink_failed * step
                 self._record_trrb(base, kind="full-order solve failed", accepted=False, model_merit=m_t['l'],
                                   trial_merit=phi_t)
                 self.printer("TR-RB: iteration {}: the full-order solve at the step ({:.3e}) failed; rejected, "
@@ -867,7 +916,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                 if accepted:
                     x_k, center = x_t, trial
                     self._set_radius_weights(center)
-            if delta < self.delta_min or radius < self.delta_min:
+            if (self.estimate_mode == 'bound' and delta < self.delta_min) or radius < self.delta_min:
                 self.reason = "small trust region"
                 break
         self.x, self.fun, self.center, self.delta = x_k, center['f'], center, delta
@@ -888,7 +937,8 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
             return False, x_k, center
         x_r, m_r = found
         step = self._box_step(x_r - x_k)
-        trial = self._full_order(x_r, center['solution'])
+        with self._trial_limits():
+            trial = self._full_order(x_r, center['solution'])
         phi_t = self.merit(trial['f'], trial['c'])
         if self._full_order_failed():
             self._record_trrb(dict(base, step=step), kind="restoration failed", accepted=False,
