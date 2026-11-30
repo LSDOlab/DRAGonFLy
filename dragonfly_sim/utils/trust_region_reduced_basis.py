@@ -61,8 +61,10 @@ Two departures from Algorithm 1, as options:
   step is the lowest model merit among the subproblem's evaluations within the trust region (not before:
   the lowest of many model values favours the model's largest errors). The full-order model is evaluated (and the
   ROM enriched) at the step, and rho of the L1 merit decides (acceptance='ratio'). delta changes as in
-  Algorithm 1 (not without a step: the model was not tested); the box radius r_k doubles with delta when
-  the step reached it and becomes beta1 times the step on a rejection. The iteration stops when the model
+  Algorithm 1 (not without a step: the model was not tested); the box radius r_k doubles when rho >=
+  radius_expand_rho and the step reached it, and becomes radius_shrink times the step on a rejection (both
+  default to delta's eta_rho and beta1). With radius_scaling='gradient' the box is |s_i| <= r_k w_i, with
+  per-variable weights from the center's full-order gradients (the class docstring), set at every center. The iteration stops when the model
   predicts a merit decrease below ftol * max(1, |phi|) at a feasible center with SLSQP's converged step
   within the box and the trust region, or when SLSQP converges within the box without a decrease.
 """
@@ -171,7 +173,21 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
     eta_accept : float
         acceptance='ratio': the smallest rho that accepts a step.
     radius0, radius_max : float
-        constraints='sqp': the initial and largest box radius r_k (inf-norm, scaled design variables).
+        constraints='sqp': the initial and largest box radius r_k (inf-norm, scaled design variables; with
+        radius_scaling='gradient' the inf-norm of the weighted step, |s_i| / w_i).
+    radius_scaling : None or 'gradient'
+        constraints='sqp': None, one box radius r_k for every design variable; 'gradient', per-variable box
+        half-widths r_k w_i, set at every center from its full-order gradients: w_i = median(s) / s_i, with
+        s_i the 2-norm of column i of [grad f; dc/dx] (scaled), clipped to [1 / radius_weight_clip,
+        radius_weight_clip]. The box then admits about the same first-order output change along every
+        variable: the insensitive variables (on the STW the planform) get the larger half-widths.
+    radius_weight_clip : float
+        radius_scaling='gradient': the largest ratio of a weight to the median weight (and of the median to
+        a weight).
+    radius_expand_rho, radius_shrink : float or None
+        constraints='sqp': an accepted step with rho >= radius_expand_rho that reached the box doubles r_k;
+        a rejected one (or no step) sets it to radius_shrink times the step (times r_k). None: eta_rho and
+        beta1, the factors of delta.
     merit_weight, ftol : float
         constraints='sqp': the L1 merit's constraint weight, and SLSQP's ftol (also the stopping test).
     data_store_file : str or None
@@ -187,7 +203,8 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                  feasibility_tol=1e-5, penalty0=10.0, max_subproblem_iterations=20, max_armijo=20,
                  max_iterations=40, max_full_order=80, delta_min=1e-8, delta_max=1.0, calibration_window=3,
                  active_eps=1e-3, constraints='augmented_lagrangian', acceptance=None, eta_accept=0.1,
-                 radius0=0.25, radius_max=2.0, merit_weight=10.0, ftol=1e-6, data_store_file=None,
+                 radius0=0.25, radius_max=2.0, radius_scaling=None, radius_weight_clip=10.0,
+                 radius_expand_rho=None, radius_shrink=None, merit_weight=10.0, ftol=1e-6, data_store_file=None,
                  printer=print):
         super().__init__(prob, windtunnel, model='rom', delta0=delta0, delta_max=delta_max, delta_min=delta_min,
                          eta_accept=eta_accept, merit_weight=merit_weight, subproblem_maxiter=max_subproblem_iterations,
@@ -208,6 +225,18 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         self.constraints = constraints
         self.acceptance = acceptance
         self.radius0, self.radius_max = radius0, radius_max
+        if radius_scaling not in (None, 'gradient'):
+            raise ValueError("radius_scaling must be None or 'gradient', got {!r}".format(radius_scaling))
+        if not radius_weight_clip >= 1.0:
+            raise ValueError("radius_weight_clip must be at least 1, got {!r}".format(radius_weight_clip))
+        self.radius_scaling = radius_scaling
+        self.radius_weight_clip = float(radius_weight_clip)
+        self.radius_expand_rho = eta_rho if radius_expand_rho is None else float(radius_expand_rho)
+        self.radius_shrink = beta1 if radius_shrink is None else float(radius_shrink)
+        if not 0.0 < self.radius_shrink < 1.0:
+            raise ValueError("radius_shrink must be in (0, 1), got {!r}".format(self.radius_shrink))
+        # per-variable box weights w_i (radius_scaling='gradient'; ones otherwise), set at every center
+        self.radius_weights = None
         self.indicator = indicator
         self.output_names = None if output_names is None else list(output_names)
         self.output_scales = None if output_scales is None else np.asarray(output_scales, dtype=float)
@@ -431,6 +460,40 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         m['l'] = self.merit(m['f'], m['c'])
         return m
 
+    def _weights(self, n):
+        return np.ones(n) if self.radius_weights is None else self.radius_weights
+
+    def _box_step(self, s):
+        """The step s in the box's norm: max_i |s_i| / w_i (the plain inf-norm without radius scaling)."""
+        s = np.ravel(s)
+        return float(np.max(np.abs(s) / self._weights(s.size), initial=0.0))
+
+    def _set_radius_weights(self, center):
+        """radius_scaling='gradient': the box weights w_i = median(s) / s_i from the center's full-order
+        gradients (s_i: 2-norm of column i of [grad f; dc/dx]), clipped to radius_weight_clip; variables
+        whose bounds pin them, or without a finite gradient, are left out of the median and get weight 1."""
+        if self.radius_scaling != 'gradient':
+            return
+        g = np.ravel(center.get('g', np.zeros(0)))
+        n = np.size(self.prob.x0)
+        if g.size != n or not np.all(np.isfinite(g)):
+            self.printer("TR-RB: no finite gradients at the center; the box weights stay as they were")
+            return
+        J = np.asarray(center.get('J', np.zeros((0, n))), dtype=float).reshape(-1, n)
+        s = np.sqrt(g**2 + np.sum(J**2, axis=0))
+        lower, upper = self._bounds()
+        free = (upper > lower) & np.isfinite(s) & (s > 0.0)
+        w = np.ones(n)
+        if np.any(free):
+            clip = self.radius_weight_clip
+            ref = float(np.median(s[free]))
+            w[free] = np.clip(ref / s[free], 1.0 / clip, clip)
+        self.radius_weights = w
+        q = np.percentile(w[free], [0, 50, 100]) if np.any(free) else np.ones(3)
+        self.printer("TR-RB: box weights from the center's gradients: min {:.3g}, median {:.3g}, max {:.3g} "
+                     "(clip {:.3g}); first entries {}".format(q[0], q[1], q[2], self.radius_weight_clip,
+                                                              np.array2string(w[:min(n, 8)], precision=3)))
+
     def _sqp_subproblem(self, x_k, center, delta, radius):
         """constraints='sqp' (module docstring): SLSQP on the corrected ROM within the box of the given radius,
         then cut back to q <= delta; the step is that point if its model merit is below the center's, else SLSQP
@@ -472,8 +535,9 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                                               (p.c_upper - model(x, False)['c'])[hi]]),
                 jac=lambda x: np.vstack([model(x, True)['J'][lo], -model(x, True)['J'][hi]])))
         iterations, message, stationary = 0, "", False
+        weights = self._weights(x_k.size)
         for attempt in range(self.MAX_BOX_SHRINKS + 1):
-            box_lower, box_upper = np.maximum(lower, x_k - radius), np.minimum(upper, x_k + radius)
+            box_lower, box_upper = np.maximum(lower, x_k - radius * weights), np.minimum(upper, x_k + radius * weights)
             success = False
             try:
                 result = minimize(lambda x: model(x, False)['f'], x_k, jac=lambda x: model(x, True)['g'],
@@ -486,7 +550,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                 # every rank fails alike: the evaluations so far are the candidates
                 x_s, note = x_k.copy(), "a model evaluation failed"
             s = x_s - x_k
-            step_s = float(np.max(np.abs(s), initial=0.0))
+            step_s = self._box_step(s)
             inside = step_s < radius * (1.0 - 1e-6)
             # the trust region: SLSQP's step cut back to the first point with q <= delta
             cut = None
@@ -539,8 +603,12 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         x_k = np.array(self.prob.x0, dtype=float)
         center = self._full_order(x_k, None, required=True)
         delta, radius = self.delta0, self.radius0
-        self.printer("TR-RB: start, SLSQP subproblems, {} indicator, delta {:.3e}, box radius {:.3e}, merit weight "
-                     "{:.3g}".format(self.indicator, delta, radius, self.merit_weight))
+        self.printer("TR-RB: start, SLSQP subproblems, {} indicator, delta {:.3e}, box radius {:.3e}{}, merit weight "
+                     "{:.3g}; box expands at rho >= {:.3g}, shrinks to {:.3g} of the step".format(
+                         self.indicator, delta, radius,
+                         " (gradient-scaled)" if self.radius_scaling == 'gradient' else "",
+                         self.merit_weight, self.radius_expand_rho, self.radius_shrink))
+        self._set_radius_weights(center)
         k = 0
         self.reason = "iteration limit"
         while k < self.max_iterations:
@@ -553,7 +621,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
             violation = self.al.violation(center['c'])
             sub = self._sqp_subproblem(x_k, center, delta, radius)
             x_t, m_t, radius = sub['x'], sub['m'], sub['radius']
-            step = float(np.max(np.abs(x_t - x_k))) if x_t.size else 0.0
+            step = self._box_step(x_t - x_k) if x_t.size else 0.0
             base = dict(iteration=k, delta=delta, radius=radius, merit=phi_k, violation=violation,
                         subproblem_iterations=sub['iterations'], evaluations=self._counts['evals'],
                         failures=self._counts['failures'], message=sub['message'], step=step,
@@ -568,7 +636,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                 break
             if not (np.isfinite(pred) and pred > 0.0):
                 # the model was not tested against the full-order model: delta stays
-                radius *= self.beta1
+                radius *= self.radius_shrink
                 self._record_trrb(base, kind="no step", accepted=False)
                 self.printer("TR-RB: iteration {}: no step ({}); box radius -> {:.3e}".format(k, sub['message'],
                                                                                             radius))
@@ -577,7 +645,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                 phi_t = self.merit(trial['f'], trial['c'])
                 if self._full_order_failed():
                     delta *= self.beta1
-                    radius = self.beta1 * step
+                    radius = self.radius_shrink * step
                     self._record_trrb(base, kind="full-order solve failed", accepted=False, model_merit=m_t['l'],
                                       trial_merit=phi_t)
                     self.printer("TR-RB: iteration {}: the full-order solve at the step ({:.3e}) failed; rejected, "
@@ -591,13 +659,15 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                         self.effectivity = max(self.ratios[-self.calibration_window:])
                     rho = (phi_k - phi_t) / pred
                     accepted = bool(np.isfinite(rho) and rho >= self.eta_accept)
-                    if accepted and rho >= self.eta_rho:
-                        delta = min(delta / self.beta1, self.delta_max)
-                        if step >= 0.99 * radius:
+                    if accepted:
+                        # delta as in Algorithm 1; the box on its own threshold (radius_expand_rho)
+                        if rho >= self.eta_rho:
+                            delta = min(delta / self.beta1, self.delta_max)
+                        if rho >= self.radius_expand_rho and step >= 0.99 * radius:
                             radius = min(2.0 * radius, self.radius_max)
-                    elif not accepted:
+                    else:
                         delta *= self.beta1
-                        radius = self.beta1 * step
+                        radius = self.radius_shrink * step
                     self._record_trrb(base, kind="ratio", accepted=accepted, model_merit=m_t['l'], trial_merit=phi_t,
                                       rho=rho, model_error=error, estimate=estimate_t, q=q_t,
                                       trial_violation=self.al.violation(trial['c']))
@@ -611,6 +681,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                                                  self.effectivity))
                     if accepted:
                         x_k, center = x_t, trial
+                        self._set_radius_weights(center)
             if delta < self.delta_min or radius < self.delta_min:
                 self.reason = "small trust region"
                 break

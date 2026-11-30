@@ -39,8 +39,15 @@ L, D and the two moments; the fuel model and the geometry are exact CSDL):
 - The subproblem is SLSQP on the fuel burn and constraints from the model's drag, lift and moments within a box around the center, cut back to the
   trust region, the designs where the ROM's calibrated relative error estimate (its residual) stays below
   delta. The full-order model at the result decides by the ratio rho of the actual to the predicted decrease
-  of the L1 merit (constraint weight 10) whether it becomes the next center; every full-order solve is also a
-  snapshot.
+  of the L1 merit (constraint weight --merit-weight, default 2) whether it becomes the next center; every
+  full-order solve is also a snapshot.
+- The box is scaled per design variable by the center's full-order gradients (--radius-scaling gradient, the
+  default): half-widths r_k w_i with w_i = median(s) / s_i, s_i the norm of the objective gradient and
+  constraint Jacobian column of variable i (scaled), clipped to [1/10, 10]. The insensitive variables (the
+  planform) then move further per iteration than the sensitive ones (alpha, twist, camber); with one radius
+  for all of them (--radius-scaling uniform, the November L3 run) the planform crept along at the box radius
+  in 59 of 66 iterations. r_k doubles when an accepted step with rho >= 0.5 reached it (--radius-expand-rho)
+  and becomes 0.7 times the step on a rejection (--radius-shrink); delta keeps Algorithm 1's 0.75 and 0.5.
 - --hyper-reduction mdeim (the default) gives the ROM's Newton loop the Jacobian of an MDEIM
   (core/hyper_reduction.py, HyperReductionComparison drive='mdeim'), trained on the Jacobians of the
   full-order Newton iterates and rebuilt at every center like the ROM's basis. The residual and the frozen
@@ -53,18 +60,21 @@ derivatives of the drag and of the constraints that the full-order evaluations c
 parameter in that distance by ||dF/dp_j||. Before the first gradient there are none, and the distance is
 unweighted.
 
-The mesh warp is the full IDW warp for every evaluation, ROM and full-order alike (--mesh-warp full, the default),
-with the kd-tree pruning tolerance err_tol = 5e-4 (--warp-err-tol). On the STW L3 mesh (3 ranks; examples/
+The full IDW warp, used by every full-order evaluation, has the kd-tree pruning tolerance err_tol = 5e-4
+(--warp-err-tol). On the STW L3 mesh (3 ranks; examples/
 err_tol_study) a warp then takes ~4.2 s forward and ~6.0 s reverse, against ~22 s and ~30 s at 1e-5, with the same
 mesh quality at designs out to the variable bounds and interior motions within ~0.27 of the local node spacing
 of the 1e-5 warp's (gradients of near-wall functionals within ~3e-5 of 1e-4's).
 
-The reduced warp (--mesh-warp rom; core/meshwarping_rom.py) is the alternative: every evaluation the ROM solves
-(the subproblems) uses it, and every full-order evaluation (the centers, the trial points, and a subproblem design
-the ROM could not solve, which is then repeated) the full IDW warp at --warp-err-tol
-(utils/trust_region_optimization.py, _evaluate). On the November L3 runs (8
-ranks) a full IDW warp took ~23 s forward and ~30 s reverse, one reverse per output row of every gradient, which
-summed to more than the solves. The warp is exactly linear in its surface features, so the reduced warp projects
+The subproblems' ROM evaluations use the reduced warp (--mesh-warp rom, the default; core/meshwarping_rom.py),
+and every full-order evaluation (the start, the trial points, and a subproblem design the ROM could not solve,
+which is then repeated) the full IDW warp at --warp-err-tol, forward and reverse (utils/
+trust_region_optimization.py, _evaluate). A trial point is the design the subproblem's last ROM evaluation warped
+with the reduced warp; the mesh is keyed on the design and its node motions (Mesh.apply_node_motions), so the
+full warp's motions replace it. --mesh-warp full uses the full IDW warp for every evaluation. On the November
+L3 runs (8 ranks) a full IDW warp took ~23 s forward and ~30 s reverse, one reverse per output row of every
+gradient, which summed to more than the solves; in the late-November run (--mesh-warp full, err_tol 5e-4) the reverse warps of the
+subproblems' ROM gradients still took 5.8 h of 22.6 h logged, 90% of all reverse warping. The warp is exactly linear in its surface features, so the reduced warp projects
 each design's features onto earlier full warps instead, forward and reverse:
 - its displacement part is exact for every design: the wall moves by B (C - C0), the FFD basis at the wall times
   the control-point change, whatever the planform, section and twist maps, so the rotation-free warps of the 50
@@ -162,6 +172,18 @@ if __name__ == '__main__':
                         help="Newton Jacobians harvested per full-order solve, besides the converged one (default 1)")
     parser.add_argument("--delta0", type=float, default=0.1,
                         help="initial trust region: the ROM's estimated relative error (default 0.1)")
+    parser.add_argument("--radius-scaling", choices=["gradient", "uniform"], default="gradient",
+                        help="box half-widths per design variable from the center's full-order gradients "
+                             "(default) or one radius for every variable")
+    parser.add_argument("--radius-weight-clip", type=float, default=10.0,
+                        help="--radius-scaling gradient: largest ratio of a box weight to the median (default 10)")
+    parser.add_argument("--radius-expand-rho", type=float, default=0.5,
+                        help="the box radius doubles after an accepted step with rho at least this that reached "
+                             "the box (default 0.5)")
+    parser.add_argument("--radius-shrink", type=float, default=0.7,
+                        help="the box radius after a rejection, as a fraction of the step (default 0.7)")
+    parser.add_argument("--merit-weight", type=float, default=2.0,
+                        help="L1 merit weight of the (scaled) constraint violations (default 2)")
     parser.add_argument("--subproblem-maxiter", type=int, default=10, help="SLSQP iterations per subproblem "
                                                                           "(default 10)")
     parser.add_argument("--max-iterations", type=int, default=100, help="trust-region iterations (default 100)")
@@ -170,9 +192,11 @@ if __name__ == '__main__':
     parser.add_argument("--write-every-iteration", action="store_true",
                         help="write the DataStore (Result_dicts/TRRB_<suffix>.npy) after every trust-region "
                              "iteration, replacing the previous one, instead of only at the end")
-    parser.add_argument("--mesh-warp", choices=["full", "rom"], default="full",
-                        help="the mesh warp: the full IDW warp for every evaluation (default), or its reduced-order "
-                             "model for the ROM's evaluations (DG_windtunnel_model(mesh_warp_rom=True), "
+    parser.add_argument("--mesh-warp", choices=["full", "rom"], default="rom",
+                        help="the mesh warp of the subproblems' ROM evaluations: the reduced-order IDW warp "
+                             "(default; the full-order evaluations, i.e. the start and the trial points, keep the "
+                             "full IDW warp), or the full IDW warp for every evaluation "
+                             "(DG_windtunnel_model(mesh_warp_rom=True), "
                              "core/meshwarping_rom.py, module docstring)")
     parser.add_argument("--warp-err-tol", type=float, default=5e-4,
                         help="kd-tree pruning tolerance of the IDW warp (IDWarp_jax err_tol; default 5e-4), for the "
@@ -260,7 +284,7 @@ if __name__ == '__main__':
     # stations of the section variables; the chordwise basis is a quartic Bezier (5 control points),
     # which holds the thickness and camber modes below exactly.
     ffd_bspline_deg = [4, 2, 1]
-    ffd_shape = [5, 5, 2]
+    ffd_shape = [5, 3, 2]
     ffd_block_corner_list = [[(-0.1, -1e-8, 0.32), (5.1, -1e-8, -0.3)], [(7.4, 14.1, 0.32), (9.1, 14.1, -0.3)]]
 
     # The shape design variables and their bounds (see shape_design.WingShape).
@@ -639,6 +663,10 @@ if __name__ == '__main__':
     data_store_file = "TRRB_{}.npy".format(csdl_flow_model.filename_suffix)
     trrb = TrustRegionReducedBasis(prob, csdl_flow_model, indicator='residual', delta0=args.delta0,
                                    constraints='sqp', acceptance='ratio',
+                                   radius_scaling=None if args.radius_scaling == 'uniform' else args.radius_scaling,
+                                   radius_weight_clip=args.radius_weight_clip,
+                                   radius_expand_rho=args.radius_expand_rho, radius_shrink=args.radius_shrink,
+                                   merit_weight=args.merit_weight,
                                    max_subproblem_iterations=args.subproblem_maxiter,
                                    max_iterations=args.max_iterations, max_full_order=args.max_full_order,
                                    data_store_file=data_store_file if args.write_every_iteration else None,

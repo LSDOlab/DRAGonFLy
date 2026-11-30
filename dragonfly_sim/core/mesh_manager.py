@@ -79,6 +79,9 @@ class Mesh():
         # design-parameter vector the current node coordinates were built for
         # (see apply_node_motions); None at baseline or when it is unknown
         self._deformation_design = None
+        # the owned node motions of that deformation: the key is (design, motions), so a design warped
+        # another way (the reduced warp of a ROM query, then the full warp of a full-order query) warps again
+        self._deformation_motions = None
         self._coordinate_space = None
         self._dof_to_node_map = None
         self._nodal_function = None
@@ -360,16 +363,25 @@ class Mesh():
             if notify:
                 self._notify_geometry_listeners()
 
-    def _is_deformed_for(self, design):
-        """True on every rank if the mesh already holds the deformation of ``design``.
+    def _owned_motions(self, node_motions):
+        return np.asarray(node_motions)[:self.n_owned_nodes, :self.mesh.geometry.dim]
+
+    def _is_deformed_for(self, design, node_motions):
+        """True on every rank if the mesh already holds the deformation of ``design``
+        with these ``node_motions`` (the same design warped another way, e.g. by
+        the reduced and then the full mesh warp, is not the same deformation).
 
         ``design`` is replicated across ranks, but the comparison is reduced
         anyway: apply_node_motions is collective, so the ranks must agree on
         whether to skip it.
         """
         stored = self._deformation_design
+        motions = self._deformation_motions
+        new = self._owned_motions(node_motions)
         same = (stored is not None and stored.shape == design.shape
-                and bool(np.array_equal(stored, design)))
+                and bool(np.array_equal(stored, design))
+                and motions is not None and motions.shape == new.shape
+                and bool(np.array_equal(motions, new)))
         return bool(self.mesh.comm.allreduce(same, op=MPI.MIN))
 
     def apply_node_motions(self, node_motions, design=None):
@@ -384,19 +396,22 @@ class Mesh():
         ``design`` is the (replicated) design-parameter vector that
         ``node_motions`` was computed from. The mesh stays deformed after this
         call and remembers ``design``; a later call with an equal ``design``
-        returns the current ``is_valid`` without touching the mesh, so the
-        deformation is built once per design. A different ``design`` resets
-        the nodes and warps again. ``design=None`` always warps.
+        and equal ``node_motions`` returns the current ``is_valid`` without
+        touching the mesh, so the deformation is built once per design. A
+        different ``design``, or the same design with other motions (another
+        mesh warp), resets the nodes and warps again. ``design=None`` always
+        warps.
         """
         if design is not None:
             design = np.array(design, dtype=np.float64, copy=True).ravel()
-            if self._is_deformed_for(design):
+            if self._is_deformed_for(design, node_motions):
                 PETSc.Sys.Print("Mesh already deformed for this design: reusing it")
                 return self.is_valid
 
         # unknown until the new deformation is complete, so a failure part-way
         # never leaves a key that matches a half-moved mesh
         self._deformation_design = None
+        self._deformation_motions = None
         # geometry writes, the ghost scatter, the quality metrics and the
         # geometry listeners (derived fields of a RANS model): per-evaluation
         # cost in its own "mesh" phase group
@@ -416,6 +431,8 @@ class Mesh():
             self._update_quality()
             self._notify_geometry_listeners()
         self._deformation_design = design
+        self._deformation_motions = None if design is None else \
+            np.array(self._owned_motions(node_motions), dtype=np.float64, copy=True)
         return self.is_valid
 
     # ==================================================================
