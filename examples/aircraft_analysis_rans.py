@@ -54,10 +54,26 @@ Convergence and monitoring:
     number of ranks: the state, PTC step, CFL and |R_0| continue; the flight
     condition must match. --max-iterations is the budget of the whole run,
     restarts included.
+  - Timing: "[time]" after every accepted PTC step (its wall time, including
+    rejected steps before it, the total so far, and the split into assembly,
+    linear solve, positivity limiter and solver set-up from the phase
+    profiler, utils/solver_profiling.py), timestamps of the set-up stages,
+    and the profiler's full breakdown at the end. The profiler synchronizes
+    the ranks at every phase edge (a few percent); --no-profile turns it off.
+
+Start-up: --first-order runs with first-order face states (no MUSCL, so no
+limiter) -- more robust through the impulsive start, where the positivity
+limiter cuts the CFL at trailing edges and junctions. Its checkpoint records
+that; --restart from it without --first-order continues second order
+(from --cfl0 again: the first-order CFL does not carry over), e.g.
+
+    ... --first-order --max-iterations 60
+    ... --restart checkpoint_<suffix>.npz --max-iterations 600
 """
 import argparse
 import os
 import csv
+import time
 
 import numpy as np
 from mpi4py import MPI
@@ -71,6 +87,7 @@ from dragonfly_sim.utils.mesh_io_utils import load_dolfinx_mesh
 from dragonfly_sim.core.windtunnel_model import DG_windtunnel_model
 from dragonfly_sim.core.RANS_model import CompressibleRANSModel
 from dragonfly_sim.utils.checkpoint import save_checkpoint, load_checkpoint
+from dragonfly_sim.utils.solver_profiling import PROFILER, default_group
 
 
 # Meshes are read from the repository's meshes/ directory
@@ -131,6 +148,12 @@ CFL0 = 1.0
 # --reject-factor 10 --max-growth 2.
 REJECT_FACTOR = 2.0
 MAX_GROWTH = 1.5
+# A step whose positivity limiter allowed less than THETA_CUT of the Newton
+# update counts as "limited" and cuts the CFL tenfold (CFLController's
+# default 0.1). On the 0_Baseline mesh a handful of trailing-edge and
+# junction nodes limit most early steps to theta 0.03-0.5; a lower value
+# keeps those steps from cutting the CFL.
+THETA_CUT = 0.1
 # Convergence: |R| < max(ATOL, RTOL |R_0|)
 RTOL = 1e-6
 ATOL = 1e-9
@@ -171,6 +194,13 @@ def parse_args():
                    help="reject a PTC step whose |R| grows more than this factor (default: %(default)s)")
     p.add_argument("--max-growth", type=float, default=MAX_GROWTH,
                    help="largest CFL growth per PTC step (default: %(default)s)")
+    p.add_argument("--theta-cut", type=float, default=THETA_CUT,
+                   help="a PTC step limited to less than this fraction of its Newton update cuts the CFL "
+                        "tenfold (default: %(default)s)")
+    p.add_argument("--first-order", action="store_true",
+                   help="first-order face states (no MUSCL, no limiter), e.g. for the start-up steps")
+    p.add_argument("--no-profile", action="store_true",
+                   help="no phase profiler (no per-step split, no barriers at the phase edges)")
     p.add_argument("--rtol", type=float, default=RTOL,
                    help="converged at |R| < rtol |R_0| (default: %(default)s)")
     p.add_argument("--atol", type=float, default=ATOL,
@@ -221,15 +251,41 @@ class PTCMonitor:
         self.step_offset = step_offset
         self.last_checkpoint = None
         self.last_cfl = None          # the controller's CFL for the next step
+        self.t_solve = self.t_last = None
+        self.snap = None
+        self.first_printed = False
         if comm.rank == 0 and not append:
             with open(history_path, "w", newline="") as fh:
                 csv.writer(fh).writerow(self.FIELDS)
+
+    def start(self):
+        """Call right before the solve: the first step's time then includes the solver set-up."""
+        self.comm.Barrier()
+        self.t_solve = self.t_last = time.perf_counter()
+        self.snap = PROFILER.snapshot() if PROFILER.enabled else None
+
+    def _print_time(self, n):
+        now = time.perf_counter()
+        split = ""
+        if self.snap is not None:
+            groups = {}
+            for name, (self_t, _, _) in PROFILER.delta(self.snap).items():     # collective
+                g = default_group(name)
+                groups[g] = groups.get(g, 0.0) + self_t
+            split = "  [" + ", ".join("{} {:.1f} s".format(g, t) for g, t in
+                                       sorted(groups.items(), key=lambda kv: -kv[1])) + "]"
+        PETSc.Sys.Print("[time] step {:4d}  {:.1f} s  (solve {:.1f} min){}{}".format(
+            n, now - self.t_last, (now - self.t_solve) / 60.0, split,
+            "" if self.first_printed else "  incl. solver set-up"))
+        self.first_printed = True
 
     def __call__(self, step, cfl, residual, controller):
         flow = self.wt.sim_model
         n = self.step_offset + step
         done = bool(flow.solver_converged)
         self.last_cfl = float(controller.cfl)
+        if self.t_last is not None:
+            self._print_time(n)
         if self.force_every and (n % self.force_every == 0 or done):
             f = self.wt.postprocessor.forces_and_coefficients()
             F = 2.0 * self.wt.postprocessor.force_scale     # full aircraft, N
@@ -243,13 +299,24 @@ class PTCMonitor:
         if self.checkpoint_every and (n % self.checkpoint_every == 0 or done):
             meta = dict(self.meta, step=n, cfl=float(controller.cfl), residual=float(residual),
                         residual_reference=flow.time_integrator.residual_reference, converged=done)
+            t0 = time.perf_counter()
             write_checkpoint(self.checkpoint_path, flow.u_vec, meta, self.comm)
             self.last_checkpoint = n
-            PETSc.Sys.Print("[checkpoint] step {} -> {}".format(n, self.checkpoint_path))
+            PETSc.Sys.Print("[checkpoint] step {} -> {} ({:.1f} s)".format(
+                n, self.checkpoint_path, time.perf_counter() - t0))
+        # the next step's time starts here: forces and checkpoint excluded
+        self.t_last = time.perf_counter()
+        if self.snap is not None:
+            self.snap = PROFILER.snapshot()
 
 
 if __name__ == '__main__':
     comm = MPI.COMM_WORLD
+    T_START = time.perf_counter()
+
+    def stamp(what):
+        PETSc.Sys.Print("[time] {} after {:.1f} min".format(what, (time.perf_counter() - T_START) / 60.0))
+
     args = parse_args()
     MESH_FILE, MACH, ALPHA_DEG, P_STATIC, T_STATIC = args.mesh, args.mach, args.alpha, args.p, args.T
     S_REF, C_REF = args.s_ref, args.c_ref
@@ -283,6 +350,7 @@ if __name__ == '__main__':
                         sum(v for k, v in mesh_info["cell_counts"].items() if k not in ("TRI_3", "QUAD_4")),
                         mesh_info["cell_counts"], mesh_info["n_cells"], mesh_info["n_points"],
                         mesh_info["n_resplit"], mesh_info["n_wall_resplit"]))
+    stamp("mesh read, split and distributed")
     if mesh_info["conformity"] is not None:
         PETSc.Sys.Print("Conformity: {}".format(mesh_info["conformity"]))
     PETSc.Sys.Print("Boundary patches (tag, input faces, triangles): {}".format(mesh_info["patches"]))
@@ -344,7 +412,10 @@ if __name__ == '__main__':
         filename_suffix=suffix,
         asm_overlap=args.asm_overlap, ilu_levels=args.ilu_levels,
         model_class=CompressibleRANSModel,
-        model_kwargs={'Re': Re_per_length, 'T_inf_dim': T_STATIC, 'limiter': LIMITER,
+        model_kwargs={'Re': Re_per_length, 'T_inf_dim': T_STATIC,
+                      # --first-order: no MUSCL reconstruction (the limiter then has no role)
+                      'muscl': not args.first_order,
+                      'limiter': None if args.first_order else LIMITER,
                       'sutherland_S_dim': SUTHERLAND_S,
                       # FGMRES on the exact condensed Jacobian, applied matrix-free;
                       # ASM/ILU on its compact part (utils/gradient_condensation.py)
@@ -356,20 +427,26 @@ if __name__ == '__main__':
     # (a few hundred for a transonic configuration)
     flow = csdl_flow_model.sim_model
     # PTC step control (see REJECT_FACTOR, MAX_GROWTH)
-    flow.ptc_settings.update(cfl0=args.cfl0, reject_factor=args.reject_factor, max_growth=args.max_growth)
+    flow.ptc_settings.update(cfl0=args.cfl0, reject_factor=args.reject_factor, max_growth=args.max_growth,
+                             theta_cut=args.theta_cut)
+    if not args.no_profile:
+        csdl_flow_model.enable_profiling()
     # Convergence: |R| < max(atol, rtol |R_0|) (core/time_integration.py:solve_steady)
     csdl_flow_model.euler_residual_conv_limit = args.atol
     # Free the solver's matrices after the solve (no adjoint follows)
     csdl_flow_model.release_solver_memory = True
     csdl_flow_model.write_mesh_deformation = False
     csdl_flow_model.set_up_sim()
+    stamp("flow model set up")
     flow.residual_conv_rtol = args.rtol
 
     # ------------------------------------------------------------------
     # Monitoring, checkpoints, restart
     # ------------------------------------------------------------------
     run_meta = dict(mesh=os.path.abspath(MESH_FILE), mach=MACH, alpha_deg=ALPHA_DEG, p=P_STATIC,
-                    T=T_STATIC, jacobian_mode=args.jacobian_mode)
+                    T=T_STATIC, jacobian_mode=args.jacobian_mode, first_order=bool(args.first_order))
+    PETSc.Sys.Print("Face states: {}".format("first order (--first-order)" if args.first_order
+                                             else "MUSCL, limiter {}".format(LIMITER)))
     checkpoint_path = os.path.abspath("checkpoint_{}.npz".format(suffix))
     history_path = "history_{}.csv".format(suffix)
     step_offset = 0
@@ -380,8 +457,16 @@ if __name__ == '__main__':
                 raise ValueError("--restart {}: {} is {} there, {} here".format(
                     args.restart, key, meta[key], run_meta[key]))
         step_offset = int(meta["step"])
-        # continue at the checkpoint's CFL, and converge relative to the original |R_0|
-        flow.ptc_settings["cfl0"] = float(meta["cfl"])
+        switches_order = bool(meta.get("first_order", False)) != bool(args.first_order)
+        if switches_order:
+            PETSc.Sys.Print("Restart switches from {} to {} face states: PTC restarts at --cfl0 {:.3e} "
+                            "(the checkpoint's CFL belongs to the other scheme)".format(
+                                "first-order" if meta.get("first_order") else "MUSCL",
+                                "first-order" if args.first_order else "MUSCL", args.cfl0))
+        # continue at the checkpoint's CFL (unless the scheme changes), and converge relative to
+        # the original |R_0|
+        if not switches_order:
+            flow.ptc_settings["cfl0"] = float(meta["cfl"])
         flow.residual_reference = meta["residual_reference"]
         # the solve starts from the loaded state (DG_windtunnel_model's warm start)
         csdl_flow_model.previous_solution = flow.u_vec.x.petsc_vec.getArray().copy()
@@ -393,12 +478,17 @@ if __name__ == '__main__':
                          args.force_every, args.checkpoint_every, step_offset=step_offset,
                          append=args.restart is not None and os.path.exists(history_path))
     flow.ptc_step_callback = monitor
+    stamp("solve starts")
+    monitor.start()
 
     # ------------------------------------------------------------------
     # Solve
     # ------------------------------------------------------------------
     u, converged, forces = csdl_flow_model.solve_forward(attack)
     recorder.stop()
+    stamp("solve ended")
+    if PROFILER.enabled:
+        PROFILER.report(title="Phase times of the solve (s, slowest rank)", group_map=default_group)
     steps = step_offset + getattr(flow.time_integrator, "last_steady_steps", 0)
     if args.checkpoint_every and monitor.last_checkpoint != steps and steps > step_offset:
         # the run ended between checkpoints (step budget, or PTC gave up): keep its last state
