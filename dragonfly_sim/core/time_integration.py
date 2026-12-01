@@ -293,13 +293,14 @@ class TimeIntegrator:
         CFL up from cfl0 again would only repeat the early steps. A step
         that is too bold is rejected and the CFL cut, as always.
 
-        model.ptc_warm_start_cfl_max (default None: no cap) caps the CFL of
-        such a warm-started solve, at its start and as it grows. A converged
-        solve ends at CFL 1e8-1e10, where a pseudo step is a plain Newton step:
-        after a large design step the warm start can then be further from the
-        new steady state than the free stream is, with nothing to damp the
-        first steps (STW L3, test3 FOM run: a warm start at CFL 2e9 stalled on
-        a positivity-limited cell at the wing tip).
+        model.ptc_warm_start_cfl_max (default None: no cap) caps the initial
+        CFL of such a warm-started solve; from there the CFL grows by the
+        controller's usual rules, up to its cfl_max. A converged solve ends at
+        CFL 1e8-1e10, where a pseudo step is a plain Newton step: after a
+        large design step the warm start can then be further from the new
+        steady state than the free stream is, with nothing to damp the first
+        steps (STW L3, test3 FOM run: a warm start at CFL 2e9 stalled on a
+        positivity-limited cell at the wing tip).
         """
         m = self.model
         if self.term.physical:
@@ -314,11 +315,12 @@ class TimeIntegrator:
             warm_cfl = self._warm_start_cfl()
             if warm_cfl is not None:
                 cap = getattr(m, "ptc_warm_start_cfl_max", None)
+                cfl0 = max(warm_cfl, ctrl.cfl)
                 if cap is not None:
-                    ctrl.cfl_max = float(min(ctrl.cfl_max, cap))
-                ctrl.cfl = float(min(max(warm_cfl, ctrl.cfl), ctrl.cfl_max))
+                    cfl0 = min(cfl0, max(float(cap), ctrl.cfl))
+                ctrl.cfl = float(min(cfl0, ctrl.cfl_max))
                 self._print("[ptc] warm start: continuing at CFL {:.3e}{}".format(
-                    ctrl.cfl, "" if cap is None else " (warm-start CFL cap {:.1e})".format(ctrl.cfl_max)))
+                    ctrl.cfl, "" if cap is None else " (initial CFL capped at {:.1e})".format(cap)))
         tol = m.residual_conv_limit if tol is None else tol
         max_steps = int(m.max_newton_iterations if max_steps is None else max_steps)
         m._ensure_residual_vector()
