@@ -1,6 +1,17 @@
 # Release notes
 
 ## 0.2.0 (unreleased)
+- Reduced mesh warp: the seeding warps all its seed surfaces by sparse-dense products (`core/idwarp_spmm.py`,
+  `SpMMWarp`), on `idwarp_jax`'s main branch: the source features `[b_k, M_k - I]` of up to 128 surfaces form one
+  matrix, and each kd-tree batch's normalized weights two sparse matrices (real and mirrored sources) multiplied
+  with it, instead of one warp, or one gather of `(M_k, b_k)` per interaction, per surface. Only the package's
+  kd-tree, routes and aggregation topology are used; the weights and products are DRAGonFLy's
+  (`tests/test_idwarp_spmm.py` checks them against the package's warps). On the STW L3 mesh (3 ranks) the seeding
+  takes 54 s instead of 479 s one by one at `err_tol` 5e-4 (and, measured with the same algorithm, 80 s instead of
+  974 s at 5e-5 and 178 s instead of 2400 s at 1e-5), with the same memory; the reduced warps agree with
+  one-by-one seeding to 1e-11 relative. `IDWarp_jax` now builds the package warper through `make_deformer`
+  (`build_volume_warp`), so the IDW weight's `aExp`, `bExp` and `alpha` (defaults 3, 5, 0.25) are warper options
+  (e.g. `DG_windtunnel_model(mesh_warp_options={'alpha': 0.5})`); `build_volume_pts_func` does not pass them on.
 - ROM adjoint snapshots: `ReducedOrderModel(adjoint_snapshots='augment'|'separate'|'concatenate')` adds the
   optimizer's full-order adjoints to the snapshots: in the state snapshot matrix, in a separate adjoint basis, or
   (recommended) in an adjoint basis concatenated with the state basis, half of `rb_size` each. The reduced adjoint

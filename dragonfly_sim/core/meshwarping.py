@@ -20,26 +20,71 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("XLA_FLAGS", "--xla_cpu_multi_thread_eigen=false")
 
 import jax
+import jax.numpy as jnp
 # Mandatory, and before any idwarp_jax call: the kd-tree warper takes its host
 # dtype from jnp.asarray(volume_points), so without x64 it silently runs in
 # float32 -- which cannot difference O(300) coordinates against O(1e-5) motions.
 jax.config.update("jax_enable_x64", True)
 
-from idwarp_jax import build_volume_pts_func
+import inspect
+
+from idwarp_jax.vol_warper import make_deformer
 from idwarp_jax.warp import compute_idwarp_reference_length
 
 import csdl_alpha as csdl
 
 from dragonfly_sim.utils.solver_profiling import PROFILER as _PROF
 from dragonfly_sim.core.meshwarping_rom import SurfaceFeatures, WarpROM, warp_rom_node_data, CornerQuality
+from dragonfly_sim.core.idwarp_spmm import SpMMWarp
 # ordered_callbacks needs csdl_alpha with ordered custom-operation callbacks (branch
 # mpi_callback_issue); older versions ignore it, and MPI runs give wrong gradients.
 assert hasattr(csdl.CustomExplicitOperation, "ordered_callbacks"), \
     "csdl_alpha is too old: custom-operation callbacks are not ordered under MPI"
 
-# build_volume_pts_func applies a rigid pitch rotation to its output; pitch 0
+# build_volume_warp applies a rigid pitch rotation to its output; pitch 0
 # makes it an exact identity (cos 0 = 1, sin 0 = 0).
 _NO_PITCH = {"pitch": 0.0}
+
+
+def _rotate_pitch(xyz_flat, pitch_degrees):
+    """idwarp_jax.build_volume_pts_func's rigid pitch rotation about the y axis."""
+    xyz = xyz_flat.reshape((-1, 3))
+    theta = pitch_degrees * jnp.pi / 180.0
+    c, s = jnp.cos(theta), jnp.sin(theta)
+    x, y, z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
+    return jnp.stack((c * x + s * z, y, -s * x + c * z), axis=1).reshape(xyz_flat.shape)
+
+
+def build_volume_warp(mesh_dict, volume_points, device, **kwargs):
+    """idwarp_jax.build_volume_pts_func(mesh_dict, volume_points, device, return_aux=True), built through the
+    package's make_deformer, which also takes the IDW weight's exponents and blending factor (aExp, bExp,
+    alpha; build_volume_pts_func does not pass them on). Returns (warp(Xs, {"pitch": deg}) -> volume points,
+    warp_vjp(Xs, {"pitch": deg}, d_volume) -> (d_Xs, {"pitch": d}), aux with aux["kdtree"] the kd-tree
+    implementation data). kwargs: make_deformer's keywords (print_timings is ignored); `volume_points` must
+    be passed, as the same array, to every call of the deformer, which the returned functions do."""
+    kwargs = dict(kwargs)
+    kwargs.pop("print_timings", None)
+    known = inspect.signature(make_deformer).parameters
+    unknown = sorted(set(kwargs) - set(known))
+    if unknown:
+        raise TypeError("idwarp_jax's make_deformer takes no {}".format(", ".join(unknown)))
+    wall_points, wall_ids, wall_faces, deform, deform_vjp = make_deformer(
+        mesh_dict, device, _rotate_pitch, reference_volume_points=volume_points, **kwargs)
+
+    def warp(surface_points, flow_condition):
+        return deform(surface_points, volume_points, flow_condition["pitch"])
+
+    def warp_vjp(surface_points, flow_condition, d_volume):
+        d_surface, d_pitch = deform_vjp(surface_points, volume_points, flow_condition["pitch"], d_volume)
+        return d_surface, {"pitch": d_pitch}
+
+    aux = {"wall_points": wall_points, "wall_ids": wall_ids, "wall_faces": wall_faces,
+           "kdtree": deform._kdtree_state["aux"]}
+    return warp, warp_vjp, aux
+
+
+def _make_deformer_default(name):
+    return inspect.signature(make_deformer).parameters[name].default
 
 
 # Propagate movement of the wall nodes to the volume nodes by inverse-distance weighting
@@ -59,7 +104,7 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
     and their orientation, applying/resetting node motions, mesh quality, and
     the output files. The wall numbering here is the mesh's wall node set's.
 
-    The warp itself is ``idwarp_jax.build_volume_pts_func``, a kd-tree IDWarp
+    The warp itself is ``idwarp_jax.build_volume_pts_func`` (built here by build_volume_warp), a kd-tree IDWarp
     that batches its forward and reverse passes internally, so its memory stays
     bounded without any chunking here. ``err_tol`` is its pruning tolerance,
     relative to the IDW denominator; ``err_tol=0`` disables pruning and gives
@@ -141,7 +186,8 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         motion error at half the cost; 1e-10 prunes almost nothing (cost of
         the exact sum). On the 3D wing mesh 1e-6 keeps ~25% of the dense
         interactions, with a ~47 GiB host route cache summed over all ranks.
-    **idwarp_kwargs : forwarded to ``build_volume_pts_func``, over these
+    **idwarp_kwargs : forwarded to the package's ``make_deformer`` (build_volume_warp), including the IDW
+        weight's ``aExp``, ``bExp`` and ``alpha`` (defaults 3, 5, 0.25), over these
         defaults:
 
         - ``normal_eps = warp_eps = 1e-30``. The package defaults (1e-6) are
@@ -255,8 +301,7 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
             progress=False, print_timings=False)
         self._idwarp_kwargs.update(idwarp_kwargs)
         if self._idwarp_kwargs.get("weight_cache", "none") != "none":
-            import inspect
-            if "weight_cache" not in inspect.signature(build_volume_pts_func).parameters:
+            if "weight_cache" not in inspect.signature(make_deformer).parameters:
                 PETSc.Sys.Print("[IDWarp_jax] WARNING: this idwarp_jax has no weight cache (it needs its weight-cache "
                                 "version); warping without it")
                 self._idwarp_kwargs.pop("weight_cache")
@@ -500,13 +545,15 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         self._on_symmetry = np.abs(self._Xs0[:self.M_global, 1]) < tol
 
         route_kw = {} if self._route_dir is None else {"cached_routes": self._route_dir}
-        self._warp, self._warp_vjp, aux = build_volume_pts_func(
-            self._mesh_dict, self._Xv0, jax.devices("cpu")[0], return_aux=True,
+        self._warp, self._warp_vjp, aux = build_volume_warp(
+            self._mesh_dict, self._Xv0, jax.devices("cpu")[0],
             LdefFact=ldef_fact, err_tol=self.err_tol, **{**self._idwarp_kwargs, **route_kw})
         self.Ldef = float(aux["kdtree"]["ldef"])
-        # several surfaces per pass over the kd-tree batches (seeding), if the package has it; used only while
-        # _warp is still this package function (a wrapped or replaced _warp is called one surface at a time)
-        self._warp_many_fn = aux["kdtree"].get("deform_many")
+        # the kd-tree data for the batched seeding (SpMMWarp, set up with the reduced warp: _build_rom). The
+        # batched warps stand in for _warp only while it is still this package function (a wrapped or replaced
+        # _warp is called one surface at a time)
+        self._kdtree_aux = aux["kdtree"]
+        self._warp_many_fn = None
         self._warp_pkg = self._warp
 
         # The package numbers its surface by np.unique over the face nodes; our
@@ -582,17 +629,27 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
                 # the weight cache lives with the host route cache (its default is off; an idwarp_jax without
                 # it has no such argument)
                 u_kwargs.pop("weight_cache", None)
-            self._warp_u, _, u_aux = build_volume_pts_func(
-                self._mesh_dict, self._Xv0, jax.devices("cpu")[0], return_aux=True,
+            self._warp_u, _, u_aux = build_volume_warp(
+                self._mesh_dict, self._Xv0, jax.devices("cpu")[0],
                 LdefFact=self._pkg_ldef_fact, err_tol=self.err_tol, **u_kwargs)
             if self._own_route_dir:
                 shutil.rmtree(self._route_dir, ignore_errors=True)
-            self._warp_u_many_fn = u_aux["kdtree"].get("deform_many")
             self._warp_u_pkg = self._warp_u
             if not comm.allreduce(bool(u_aux["kdtree"]["routes_cache_hit"]), op=MPI.LAND):
                 PETSc.Sys.Print("[IDWarp_jax] WARNING: the rotation-free warper recomputed its kd-tree "
                                 "routes (not found in {})".format(self._route_dir))
             self._warp_u(self._Xs0, _NO_PITCH)
+        # the seeding's batched warps: many surfaces per pass over the kd-tree batches, as sparse-dense products
+        # (core/idwarp_spmm.py). The weights do not depend on the rotations, so the rotation-free warper's
+        # batched warps use the same weights with M = I
+        self._pinned_rows = np.abs(self._Xs0[:, 1]) < kw["symmetry_tolerance"]
+        self._spmm = SpMMWarp(
+            self._kdtree_aux, self._Xv0,
+            **{k: kw.get(k, _make_deformer_default(k)) for k in ("aExp", "bExp", "alpha", "warp_eps")},
+            target_batch_interactions=kw["target_batch_interactions"])
+        self._warp_many_fn = lambda surfaces: self._spmm_displacements(surfaces, rotations)
+        if rotations:
+            self._warp_u_many_fn = lambda surfaces: self._spmm_displacements(surfaces, False)
         # a displacement residual below this (absolute) counts as in the span
         self.rom_u_tol = 1.0e-6 * self.rom_h_min
         self.rom_quality = CornerQuality(self.mesh)
@@ -619,19 +676,32 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         """(n_interior, dim) physical columns of the warper's 3D interior output."""
         return interior_3d[:self._n_interior][:, self._cols]
 
-    # seeding: surfaces per deform_many call (bounds the (K, n_vol, 3) results)
-    SEED_BATCH = 32
+    # seeding: surfaces per pass over the kd-tree batches (memory: ~100 B per source and surface for the
+    # features, plus the (K, n_vol, 3) results)
+    SEED_BATCH = 128
+
+    def _spmm_displacements(self, surfaces, rotations):
+        """(K, n_vol, 3) displacements of the warp, with or without rotations, of K surface-row arrays."""
+        if rotations:
+            mb = [self._features.mb(Xs) for Xs in surfaces]
+            M, b = np.stack([m for m, _ in mb]), np.stack([v for _, v in mb])
+        else:
+            # M = I, b = Xs - Xs0 with the rows on y = 0 pinned there, as the package does
+            M, b = None, np.stack([np.asarray(Xs, dtype=np.float64) - self._Xs0 for Xs in surfaces])
+            b[:, self._pinned_rows, 1] = -self._Xs0[self._pinned_rows, 1]
+        return self._spmm.displacements(M, b)
 
     def _batched(self, fn, many_fn, surfaces):
-        """(n_vol, 3) interior displacements of the warp fn of each surface in the list, through the package's
-        deform_many (each kd-tree batch's weights once for SEED_BATCH surfaces) when it has one, else one by one."""
+        """(n_vol, 3) interior displacements of the warp fn of each surface in the list: through many_fn
+        (SpMMWarp: each kd-tree batch's weights once for SEED_BATCH surfaces) while fn is still the package's
+        warp, else one by one."""
         out = []
         for start in range(0, len(surfaces), self.SEED_BATCH):
             chunk = surfaces[start:start + self.SEED_BATCH]
             with _PROF.phase("mesh:warp"):
                 if many_fn is not None and fn is (self._warp_pkg if many_fn is self._warp_many_fn
                                                   else self._warp_u_pkg):
-                    out.extend(np.asarray(many_fn(np.stack(chunk), self._Xv0, 0.0)) - self._Xv0)
+                    out.extend(np.asarray(many_fn(chunk)))
                 else:
                     out.extend(np.asarray(fn(Xs, _NO_PITCH)) - self._Xv0 for Xs in chunk)
         return out

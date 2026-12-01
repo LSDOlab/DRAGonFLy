@@ -141,6 +141,17 @@ class SurfaceFeatures:
 
         self._features = jax.jit(features)
 
+        def mb(surface_points):
+            # the package's (M_i, b_i) themselves (its surface_to_MB), for core/idwarp_spmm.py
+            Xs = surface_points.at[on_symmetry, 1].set(0.0)
+            if useRotations:
+                normals, _ = _normal.compute_node_normals_from_topology(Xs, topology, eps=normal_eps)
+                return _rotation.get_MB_rotation(Xs0, Xs, normals0, normals, eps=rotation_eps,
+                                                 corner_mask=corner_mask)
+            return jnp.broadcast_to(identity, (Xs.shape[0], 3, 3)), Xs - Xs0
+
+        self._mb = jax.jit(mb)
+
         def features_vjp(surface_points, cotangent):
             _, pullback = jax.vjp(features, surface_points)
             return pullback(cotangent)[0]
@@ -150,6 +161,12 @@ class SurfaceFeatures:
     def __call__(self, surface_points):
         """(n_rows * 12,) scaled features of the (n_rows, 3) surface rows."""
         return np.asarray(self._features(jnp.asarray(surface_points, dtype=jnp.float64)))
+
+    def mb(self, surface_points):
+        """The package's per-row rotations and translations (M_i, b_i), (n_rows, 3, 3) and (n_rows, 3), with
+        b_i = Xs_i - M_i Xs0_i (the symmetry rows pinned to y = 0, as in the features)."""
+        M, b = self._mb(jnp.asarray(surface_points, dtype=jnp.float64))
+        return np.asarray(M), np.asarray(b)
 
     def vjp(self, surface_points, cotangent):
         """(n_rows, 3): the cotangent of the surface rows for a feature cotangent."""
