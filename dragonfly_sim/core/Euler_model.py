@@ -115,6 +115,8 @@ class CompressibleEulerModel():
         # converged steady solve continues at that solve's final CFL instead
         # of ramping up from cfl0 (TimeIntegrator.solve_steady)
         self.ptc_warm_start = True
+        # the largest CFL of such a warm-started solve (None: ptc_settings' cfl_max)
+        self.ptc_warm_start_cfl_max = None
         self.time_integrator = None
         self._time_stepping = None
         # Smallest positivity step length applied since the caller last

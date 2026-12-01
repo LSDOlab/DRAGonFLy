@@ -65,9 +65,10 @@ Two departures from Algorithm 1, as options:
   radius_expand_rho and the step reached it, and becomes radius_shrink times the step on a rejection (both
   default to delta's eta_rho and beta1). With radius_scaling='gradient' the box is |s_i| <= r_k w_i, with
   per-variable weights from the center's full-order gradients (the class docstring), set at every center.
-  SLSQP gets the equality constraints as equalities. Its multipliers raise the merit weight
-  (merit_weight_update='multipliers') to a margin over the largest one: the L1 merit is exact only above it,
-  and below it a step that closes a violation raises the merit. The iteration stops on a first-order test of
+  SLSQP gets the equality constraints as equalities. The merit weight follows the constraint multipliers
+  (merit_weight_update='center': the least-squares multipliers at the full-order center), by a bounded factor per
+  iteration: the L1 merit is exact only above the largest one, and below it a step that closes a violation raises
+  the merit. max_subproblem_evaluations bounds the ROM evaluations of a subproblem. The iteration stops on a first-order test of
   the full-order center (its gradients are exact): the projected gradient of the Lagrangian, with
   least-squares multipliers of the active constraints, below tau_foc and the violation below feasibility_tol.
   At an infeasible center without a step a restoration step (the shortest step to the model's constraints)
@@ -86,6 +87,10 @@ from dragonfly_sim.utils.trust_region_optimization import TrustRegionModelManage
 
 class _ModelFailed(Exception):
     """A ROM evaluation in an SLSQP subproblem failed (constraints='sqp')."""
+
+
+class _BudgetExhausted(_ModelFailed):
+    """The subproblem's ROM-evaluation budget (max_subproblem_evaluations) is used up (constraints='sqp')."""
 
 
 class AugmentedLagrangian:
@@ -198,13 +203,24 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         beta1, the factors of delta.
     merit_weight, ftol : float
         constraints='sqp': the L1 merit's (initial) constraint weight, and SLSQP's ftol.
-    merit_weight_update : 'multipliers' or None
-        constraints='sqp': 'multipliers' raises the merit weight to merit_weight_factor times the largest
-        multiplier SLSQP returns for the model constraints (never lowering it, at most merit_weight_max), so that
-        the L1 merit is exact: below the largest multiplier, its minimum is infeasible and a step that closes a
-        violation can raise it. None keeps merit_weight fixed.
-    merit_weight_factor, merit_weight_max : float
-        merit_weight_update='multipliers': the margin over the largest multiplier, and the cap.
+    merit_weight_update : 'center', 'multipliers' or None
+        constraints='sqp': how the merit weight follows the constraint multipliers, so that the L1 merit is exact
+        (below the largest multiplier its minimum is infeasible, and a step that closes a violation can raise it).
+        'center' (default): at every center, toward merit_weight_factor times the largest least-squares
+        multiplier of the first-order test (the full-order gradients at the center), up or down.
+        'multipliers': up only, toward merit_weight_factor times the largest multiplier SLSQP returns for the
+        model constraints; near-dependent active constraints can make those spurious (8.6e4 on the STW, which
+        took the weight to its cap and stalled the run at a feasible, non-stationary design). Either way the
+        weight changes by at most a factor merit_weight_growth per update, stays within [its initial value,
+        merit_weight_max], and only comes down when it is more than merit_weight_growth times the target.
+        None keeps merit_weight fixed.
+    merit_weight_factor, merit_weight_growth, merit_weight_max : float
+        The margin over the largest multiplier, the largest change per update, and the cap.
+    max_subproblem_evaluations : int or None
+        constraints='sqp': the ROM evaluations of one subproblem, at most, counted over its SLSQP runs in smaller
+        boxes and the cut-back (a restoration step gets a budget of its own). When it is used up SLSQP stops, and
+        the step is the lowest model merit evaluated within the trust region below the center's (or none).
+        None: no limit.
     tau_foc, active_eps : float
         Also constraints='sqp': the stopping test is first order on the full-order center. Its multipliers
         come from a least-squares fit of the objective gradient by the gradients of the equality constraints
@@ -251,7 +267,8 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                  active_eps=1e-3, constraints='augmented_lagrangian', acceptance=None, eta_accept=0.1,
                  radius0=0.25, radius_max=2.0, radius_scaling=None, radius_weight_clip=10.0,
                  radius_expand_rho=None, radius_shrink=None, merit_weight=10.0, ftol=1e-6,
-                 merit_weight_update='multipliers', merit_weight_factor=1.5, merit_weight_max=1e4, restoration=True,
+                 merit_weight_update='center', merit_weight_factor=1.5, merit_weight_growth=10.0,
+                 merit_weight_max=100.0, max_subproblem_evaluations=None, restoration=True,
                  max_no_step=2, radius_min=1e-4, radius_shrink_failed=None, trial_max_steps=None,
                  estimate_mode='bound', data_store_file=None, printer=print):
         super().__init__(prob, windtunnel, model='rom', delta0=delta0, delta_max=delta_max, delta_min=delta_min,
@@ -285,13 +302,28 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
             raise ValueError("radius_shrink must be in (0, 1), got {!r}".format(self.radius_shrink))
         # per-variable box weights w_i (radius_scaling='gradient'; ones otherwise), set at every center
         self.radius_weights = None
-        if merit_weight_update not in (None, 'multipliers'):
-            raise ValueError("merit_weight_update must be None or 'multipliers', got {!r}".format(merit_weight_update))
+        if merit_weight_update not in (None, 'center', 'multipliers'):
+            raise ValueError("merit_weight_update must be None, 'center' or 'multipliers', got {!r}".format(
+                merit_weight_update))
         if not merit_weight_factor >= 1.0:
             raise ValueError("merit_weight_factor must be at least 1, got {!r}".format(merit_weight_factor))
+        if not merit_weight_growth > 1.0:
+            raise ValueError("merit_weight_growth must exceed 1, got {!r}".format(merit_weight_growth))
+        if not merit_weight_max >= merit_weight:
+            raise ValueError("merit_weight_max ({!r}) is below merit_weight ({!r})".format(merit_weight_max,
+                                                                                        merit_weight))
+        if max_subproblem_evaluations is not None and int(max_subproblem_evaluations) < 2:
+            raise ValueError("max_subproblem_evaluations must be at least 2, got {!r}".format(
+                max_subproblem_evaluations))
         self.merit_weight_update = merit_weight_update
         self.merit_weight_factor = float(merit_weight_factor)
+        self.merit_weight_growth = float(merit_weight_growth)
         self.merit_weight_max = float(merit_weight_max)
+        self.merit_weight_min = float(merit_weight)
+        self.max_subproblem_evaluations = None if max_subproblem_evaluations is None else int(max_subproblem_evaluations)
+        # the ROM evaluations allowed so far in this iteration (None: no limit), and whether it was reached
+        self._eval_budget = None
+        self._budget_hit = False
         self.restoration = bool(restoration)
         self.max_no_step = int(max_no_step)
         self.radius_min = float(radius_min)
@@ -403,6 +435,9 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         hit = self._cache.get(key)
         if hit is not None and (not derivatives or hit['grad'] is not None):
             return hit
+        if self._eval_budget is not None and self._counts['evals'] >= self._eval_budget:
+            self._budget_hit = True
+            raise _BudgetExhausted()
         if center.get('solution') is not None:
             self.windtunnel.previous_solution = center['solution']
         try:
@@ -650,21 +685,36 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         violation = self.al.violation(center['c']) if getattr(p, "constrained", False) else 0.0
         return dict(residual=residual, violation=violation, multipliers=lam, active=len(rows))
 
-    def _update_merit_weight(self, result):
-        """merit_weight_update='multipliers': raise the merit weight to merit_weight_factor times SLSQP's largest
-        model-constraint multiplier (never lower it, at most merit_weight_max). Returns whether it changed."""
-        if self.merit_weight_update != 'multipliers':
-            return False
-        lam = np.ravel(getattr(result, 'multipliers', np.zeros(0)) if result is not None else np.zeros(0))
+    def _move_merit_weight(self, lam, source, lower_too):
+        """Move the merit weight toward merit_weight_factor times max |lam| (class docstring): up by at most a
+        factor merit_weight_growth, down (if lower_too) only when above merit_weight_growth times the target and by
+        at most that factor, within [the initial weight, merit_weight_max]. Returns whether it changed."""
+        lam = np.ravel(np.asarray(lam, dtype=float))
         if lam.size == 0 or not np.all(np.isfinite(lam)):
             return False
-        new = min(max(self.merit_weight, self.merit_weight_factor * float(np.max(np.abs(lam)))), self.merit_weight_max)
-        if new > self.merit_weight * (1.0 + 1e-12):
-            self.printer("TR-RB: merit weight {:.4g} -> {:.4g} (largest model-constraint multiplier {:.4g})".format(
-                self.merit_weight, new, float(np.max(np.abs(lam)))))
-            self.merit_weight = new
-            return True
-        return False
+        lam_max = float(np.max(np.abs(lam)))
+        target = self.merit_weight_factor * lam_max
+        w, growth = self.merit_weight, self.merit_weight_growth
+        if target > w:
+            new = min(target, growth * w)
+        elif lower_too and w > growth * target:
+            new = max(target, w / growth)
+        else:
+            return False
+        new = min(max(new, self.merit_weight_min), self.merit_weight_max)
+        if abs(new - w) <= 1e-12 * w:
+            return False
+        self.printer("TR-RB: merit weight {:.4g} -> {:.4g} (largest {} multiplier {:.4g}{})".format(
+            w, new, source, lam_max, "; capped" if new == self.merit_weight_max and target > new else ""))
+        self.merit_weight = new
+        return True
+
+    def _update_merit_weight(self, result):
+        """merit_weight_update='multipliers': from SLSQP's model-constraint multipliers, up only. Returns whether
+        the weight changed."""
+        if self.merit_weight_update != 'multipliers' or result is None:
+            return False
+        return self._move_merit_weight(getattr(result, 'multipliers', np.zeros(0)), "model-constraint", False)
 
     def _restoration_step(self, x_k, delta, radius):
         """The shortest (box-weighted) step to the model's constraints within the box of the given radius, cut back
@@ -747,6 +797,9 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                 if self._update_merit_weight(result):
                     # the comparisons below and the predicted decrease use the new weight
                     m0['l'] = self.merit(m0['f'], m0['c'])
+            except _BudgetExhausted:
+                # the evaluations so far are the candidates (the fallback below)
+                x_s, note = x_k.copy(), "the ROM-evaluation budget ({}) is used up".format(self._eval_budget)
             except _ModelFailed:
                 # every rank fails alike: the evaluations so far are the candidates
                 x_s, note = x_k.copy(), "a model evaluation failed"
@@ -776,8 +829,9 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
             # the cut-back point does not decrease the model merit: a smaller box, unless SLSQP converged within it
             # (the center is then a stationary point of the model)
             stationary = success and inside
-            if stationary or step_s == 0.0 or attempt == self.MAX_BOX_SHRINKS:
-                message += note
+            if stationary or step_s == 0.0 or attempt == self.MAX_BOX_SHRINKS or self._budget_hit:
+                message += note + ("; the ROM-evaluation budget ({}) is used up".format(self._eval_budget)
+                                   if self._budget_hit and "budget" not in note else "")
                 break
             radius = self.beta1 * step_s
             message += note + "; no decrease within the trust region, box radius -> {:.3e}; ".format(radius)
@@ -810,8 +864,15 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                      "tolerance {:.1e}, feasibility {:.1e}".format(
                          self.indicator, delta, radius,
                          " (gradient-scaled)" if self.radius_scaling == 'gradient' else "", self.merit_weight,
-                         " (raised to {:.3g} x the largest multiplier)".format(self.merit_weight_factor)
-                         if self.merit_weight_update == 'multipliers' else "",
+                         {None: " (fixed)",
+                          'center': " (toward {:.3g} x the center's largest least-squares multiplier, at most x{:.3g} "
+                                    "per iteration, within [{:.3g}, {:.3g}])",
+                          'multipliers': " (raised toward {:.3g} x SLSQP's largest multiplier, at most x{:.3g} per "
+                                         "update, within [{:.3g}, {:.3g}])"}[self.merit_weight_update].format(
+                             self.merit_weight_factor, self.merit_weight_growth, self.merit_weight_min,
+                             self.merit_weight_max)
+                         + ("; at most {} ROM evaluations per subproblem".format(self.max_subproblem_evaluations)
+                            if self.max_subproblem_evaluations is not None else ""),
                          self.radius_expand_rho, self.radius_shrink, self.radius_shrink_failed, self.radius_max,
                          "cuts the step to q <= delta" if self.estimate_mode == 'bound' else "diagnostic only",
                          self.trial_max_steps if self.trial_max_steps is not None else "the model's",
@@ -823,6 +884,8 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
             # the first-order test on the full-order center (exact gradients): the only convergence test
             self.kkt = self._kkt(x_k, center)
             violation = self.kkt['violation']
+            if self.merit_weight_update == 'center':
+                self._move_merit_weight(self.kkt['multipliers'], "least-squares center", True)
             if violation <= self.feasibility_tol and self.kkt['residual'] <= self.tau_foc:
                 self.reason = "converged"
                 self.printer("TR-RB: first-order residual {:.3e} <= {:.1e} and violation {:.3e} <= {:.1e} at the "
@@ -837,7 +900,11 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
             k += 1
             self._counts = dict(evals=0, full_order=0, failures=0)
             radius_k = radius
-            sub = self._sqp_subproblem(x_k, center, delta, radius)
+            self._eval_budget, self._budget_hit = self.max_subproblem_evaluations, False
+            try:
+                sub = self._sqp_subproblem(x_k, center, delta, radius)
+            finally:
+                self._eval_budget = None
             x_t, m_t, radius = sub['x'], sub['m'], sub['radius']
             # after the subproblem: its multipliers may have raised the merit weight
             phi_k = self.merit(center['f'], center['c'])
@@ -931,7 +998,14 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         """A restoration step at an infeasible center without a step (restoration=True): the full-order model
         at _restoration_step's point, accepted (as the new center) if it lowers the full-order violation by a
         tenth. Returns (accepted, x, center)."""
-        found = self._restoration_step(x_k, delta, radius)
+        # a budget of its own, after the subproblem's
+        self._eval_budget = None if self.max_subproblem_evaluations is None else \
+            self._counts['evals'] + self.max_subproblem_evaluations
+        self._budget_hit = False
+        try:
+            found = self._restoration_step(x_k, delta, radius)
+        finally:
+            self._eval_budget = None
         if found is None:
             self.printer("TR-RB: iteration {}: no restoration step lowers the model's violation".format(k))
             return False, x_k, center

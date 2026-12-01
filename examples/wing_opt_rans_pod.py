@@ -40,9 +40,12 @@ L, D and the two moments; the fuel model and the geometry are exact CSDL):
   around the center. The ROM's calibrated relative error estimate (its residual) is reported but does not cut
   the step (--error-estimate diagnostic; 'bound' cuts it back to q <= delta as in Algorithm 1). The full-order model at the result decides by the ratio rho of the actual to the predicted decrease
   of the L1 merit whether it becomes the next center; every full-order solve is also a snapshot. The lift
-  equality goes to SLSQP as an equality. The merit weight starts at --merit-weight (2) and is raised to 1.5 x
-  the largest multiplier SLSQP returns (--merit-weight-update multipliers): below the multipliers the merit's
-  minimum is infeasible, which stalled the 30 November run 2e-5 outside the lift and wing-loading limits.
+  equality goes to SLSQP as an equality. The merit weight starts at --merit-weight (2) and moves toward 1.5 x
+  the largest least-squares multiplier at each full-order center (--merit-weight-update center), by at most 10x
+  per iteration and up to 100: below the multipliers the merit's minimum is infeasible (which stalled one run
+  2e-5 outside the lift and wing-loading limits), and SLSQP's own multipliers were spurious in another (8.6e4,
+  which took the weight to 1e4 and stalled that run at a feasible, non-stationary design). A subproblem gets at
+  most 100 ROM evaluations (--subproblem-max-evaluations).
 - Convergence is a first-order test on the full-order center: the projected gradient of the Lagrangian (least-
   squares multipliers of the active constraints) over max(1, |grad f|) at most --first-order-tol and the
   violation at most --feasibility-tol. At an infeasible center without a step, a restoration step (the shortest
@@ -209,9 +212,19 @@ if __name__ == '__main__':
                              "and 9e3 on the STW)")
     parser.add_argument("--merit-weight", type=float, default=2.0,
                         help="initial L1 merit weight of the (scaled) constraint violations (default 2)")
-    parser.add_argument("--merit-weight-update", choices=["multipliers", "fixed"], default="multipliers",
-                        help="raise the merit weight to 1.5 x the largest multiplier of the subproblems' constraints "
-                             "(default; the L1 merit is exact only above it), or keep --merit-weight")
+    parser.add_argument("--merit-weight-update", choices=["center", "multipliers", "fixed"], default="center",
+                        help="move the merit weight toward 1.5 x the largest least-squares multiplier at the full-order "
+                             "center (default; the L1 merit is exact only above it), raise it toward 1.5 x SLSQP's "
+                             "largest multiplier (which near-dependent constraints can make spurious: 8.6e4 in the "
+                             "30 November test run), or keep --merit-weight")
+    parser.add_argument("--merit-weight-growth", type=float, default=10.0,
+                        help="largest factor by which the merit weight changes per update (default 10)")
+    parser.add_argument("--merit-weight-max", type=float, default=100.0,
+                        help="largest merit weight (default 100)")
+    parser.add_argument("--subproblem-max-evaluations", type=int, default=100,
+                        help="ROM evaluations per subproblem, at most, over its SLSQP runs in smaller boxes and the "
+                             "cut-back (default 100: about 2 per SLSQP iteration when it goes well; the 30 November "
+                             "test run took up to 288)")
     parser.add_argument("--first-order-tol", type=float, default=1e-4,
                         help="convergence: the projected gradient of the Lagrangian at the full-order center, over "
                              "max(1, |grad f|), at most this (default 1e-4)")
@@ -242,6 +255,19 @@ if __name__ == '__main__':
                              "route cache (idwarp_jax weight_cache='host'; needs its weight-cache version): the full "
                              "warps, forward and reverse, then skip computing them (default on; about twice the route "
                              "cache's memory, ~0.16 GiB per rank on 8 ranks at err_tol 5e-4)")
+    parser.add_argument("--ptc-warm-cfl-max", type=float, default=1e4,
+                        help="largest CFL of a warm-started full-order PTC solve (model.ptc_warm_start_cfl_max; "
+                             "default 1e4; <= 0: no cap). A converged solve ends at CFL 1e8-1e10, where a pseudo step "
+                             "is a plain Newton step; the test3 FOM run's warm start at CFL 2e9 stalled at the wing tip")
+    parser.add_argument("--fom-restart", choices=["warm", "cold", "off"], default="warm",
+                        help="when a warm-started full-order solve does not converge, solve once more: 'warm' from the "
+                             "same warm start with the CFL starting at --fom-restart-cfl0 (default), 'cold' from the "
+                             "free stream, 'off' not at all (DG_windtunnel_model fom_restart)")
+    parser.add_argument("--fom-restart-cfl0", type=float, default=10.0,
+                        help="initial CFL of the 'warm' retry (default 10)")
+    parser.add_argument("--fom-restart-max-steps", type=int, default=400,
+                        help="PTC step budget of the retry (default 400, a cold solve's budget; the first solve's "
+                             "own budget may be lower, e.g. --trial-max-steps)")
     parser.add_argument("--warp-rom-min-jacobian-ratio", type=float, default=0.1,
                         help="reduced warp acceptance: smallest corner det J / det J0 (default 0.1)")
     parser.add_argument("--warp-rom-min-scaled-jacobian", type=float, default=0.5,
@@ -475,6 +501,14 @@ if __name__ == '__main__':
     # hundreds of designs with the ROM
     csdl_flow_model.write_rom_solutions = False
     csdl_flow_model.set_up_sim()
+    # warm-started full-order solves: a capped CFL, and one more solve if they fail (fom_restart)
+    csdl_flow_model.sim_model.ptc_warm_start_cfl_max = args.ptc_warm_cfl_max if args.ptc_warm_cfl_max > 0 else None
+    csdl_flow_model.fom_restart = None if args.fom_restart == "off" else args.fom_restart
+    csdl_flow_model.fom_restart_cfl0 = args.fom_restart_cfl0
+    csdl_flow_model.fom_restart_max_steps = args.fom_restart_max_steps
+    PETSc.Sys.Print("Full-order PTC: warm-start CFL cap {}, restart after a failed warm-started solve: {} (CFL0 {:g}, "
+                    "{} steps)".format(csdl_flow_model.sim_model.ptc_warm_start_cfl_max, args.fom_restart,
+                                       args.fom_restart_cfl0, args.fom_restart_max_steps))
     csdl_flow_model.set_adjoint_options(cell_centre_matrix=True, cache_jacobians=True, structured_gradient=True,
                                         cache_jacvec_operators=True)
     csdl_flow_model.adjoint_ksp_options = adjoint_ksp_options
@@ -712,7 +746,10 @@ if __name__ == '__main__':
                                    radius_shrink_failed=args.radius_shrink_failed,
                                    trial_max_steps=args.trial_max_steps, estimate_mode=args.error_estimate,
                                    merit_weight=args.merit_weight,
-                                   merit_weight_update=None if args.merit_weight_update == 'fixed' else 'multipliers',
+                                   merit_weight_update=None if args.merit_weight_update == 'fixed'
+                                   else args.merit_weight_update,
+                                   merit_weight_growth=args.merit_weight_growth, merit_weight_max=args.merit_weight_max,
+                                   max_subproblem_evaluations=args.subproblem_max_evaluations,
                                    tau_foc=args.first_order_tol, feasibility_tol=args.feasibility_tol,
                                    max_no_step=args.max_no_step,
                                    max_subproblem_iterations=args.subproblem_maxiter,

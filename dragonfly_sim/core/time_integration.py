@@ -292,6 +292,14 @@ class TimeIntegrator:
         a little, so the flow is near its new steady state, and ramping the
         CFL up from cfl0 again would only repeat the early steps. A step
         that is too bold is rejected and the CFL cut, as always.
+
+        model.ptc_warm_start_cfl_max (default None: no cap) caps the CFL of
+        such a warm-started solve, at its start and as it grows. A converged
+        solve ends at CFL 1e8-1e10, where a pseudo step is a plain Newton step:
+        after a large design step the warm start can then be further from the
+        new steady state than the free stream is, with nothing to damp the
+        first steps (STW L3, test3 FOM run: a warm start at CFL 2e9 stalled on
+        a positivity-limited cell at the wing tip).
         """
         m = self.model
         if self.term.physical:
@@ -305,8 +313,12 @@ class TimeIntegrator:
         if controller is None and getattr(m, "ptc_warm_start", False):
             warm_cfl = self._warm_start_cfl()
             if warm_cfl is not None:
+                cap = getattr(m, "ptc_warm_start_cfl_max", None)
+                if cap is not None:
+                    ctrl.cfl_max = float(min(ctrl.cfl_max, cap))
                 ctrl.cfl = float(min(max(warm_cfl, ctrl.cfl), ctrl.cfl_max))
-                self._print("[ptc] warm start: continuing at CFL {:.3e}".format(ctrl.cfl))
+                self._print("[ptc] warm start: continuing at CFL {:.3e}{}".format(
+                    ctrl.cfl, "" if cap is None else " (warm-start CFL cap {:.1e})".format(ctrl.cfl_max)))
         tol = m.residual_conv_limit if tol is None else tol
         max_steps = int(m.max_newton_iterations if max_steps is None else max_steps)
         m._ensure_residual_vector()

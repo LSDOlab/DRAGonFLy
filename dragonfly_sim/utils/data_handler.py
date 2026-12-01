@@ -41,6 +41,11 @@ class DataStore():
         # Wall times of the full-order model
         self.FOM_walltime = []
 
+        # Full-order solves solved a second time after a warm-started solve did not converge
+        # (DG_windtunnel_model's fom_restart): (eval_idx, 'warm' or 'cold', |R| after the second solve,
+        # whether it converged)
+        self.fom_restarts = []
+
         # POD reduced-order model (core/reduced_order_model.py), per ROM solve:
         # wall time, eta, (eval_idx, c_d, c_l, c_m_1, ...) like
         # FOM_force_coefficients, whether eta met the acceptance threshold,

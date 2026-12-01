@@ -44,7 +44,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                  model_class=CompressibleEulerModel, model_kwargs=None,
                  reduced_order_model=None, compute_all_adjoint_errors=False, profile_phases=False,
                  hyper_reduction=None, mesh_warp_rom=False, mesh_warp_rom_options=None,
-                 mesh_warp_err_tol=1e-5, mesh_warp_weight_cache=False, mesh_warp_options=None):
+                 mesh_warp_err_tol=1e-5, mesh_warp_weight_cache=False, mesh_warp_options=None,
+                 fom_restart='warm', fom_restart_cfl0=10.0, fom_restart_max_steps=None):
         """
         boundary_dict: the free-stream state {'rho', 'p', 'M', 'alpha'} (density,
         pressure, Mach number, angle of attack in rad). The whole outer boundary
@@ -152,6 +153,21 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         mesh_warp_options: further keyword arguments for IDWarp_jax (and the
         package's build_volume_pts_func), e.g. progress=True for its per-stage
         timings.
+        fom_restart: what to do when a full-order solve that started from the
+        previous solution (the warm start) does not converge; it is solved once
+        more:
+          'warm' (default): from the same warm start, with the PTC CFL starting
+              at fom_restart_cfl0 (default 10) instead of the previous solve's
+              final CFL, so that the first steps are damped pseudo-time steps
+              rather than plain Newton steps (needs model.use_ptc; a Newton
+              solve is not retried);
+          'cold': from the free stream, the CFL starting at the flow model's
+              cfl0;
+          None: not retried.
+        A design that fails the second time too is reported unconverged.
+        fom_restart_max_steps: the step budget of the second solve (None: the
+        flow model's max_newton_iterations; a caller may have lowered it for the
+        first solve, as TR-RB's trial_max_steps does).
         """
         super().__init__()
 
@@ -160,6 +176,12 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         self.mesh_warp_err_tol = float(mesh_warp_err_tol)
         self.mesh_warp_weight_cache = bool(mesh_warp_weight_cache)
         self.mesh_warp_options = dict(mesh_warp_options or {})
+        if fom_restart not in ('warm', 'cold', None):
+            raise ValueError("fom_restart must be 'warm', 'cold' or None, not {!r}".format(fom_restart))
+        self.fom_restart = fom_restart
+        self.fom_restart_cfl0 = float(fom_restart_cfl0)
+        self.fom_restart_max_steps = None if fom_restart_max_steps is None else int(fom_restart_max_steps)
+        self.fom_restarts = 0               # how many full-order solves were solved a second time
 
         self.asm_overlap = asm_overlap
         self.ilu_levels = ilu_levels
@@ -1136,6 +1158,59 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         return "".join(", c_m_{}: {}".format(spec.name, c)
                        for spec, c in zip(self.postprocessor.moment_specs, coefficients))
 
+    def _fom_solve_attempt(self, harvest, harvest_basis):
+        """One full-order solve from the current state (the solver set up); returns |R|. A harvest
+        starts afresh (hyper_reduction.harvesting empties its buffers), so a restarted solve keeps
+        only its own iterates."""
+        harvesting = self.hyper_reduction.harvesting(self.sim_model, self.reduced_order_model, harvest_basis) \
+            if harvest else contextlib.nullcontext()
+        with harvesting:
+            return self.sim_model.solve_system().norm()
+
+    def _restart_needed(self, initial_condition):
+        """A warm-started solve (from a previous solution, not the free stream) that did not converge,
+        with a restart mode that applies to this flow model."""
+        if self.fom_restart is None or initial_condition is None or self.sim_model.solver_converged:
+            return False
+        if self.fom_restart == 'warm' and not getattr(self.sim_model, 'use_ptc', False):
+            PETSc.Sys.Print("WARNING: the warm-started FOM solve did not converge; not retried (fom_restart='warm' "
+                            "needs a PTC solve)")
+            return False
+        return True
+
+    def _fom_restart(self, initial_condition, harvest, harvest_basis, residual_norm):
+        """Solve once more (fom_restart): 'warm' from the same warm start with the CFL starting at
+        fom_restart_cfl0, 'cold' from the free stream; within fom_restart_max_steps. Returns |R|."""
+        sim = self.sim_model
+        mode = self.fom_restart
+        self.fom_restarts += 1
+        PETSc.Sys.Print("WARNING: the warm-started FOM solve did not converge (|R| = {:.6e}); retrying {} "
+                        "(restart {})".format(residual_norm, "from the same warm start at CFL {:g}".format(
+                            self.fom_restart_cfl0) if mode == 'warm' else "from the free stream",
+                            self.fom_restarts))
+        sim.interpolate_solution_vector(initial_condition if mode == 'warm' else None)
+        sim.u_vec.x.scatter_forward()
+        saved = (sim.max_newton_iterations, getattr(sim, 'ptc_settings', None), getattr(sim, 'ptc_warm_start', None))
+        if self.fom_restart_max_steps is not None:
+            sim.max_newton_iterations = self.fom_restart_max_steps
+        if mode == 'warm':
+            # start at fom_restart_cfl0, not at the previous solve's final CFL (the failed solve left no
+            # converged end state to continue from, but be explicit)
+            sim.ptc_settings = {**(saved[1] or {}), 'cfl0': self.fom_restart_cfl0}
+            sim.ptc_warm_start = False
+        try:
+            residual_norm = self._fom_solve_attempt(harvest, harvest_basis)
+        finally:
+            sim.max_newton_iterations = saved[0]
+            if mode == 'warm':
+                sim.ptc_settings, sim.ptc_warm_start = saved[1], saved[2]
+        converged = bool(sim.solver_converged)
+        if self.mesh.mesh.comm.Get_rank() == 0:
+            self.data_store.fom_restarts.append((self.eval_idx, mode, float(residual_norm), converged))
+        PETSc.Sys.Print("FOM restart ({}) {} (|R| = {:.6e})".format(
+            mode, "converged" if converged else "did NOT converge either", residual_norm))
+        return residual_norm
+
     def _run_fom_solve(self, harvest_basis=False):
         phases_before = self._phase_snapshot()
         out = self._run_fom_solve_untimed(harvest_basis)
@@ -1169,10 +1244,9 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         else:
             self._work_since_collection = True
             self.sim_model.set_up_solver()
-            harvesting = self.hyper_reduction.harvesting(self.sim_model, self.reduced_order_model, harvest_basis) \
-                if harvest else contextlib.nullcontext()
-            with harvesting:
-                residual_norm = self.sim_model.solve_system().norm()
+            residual_norm = self._fom_solve_attempt(harvest, harvest_basis)
+            if self._restart_needed(initial_condition):
+                residual_norm = self._fom_restart(initial_condition, harvest, harvest_basis, residual_norm)
         fom_converged = self.sim_model.solver_converged
         if harvest and fom_converged:
             # the steady Jacobian at the solution, before release_solver_memory frees the solver
