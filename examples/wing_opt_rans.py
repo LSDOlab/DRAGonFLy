@@ -1,9 +1,14 @@
 """
 Fuel-burn minimization of the Simple Transonic Wing with the SA-neg RANS model,
-with the planform (sweep, aspect ratio, span, taper) and section (thickness and
-camber modes at three spanwise stations) design variables of wing_opt_euler.py
-plus the angle of attack. The flight condition is cruise at 10,400 m (rho 0.3926
+with planform (sweep, aspect ratio, span, taper) and section (thickness and
+camber modes and twist at the FFD's spanwise stations) design variables plus
+the angle of attack. The flight condition is cruise at 10,400 m (rho 0.3926
 kg/m^3, T 220.55 K, p 24857 Pa) at M 0.77.
+
+This is the optimization problem of wing_opt_rans_pod.py -- the same design variables and bounds, objective,
+constraints, scalers, flow model and mesh -- solved by one SLSQP run on the full-order model, with the full
+(non-reduced) IDW mesh warp at err_tol 5e-4 (--warp-err-tol), the reference for the TR-RB runs. Keep the two in
+step: the FFD block, WingShape, the fuel-burn inputs and the constraints are copies.
 
 The fuel burn comes from STW_fuelburn (STW_opt.py): the wing mass (Raymer's
 transport wing-weight equation, from the take-off mass, area, aspect ratio, root
@@ -11,8 +16,8 @@ t/c, taper and quarter-chord sweep) is coupled to the take-off mass through the
 Breguet cruise and climb segments, which use the CFD lift and drag (plus a
 fixed fuselage drag). The lift has to equal the mid-cruise weight
 g sqrt(M_cruise_start M_landing), the wing loading (take-off gross mass
-over wing area) may not exceed 650 kg/m^2, and the wing volume between the
-spars (15% and 65% chord) plus an auxiliary 2.763 m^3 has to hold the fuel
+over wing area) may not exceed 650 kg/m^2, and 85% of the wing volume between
+the spars (15% and 65% chord) plus an auxiliary 2.763 m^3 has to hold the fuel
 burn plus the reserve fuel (804 kg/m^3).
 
 The flow model is CompressibleRANSModel (p = 0, Green-Gauss gradients
@@ -25,8 +30,10 @@ adiabatic no-slip, the y = 0 symmetry plane slip. The L3 grid is wall-resolved (
 wall-merged XDMF variant coarsens exactly those layers, so it is not meant
 for RANS.
 
-    OMP_NUM_THREADS=1 mpirun -n 8 python wing_opt_rans.py
+    OMP_NUM_THREADS=1 mpirun -n 8 python wing_opt_rans.py [--warp-err-tol 5e-4] [--warp-weight-cache on]
+        [--maxiter 150]
 """
+import argparse
 import os
 
 import numpy as np
@@ -79,6 +86,18 @@ MESH_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description="RANS wing fuel-burn minimization, full-order SLSQP "
+                                                 "(wing_opt_rans_pod.py's problem)")
+    parser.add_argument("--warp-err-tol", type=float, default=5e-4,
+                        help="kd-tree pruning tolerance of the IDW warp (IDWarp_jax err_tol; default 5e-4, as "
+                             "wing_opt_rans_pod.py)")
+    parser.add_argument("--warp-weight-cache", choices=["on", "off"], default="on",
+                        help="keep the IDW interaction weights with the warper's route cache (same warp to rounding, "
+                             "faster; needs idwarp_jax's weight-cache version, else ignored with a warning)")
+    parser.add_argument("--maxiter", type=int, default=150, help="SLSQP iterations (default 150)")
+    parser.add_argument("--ftol", type=float, default=1e-6, help="SLSQP ftol (default 1e-6)")
+    args = parser.parse_args()
+
     # The Simple Transonic Wing's L3 grid: 12 structured blocks in CGNS, read with PyVista and merged
     # into one hexahedral dolfinx mesh in memory (181,152 cells). The boundary conditions in the file
     # are not used; the wall is found geometrically. wing_vol_L2.cgns and wing_vol_L1.cgns are the
@@ -136,14 +155,14 @@ if __name__ == '__main__':
     # Angle-of-attack design-variable bounds. The lift has to carry the
     # mid-cruise weight (~52 t, c_L ~0.54 at this q and 91 m^2), more than the
     # baseline's c_l at 2 deg (~0.43), hence the wide upper bound.
-    attack_lower = np.radians(1.5)
+    attack_lower = np.radians(1.)
     attack_upper = np.radians(5.)
 
     # FFD block: (chord, span, vertical). Three spanwise sections (root, mid-span, tip) are the
     # stations of the section variables; the chordwise basis is a quartic Bezier (5 control points),
     # which holds the thickness and camber modes below exactly.
     ffd_bspline_deg = [4, 2, 1]
-    ffd_shape = [5, 3, 2]
+    ffd_shape = [5, 5, 2]
     ffd_block_corner_list = [[(-0.1, -1e-8, 0.32), (5.1, -1e-8, -0.3)], [(7.4, 14.1, 0.32), (9.1, 14.1, -0.3)]]
 
     # The shape design variables and their bounds (see shape_design.WingShape).
@@ -157,8 +176,8 @@ if __name__ == '__main__':
     # sections and blended between them (chord error < 1% for taper 0.2-0.5).
     #
     # Section variables are deltas from the baseline, with `modes` chordwise
-    # values at each of the ffd_shape[1] = 3 spanwise sections (root first,
-    # all modes of a section together: 3 x 4 thickness and 3 x 3 camber
+    # values at each of the ffd_shape[1] = 5 spanwise sections (root first,
+    # all modes of a section together: 5 x 4 thickness and 5 x 3 camber
     # values). With xi the local chord fraction and B_m the Bernstein
     # polynomials of degree modes - 1:
     #   thickness: relative change of t/c, sum_m tau_m B_m(xi) (0.1 in every
@@ -169,18 +188,20 @@ if __name__ == '__main__':
     #   twist:     change of the section incidence [rad], one value per section,
     #              positive nose-up, about the quarter-chord line (the sweep
     #              reference). The root is pinned at 0: alpha already sets the
-    #              wing's incidence there, so mid-span and tip twist relative to
-    #              the root, within +-3 deg.
+    #              wing's incidence there, so the outboard sections twist relative
+    #              to the root, within +-3 deg.
     # Bounds may also be per-section arrays, e.g. to pin the root:
-    # {'bounds': (np.array([0., -0.1, -0.1]), np.array([0., 0.1, 0.1])), 'modes': 4}.
+    # {'bounds': (np.array([0., -0.1, -0.1, -0.1, -0.1]), np.array([0., 0.1, 0.1, 0.1, 0.1])), 'modes': 4}.
+    n_sections = ffd_shape[1]
+    twist_bound = np.radians(np.r_[0., np.full(n_sections - 1, 3.)])
     wing = WingShape(
         planform={'sweep': np.radians((20., 30.)),     # quarter-chord sweep [rad]
-                  'aspect_ratio': (7.5, 10.),
+                  'aspect_ratio': (7.5, 12.),
                   'span': (22., 34.),                  # full span; the model is the half wing
                   'taper_ratio': (0.2, 0.4)},
         sections={'thickness': {'bounds': 0.1, 'modes': 4},
                   'camber': {'bounds': 0.1, 'modes': 3},
-                  'twist': {'bounds': (np.radians([0., -3., -3.]), np.radians([0., 3., 3.]))}},
+                  'twist': {'bounds': (-twist_bound, twist_bound)}},
         sweep_chord_fraction=0.25,
         # the STW's trapezoid ends at y = 14; the wall's largest y (the default)
         # would include the rounded tip cap and shift AR and taper slightly
@@ -197,10 +218,18 @@ if __name__ == '__main__':
     csdl_flow_model = DG_windtunnel_model(mesh_from_file, boundary_dict, shape,
                                           mesh_inner_bdry_function=wing_inner_bdry_function,
                                           poly_order=poly_o, gamma=1.4,
-                                          filename_suffix="wing_opt_rans_fuelburn_L3mesh_p=0_M=0_77",
+                                          filename_suffix="wing_opt_rans_fuelburn_L3mesh_p=0_M=0_77_warptol{:.0e}"
+                                          .format(args.warp_err_tol),
                                           asm_overlap=1, ilu_levels=2,
                                           model_class=CompressibleRANSModel,
-                                          model_kwargs={'Re': Re, 'T_inf_dim': T_dim})
+                                          model_kwargs={'Re': Re, 'T_inf_dim': T_dim},
+                                          # the phase breakdown of every solve is stored in the DataStore, as in
+                                          # wing_opt_rans_pod.py
+                                          profile_phases=True,
+                                          # the full IDW warp for every evaluation (no reduced warp)
+                                          mesh_warp_rom=False, mesh_warp_err_tol=args.warp_err_tol,
+                                          mesh_warp_weight_cache=args.warp_weight_cache == "on")
+    PETSc.Sys.Print("Mesh warp: full IDW warp, err_tol {:.0e}".format(args.warp_err_tol))
     # Pseudo-transient continuation from the free stream needs many more steps
     # than a plain Newton solve (~60 for a 2D airfoil at M 0.7; more for a
     # transonic wing).
@@ -260,6 +289,9 @@ if __name__ == '__main__':
 
     # D includes the wall friction (D_friction is its viscous part)
     csdl_coeff_model = DG_postprocessor(csdl_flow_model.mesh, csdl_flow_model.sim_model, csdl_flow_model.WALL_TAG, moments=moments, p_inf_dim=p_dim)
+    # Record the outputs of the optimization (D, L and both moments) of every solve in the DataStore, as
+    # wing_opt_rans_pod.py does
+    csdl_flow_model.use_postprocessor(csdl_coeff_model)
 
     # The moments of the undeformed wing at the initial flow conditions, from a forward solve on
     # the undeformed mesh: the limits of the moment constraints below (upper for root bending,
@@ -314,21 +346,26 @@ if __name__ == '__main__':
     # Fuel-burn model. Its inputs follow the current design variables: the
     # planform quantities (full wing area, aspect ratio, taper ratio and
     # quarter-chord sweep, as Raymer's wing-weight equation wants) from the
-    # wing layer, and the root t/c from the root section's thickness modes,
-    # the baseline t/c (0.121, RAE2822) scaled by the relative thickness change
-    # at the maximum-thickness chord fraction (~0.38). The thickness variable
-    # holds the root section's modes first.
+    # wing layer, and a wing t/c from the thickness modes of all FFD spanwise
+    # sections: per section, the baseline t/c (0.121, RAE2822) scaled by the
+    # relative thickness change at the maximum-thickness chord fraction (~0.38),
+    # combined as the 2-norm over the sections divided by sqrt(n_sections) (the
+    # RMS), so that the baseline wing keeps t/c = 0.121 in Raymer's (t/c)^-0.4.
+    # The thickness variable is section-major (root section's modes first).
     planform = shape.outputs()['wing']
     S_wings = planform['area']
     AR = planform['aspect_ratio']
     taper_ratio = planform['taper_ratio']
     sweep = planform['sweep']
 
-    tc_root_baseline = 0.121
+    tc_baseline = 0.121
     n_thickness_modes = wing.section_spec['thickness']['modes']
-    root_thickness_weights = _section_mode_profiles('thickness', n_thickness_modes, np.array([0.38]))[0]
-    root_thickness_modes = wing.variables['thickness'][0:n_thickness_modes]
-    tc_root = tc_root_baseline * (1. + csdl.sum(root_thickness_weights * root_thickness_modes))
+    n_thickness_sections = wing.variables['thickness'].size // n_thickness_modes
+    max_thickness_weights = _section_mode_profiles('thickness', n_thickness_modes, np.array([0.38]))[0]
+    section_thickness_modes = csdl.reshape(wing.variables['thickness'],
+                                           (n_thickness_sections, n_thickness_modes))
+    tc_sections = tc_baseline * (1. + csdl.matvec(section_thickness_modes, max_thickness_weights))
+    tc_wing = csdl.norm(tc_sections) / np.sqrt(n_thickness_sections)
 
     # Dimensional lift and drag [N] of both wings: the solver's force unit is
     # p_dim * (1 m)^2, and the model is the half wing.
@@ -337,11 +374,12 @@ if __name__ == '__main__':
 
     fuelburn_model = STW_fuelburn(q_inf_dim, V_cruise=V_dim)
     TOGM, LGM, cruise_start_mass, fuel_burn = fuelburn_model.evaluate(
-        S_wings, AR, tc_root, taper_ratio, sweep, L_total, D_wings)
+        S_wings, AR, tc_wing, taper_ratio, sweep, L_total, D_wings)
     TOGM.add_name('take_off_gross_mass')
     LGM.add_name('landing_gross_mass')
     cruise_start_mass.add_name('cruise_start_mass')
-    tc_root.add_name('tc_root')
+    tc_sections.add_name('tc_sections')
+    tc_wing.add_name('tc_wing')
 
     # The pitching moment about the current wing's MAC quarter chord
     x_mac, y_mac, z_mac = mac_quarter_chord(planform['semi_span'], taper_ratio, sweep, csdl.tan,
@@ -354,7 +392,8 @@ if __name__ == '__main__':
     # not known before the simulator runs), so the scaler brings it to O(1).
     D.add_name('drag')   # monitored only
     fuel_burn.add_name('fuel_burn')
-    fuel_burn.set_as_objective(scaler=1e-4)
+    fuel_burn_scaler = 1e-4
+    fuel_burn.set_as_objective(scaler=fuel_burn_scaler)
 
     # Lift constraint: the lift of both wings has to equal the mid-cruise
     # weight g sqrt(M_cruise_start M_landing), the geometric mean of the
@@ -372,17 +411,18 @@ if __name__ == '__main__':
     # Wing loading: the take-off gross mass per unit wing area (both wings)
     # may not exceed 650 kg/m^2 (~634 kg/m^2 for the baseline wing at this
     # flight condition, from the fuel model alone).
+    wing_loading_limit = 650.
     with csdl.namespace('Constraint 4'):
         wing_loading = TOGM / S_wings
         wing_loading.add_name('wing_loading')
-        wing_loading.set_as_constraint(upper=650., scaler=1./650.)
+        wing_loading.set_as_constraint(upper=wing_loading_limit, scaler=1./wing_loading_limit)
 
     # Fuel volume: the internal volume of both wings between the front and rear spar (15%
     # and 65% of the local chord), plus an auxiliary volume of 2.763 m^3, has to hold the
     # fuel burn plus the reserve fuel at a density of 804 kg/m^3. We also assume that only 
     # 85% of the available volume can be used for fuel storage. The spar-box volume is
-    # the vertical wall thickness integrated with the trapezoidal rule over 11 chordwise
-    # stations between the spars and 15 span stations from the root to the end of the
+    # the area of the section polygon between the spars (11 chordwise stations) integrated
+    # with the trapezoidal rule over 15 span stations from the root to the end of the
     # trapezoid (y = 14, the tip cap beyond it is left out); the stations are embedded in
     # the FFD, so they stay at their chord fractions when the planform changes. On the L3
     # wall the baseline half-wing volume is 8.849 m^3 (8.851 m^3 with 57 x 41 stations),
@@ -451,15 +491,33 @@ if __name__ == '__main__':
 
     # modopt writes its outputs into a timestamped folder that every rank would
     # create at once (a FileExistsError race): only rank 0 writes them
-    optimizer = SLSQP(prob, solver_options={'ftol':1e-6, 'maxiter':150},
+    optimizer = SLSQP(prob, solver_options={'ftol': args.ftol, 'maxiter': args.maxiter},
                       turn_off_outputs=mesh_from_file.comm.Get_rank() != 0)
     # optimizer = PySLSQP(prob, solver_options={'acc':1e-8, 'maxiter':100})
 
     PETSc.Sys.Print("Solving optimization problem...")
 
-    optimizer.solve()
-
-    # save data store file
-    if mesh_from_file.comm.Get_rank() == 0:
-        csdl_flow_model.data_store.write_store_to_numpy_file(save_filename="SLSQP_{}.npy".format(csdl_flow_model.filename_suffix))
-    optimizer.print_results()
+    try:
+        optimizer.solve()
+        optimizer.print_results()
+        # the final design's values, unscaled, and how far each constraint is inside its limit, relative to it
+        # (negative: violated; for the lift equality, the relative mismatch), as wing_opt_rans_pod.py reports them
+        constraints = (  # name, csdl variable, limit, side (+1 lower bound, -1 upper bound, 0 equality)
+            ("L / W_cruise", L_constraint, 1.0, 0.0),
+            ("wing loading [kg/m^2]", wing_loading, wing_loading_limit, -1.0),
+            ("fuel volume ratio", fuel_volume_ratio, 1.0, 1.0),
+            ("M_root_bending", M_root_bending, baseline_moments["root_bending"]["M"], -1.0),
+            ("M_pitch_mac", M_pitch_mac, M_pitch_mac_baseline, 1.0))
+        margins = []
+        for name, var, limit, side in constraints:
+            value = float(np.ravel(sim[var])[0])
+            margin = (value - limit) / abs(limit)
+            margins.append("{} {:.8f} ({} {:+.3e})".format(name, value, "mismatch" if side == 0. else "margin",
+                                                          margin if side == 0. else side * margin))
+        PETSc.Sys.Print("Final design, full order: fuel burn {:.2f} kg, {}".format(
+            float(np.ravel(sim[fuel_burn])[0]), ", ".join(margins)))
+    finally:
+        # the DataStore also when the run stops early
+        if mesh_from_file.comm.Get_rank() == 0:
+            csdl_flow_model.data_store.write_store_to_numpy_file(
+                save_filename="SLSQP_{}.npy".format(csdl_flow_model.filename_suffix))

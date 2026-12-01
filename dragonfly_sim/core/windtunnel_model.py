@@ -44,7 +44,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                  model_class=CompressibleEulerModel, model_kwargs=None,
                  reduced_order_model=None, compute_all_adjoint_errors=False, profile_phases=False,
                  hyper_reduction=None, mesh_warp_rom=False, mesh_warp_rom_options=None,
-                 mesh_warp_err_tol=1e-5):
+                 mesh_warp_err_tol=1e-5, mesh_warp_weight_cache=False, mesh_warp_options=None):
         """
         boundary_dict: the free-stream state {'rho', 'p', 'M', 'alpha'} (density,
         pressure, Mach number, angle of attack in rad). The whole outer boundary
@@ -144,12 +144,22 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         mesh_warp_err_tol: the kd-tree pruning tolerance of the IDW warp (default
         1e-5; IDWarp_jax err_tol), for the full warps and the reduced warp's
         snapshots alike.
+        mesh_warp_weight_cache: keep the IDW interaction weights, which do not
+        depend on the deformation, with the warper's route cache (idwarp_jax
+        weight_cache='host'): every full warp, forward and reverse, then skips
+        computing them, for one float per cached interaction (about twice the
+        route cache's memory). Off by default.
+        mesh_warp_options: further keyword arguments for IDWarp_jax (and the
+        package's build_volume_pts_func), e.g. progress=True for its per-stage
+        timings.
         """
         super().__init__()
 
         self.mesh_warp_rom = bool(mesh_warp_rom)
         self.mesh_warp_rom_options = dict(mesh_warp_rom_options or {})
         self.mesh_warp_err_tol = float(mesh_warp_err_tol)
+        self.mesh_warp_weight_cache = bool(mesh_warp_weight_cache)
+        self.mesh_warp_options = dict(mesh_warp_options or {})
 
         self.asm_overlap = asm_overlap
         self.ilu_levels = ilu_levels
@@ -393,7 +403,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             self.mesh_warper = IDWarp_jax(self.mesh, wall_meshtag_val=self.WALL_TAG,
                                           anchor_meshtag_vals=(self.FARFIELD_TAG,),
                                           err_tol=self.mesh_warp_err_tol,
-                                          **rom_kwargs)
+                                          **({"weight_cache": "host"} if self.mesh_warp_weight_cache else {}),
+                                          **self.mesh_warp_options, **rom_kwargs)
 
             PETSc.Sys.Print("Initialized mesh warping object")
 

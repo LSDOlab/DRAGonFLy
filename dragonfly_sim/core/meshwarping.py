@@ -254,6 +254,12 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
             target_batch_interactions=1_000_000,
             progress=False, print_timings=False)
         self._idwarp_kwargs.update(idwarp_kwargs)
+        if self._idwarp_kwargs.get("weight_cache", "none") != "none":
+            import inspect
+            if "weight_cache" not in inspect.signature(build_volume_pts_func).parameters:
+                PETSc.Sys.Print("[IDWarp_jax] WARNING: this idwarp_jax has no weight cache (it needs its weight-cache "
+                                "version); warping without it")
+                self._idwarp_kwargs.pop("weight_cache")
 
         # ---- the prescribed surface: the mesh's wall and anchor node sets ---
         # A node shared by the wall and an anchor boundary stays with the wall:
@@ -498,6 +504,10 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
             self._mesh_dict, self._Xv0, jax.devices("cpu")[0], return_aux=True,
             LdefFact=ldef_fact, err_tol=self.err_tol, **{**self._idwarp_kwargs, **route_kw})
         self.Ldef = float(aux["kdtree"]["ldef"])
+        # several surfaces per pass over the kd-tree batches (seeding), if the package has it; used only while
+        # _warp is still this package function (a wrapped or replaced _warp is called one surface at a time)
+        self._warp_many_fn = aux["kdtree"].get("deform_many")
+        self._warp_pkg = self._warp
 
         # The package numbers its surface by np.unique over the face nodes; our
         # row indexing only holds if that is every row, in order. An unreferenced
@@ -524,14 +534,16 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
 
         routes_gib = aux["kdtree"]["routes"].nbytes / 2**30
         cache_gib = aux["kdtree"]["route_cache_nbytes"] / 2**30
+        weights_gib = aux["kdtree"].get("weight_cache_nbytes", 0) / 2**30
         PETSc.Sys.Print(
             "[IDWarp_jax] warper: Ldef = {:.4e} (LdefFact {} x wall Ldef0 {:.4e}), "
             "Ai in [{:.3e}, {:.3e}], routes max {:.3f} GiB/rank + host cache max "
-            "{:.3f} GiB/rank, setup incl. compilation {:.2f} s".format(
+            "{:.3f} GiB/rank + weight cache max {:.3f} GiB/rank, setup incl. compilation {:.2f} s".format(
                 aux["kdtree"]["ldef"], self.LdefFact, ldef0_wall,
                 float(Ai.min()), float(Ai.max()),
                 comm.allreduce(routes_gib, op=MPI.MAX),
                 comm.allreduce(cache_gib, op=MPI.MAX),
+                comm.allreduce(weights_gib, op=MPI.MAX),
                 comm.allreduce(perf_counter() - t0, op=MPI.MAX)))
 
     def _build_rom(self, rom_options):
@@ -558,17 +570,25 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         z0 = self._features(self._Xs0)
         self._features.vjp(self._Xs0, np.zeros_like(z0))
         self._warp_u = None
+        self._warp_u_many_fn = None
+        self._warp_u_pkg = None
         u_route_cache = rom_options.pop("rotation_free_route_cache", "none")
         if rotations:
             u_kwargs = dict(kw)
             u_kwargs["useRotations"] = False
             u_kwargs["route_cache"] = u_route_cache
             u_kwargs["cached_routes"] = self._route_dir
+            if u_route_cache != "host":
+                # the weight cache lives with the host route cache (its default is off; an idwarp_jax without
+                # it has no such argument)
+                u_kwargs.pop("weight_cache", None)
             self._warp_u, _, u_aux = build_volume_pts_func(
                 self._mesh_dict, self._Xv0, jax.devices("cpu")[0], return_aux=True,
                 LdefFact=self._pkg_ldef_fact, err_tol=self.err_tol, **u_kwargs)
             if self._own_route_dir:
                 shutil.rmtree(self._route_dir, ignore_errors=True)
+            self._warp_u_many_fn = u_aux["kdtree"].get("deform_many")
+            self._warp_u_pkg = self._warp_u
             if not comm.allreduce(bool(u_aux["kdtree"]["routes_cache_hit"]), op=MPI.LAND):
                 PETSc.Sys.Print("[IDWarp_jax] WARNING: the rotation-free warper recomputed its kd-tree "
                                 "routes (not found in {})".format(self._route_dir))
@@ -599,14 +619,33 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         """(n_interior, dim) physical columns of the warper's 3D interior output."""
         return interior_3d[:self._n_interior][:, self._cols]
 
-    def _add_rom_snapshot(self, Xs, z, p):
-        """Full warp of Xs, added to the ROM; returns the (n_vol, 3) interior motion.
+    # seeding: surfaces per deform_many call (bounds the (K, n_vol, 3) results)
+    SEED_BATCH = 32
+
+    def _batched(self, fn, many_fn, surfaces):
+        """(n_vol, 3) interior displacements of the warp fn of each surface in the list, through the package's
+        deform_many (each kd-tree batch's weights once for SEED_BATCH surfaces) when it has one, else one by one."""
+        out = []
+        for start in range(0, len(surfaces), self.SEED_BATCH):
+            chunk = surfaces[start:start + self.SEED_BATCH]
+            with _PROF.phase("mesh:warp"):
+                if many_fn is not None and fn is (self._warp_pkg if many_fn is self._warp_many_fn
+                                                  else self._warp_u_pkg):
+                    out.extend(np.asarray(many_fn(np.stack(chunk), self._Xv0, 0.0)) - self._Xv0)
+                else:
+                    out.extend(np.asarray(fn(Xs, _NO_PITCH)) - self._Xv0 for Xs in chunk)
+        return out
+
+    def _add_rom_snapshot(self, Xs, z, p, interior_3d=None):
+        """Full warp of Xs (or the given one, interior_3d), added to the ROM; returns the (n_vol, 3) interior
+        motion.
 
         With rotations, the full warp is split into its displacement part A_u u --
         from the displacement snapshots when u is in their span, else from a
         rotation-free warp, which then becomes one -- and the rotation part.
         """
-        interior_3d = self._full_interior(Xs)
+        if interior_3d is None:
+            interior_3d = self._full_interior(Xs)
         v_full = self._interior_rows(interior_3d)
         rom = self.rom
         if rom.m is None:
@@ -631,9 +670,11 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         if self.rom is None:
             raise RuntimeError("seed_rom needs rom=True")
         t0 = perf_counter()
-        for disp, p in zip(wall_displacements, parameter_vectors):
-            Xs = self._surface_rows(self._project(np.asarray(disp, dtype=np.float64)))
-            self._add_rom_snapshot(Xs, self._features(Xs), p)
+        surfaces = [self._surface_rows(self._project(np.asarray(disp, dtype=np.float64)))
+                    for disp in wall_displacements]
+        full = self._batched(self._warp, self._warp_many_fn, surfaces)
+        for Xs, interior_3d, p in zip(surfaces, full, parameter_vectors):
+            self._add_rom_snapshot(Xs, self._features(Xs), p, interior_3d=interior_3d)
             self.rom_stats["seed_warps"] += 1
         self._rom_seeded = True
         dt = perf_counter() - t0
@@ -668,23 +709,25 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         if fields.shape[1] != self.M_global:
             raise ValueError("fields of shape {}, expected (n, {})".format(fields.shape, self.M_global))
 
-        def response(Xs):
-            with _PROF.phase("mesh:warp"):
-                return np.asarray(warp_u(Xs, _NO_PITCH)) - self._Xv0
-
-        # the package pins symmetry rows to y = 0, so a design's features carry
-        # u_y = -Xs0_y there (zero on an exact symmetry plane): its own snapshot
-        r0 = response(self._Xs0)
-        rom.add_displacement_snapshot(self._features(self._Xs0), self._interior_rows(r0), p,
-                                      tag=('field', 'offset'))
+        warp_u_many = self._warp_u_many_fn if rom.m is not None else self._warp_many_fn
         n_rows = self._n_surface_rows
-        for k, phi in enumerate(fields):
+        probes = []
+        for phi in fields:
             probe = np.zeros((self.M_global, self.dimensions))
             probe[:, 0] = phi
             if self.dimensions == 3:
                 probe[:, 1] = phi
-            probe = self._project(probe)
-            r = (response(self._surface_rows(probe)) - r0)[:self._n_interior]
+            probes.append(self._project(probe))
+        # every field's rotation-free warp in one batched pass (the undeformed surface first)
+        responses = self._batched(warp_u, warp_u_many, [self._Xs0] + [self._surface_rows(pr) for pr in probes])
+
+        # the package pins symmetry rows to y = 0, so a design's features carry
+        # u_y = -Xs0_y there (zero on an exact symmetry plane): its own snapshot
+        r0 = responses[0]
+        rom.add_displacement_snapshot(self._features(self._Xs0), self._interior_rows(r0), p,
+                                      tag=('field', 'offset'))
+        for k, (phi, probe, rk) in enumerate(zip(fields, probes, responses[1:])):
+            r = (rk - r0)[:self._n_interior]
             for d, col in enumerate(self._cols):
                 wall = np.zeros((self.M_global, self.dimensions))
                 wall[:, d] = probe[:, 1] if col == 1 else phi

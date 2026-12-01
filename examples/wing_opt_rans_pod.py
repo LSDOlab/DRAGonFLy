@@ -36,9 +36,9 @@ L, D and the two moments; the fuel model and the geometry are exact CSDL):
   LSPG's test basis at the center, and the outputs corrected with the center's adjoints (the frozen dual). Its
   values and gradients are the full-order ones at the center, and its gradients the exact derivatives of its
   values elsewhere.
-- The subproblem is SLSQP on the fuel burn and constraints from the model's drag, lift and moments within a box around the center, cut back to the
-  trust region, the designs where the ROM's calibrated relative error estimate (its residual) stays below
-  delta. The full-order model at the result decides by the ratio rho of the actual to the predicted decrease
+- The subproblem is SLSQP on the fuel burn and constraints from the model's drag, lift and moments within a box
+  around the center. The ROM's calibrated relative error estimate (its residual) is reported but does not cut
+  the step (--error-estimate diagnostic; 'bound' cuts it back to q <= delta as in Algorithm 1). The full-order model at the result decides by the ratio rho of the actual to the predicted decrease
   of the L1 merit whether it becomes the next center; every full-order solve is also a snapshot. The lift
   equality goes to SLSQP as an equality. The merit weight starts at --merit-weight (2) and is raised to 1.5 x
   the largest multiplier SLSQP returns (--merit-weight-update multipliers): below the multipliers the merit's
@@ -52,7 +52,10 @@ L, D and the two moments; the fuel model and the geometry are exact CSDL):
   variable by the center's gradients, which on the STW gave aspect ratio and span the smallest boxes). r_k
   doubles when an accepted step with rho >= 0.5 reached it (--radius-expand-rho) and becomes 0.7 times the step
   on a rejection (--radius-shrink); in the 28 November run (0.75 and 0.5) it fell to 0.002-0.008 and the
-  planform crept along at the box in 59 of 66 iterations. delta keeps Algorithm 1's 0.75 and 0.5.
+  planform crept along at the box in 59 of 66 iterations. delta keeps Algorithm 1's 0.75 and 0.5. The box
+  starts at and never exceeds 0.25 (--radius0, --radius-max). A trial point's full-order solve gets at most 60
+  pseudo-transient steps (--trial-max-steps); a failed one sets the box to 0.25 times its step
+  (--radius-shrink-failed).
 - --hyper-reduction mdeim (the default) gives the ROM's Newton loop the Jacobian of an MDEIM
   (core/hyper_reduction.py, HyperReductionComparison drive='mdeim'), trained on the Jacobians of the
   full-order Newton iterates and rebuilt at every center like the ROM's basis. The residual and the frozen
@@ -188,6 +191,22 @@ if __name__ == '__main__':
                              "the box (default 0.5)")
     parser.add_argument("--radius-shrink", type=float, default=0.7,
                         help="the box radius after a rejection, as a fraction of the step (default 0.7)")
+    parser.add_argument("--radius0", type=float, default=0.25,
+                        help="initial box radius, scaled design variables (default 0.25)")
+    parser.add_argument("--radius-max", type=float, default=0.25,
+                        help="largest box radius (default 0.25; both failed full-order solves of the 30 November run "
+                             "were at the largest steps, 0.25 and 0.34)")
+    parser.add_argument("--radius-shrink-failed", type=float, default=0.25,
+                        help="the box radius after a failed full-order solve at a trial point, as a fraction of the "
+                             "step (default 0.25)")
+    parser.add_argument("--trial-max-steps", type=int, default=60,
+                        help="pseudo-transient step limit of the trial points' full-order solves, so that one that "
+                             "will not converge fails early (default 60; successful trial solves took at most 26 in "
+                             "the November runs, and a failed one 400 steps and 77 minutes); the start keeps 400")
+    parser.add_argument("--error-estimate", choices=["diagnostic", "bound"], default="diagnostic",
+                        help="the ROM's calibrated error estimate is only reported (default), or also cuts the step "
+                             "back to the trust region q <= delta (Algorithm 1; its effectivity swung between 2e3 "
+                             "and 9e3 on the STW)")
     parser.add_argument("--merit-weight", type=float, default=2.0,
                         help="initial L1 merit weight of the (scaled) constraint violations (default 2)")
     parser.add_argument("--merit-weight-update", choices=["multipliers", "fixed"], default="multipliers",
@@ -218,6 +237,11 @@ if __name__ == '__main__':
     parser.add_argument("--warp-err-tol", type=float, default=5e-4,
                         help="kd-tree pruning tolerance of the IDW warp (IDWarp_jax err_tol; default 5e-4), for the "
                              "full warps (and the reduced warp's snapshots)")
+    parser.add_argument("--warp-weight-cache", choices=["on", "off"], default="on",
+                        help="keep the IDW interaction weights, which do not depend on the design, with the warper's "
+                             "route cache (idwarp_jax weight_cache='host'; needs its weight-cache version): the full "
+                             "warps, forward and reverse, then skip computing them (default on; about twice the route "
+                             "cache's memory, ~0.16 GiB per rank on 8 ranks at err_tol 5e-4)")
     parser.add_argument("--warp-rom-min-jacobian-ratio", type=float, default=0.1,
                         help="reduced warp acceptance: smallest corner det J / det J0 (default 0.1)")
     parser.add_argument("--warp-rom-min-scaled-jacobian", type=float, default=0.5,
@@ -384,6 +408,7 @@ if __name__ == '__main__':
     else:
         mesh_warp_kwargs = dict(mesh_warp_rom=False)
     mesh_warp_kwargs["mesh_warp_err_tol"] = args.warp_err_tol
+    mesh_warp_kwargs["mesh_warp_weight_cache"] = args.warp_weight_cache == "on"
     PETSc.Sys.Print("Mesh warp: {}, err_tol {:.0e}".format(
         "full IDW warp" if args.mesh_warp == "full" else
         "full IDW warp for the full-order evaluations, reduced-order for the ROM's, options {}".format(
@@ -589,7 +614,7 @@ if __name__ == '__main__':
     # and with the fixed fuselage drag a lift above the weight raises L/D, so
     # an inequality let the optimizer fly at a lift coefficient the aircraft
     # would not trim at (5.4% excess lift in the first 12 h run of wing_opt_rans.py).
-    # TR-RB's subproblem enters it as the two inequalities c >= 1 and c <= 1.
+    # TR-RB's SLSQP subproblem enters it as an equality.
     with csdl.namespace('Constraint 2'):
         W_cruise = fuelburn_model.g * csdl.sqrt(cruise_start_mass * LGM)
         L_constraint = L_total / W_cruise
@@ -683,6 +708,9 @@ if __name__ == '__main__':
                                    radius_scaling=None if args.radius_scaling == 'uniform' else args.radius_scaling,
                                    radius_weight_clip=args.radius_weight_clip,
                                    radius_expand_rho=args.radius_expand_rho, radius_shrink=args.radius_shrink,
+                                   radius0=args.radius0, radius_max=args.radius_max,
+                                   radius_shrink_failed=args.radius_shrink_failed,
+                                   trial_max_steps=args.trial_max_steps, estimate_mode=args.error_estimate,
                                    merit_weight=args.merit_weight,
                                    merit_weight_update=None if args.merit_weight_update == 'fixed' else 'multipliers',
                                    tau_foc=args.first_order_tol, feasibility_tol=args.feasibility_tol,
