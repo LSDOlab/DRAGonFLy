@@ -95,8 +95,8 @@ if __name__ == '__main__':
                         help="keep the IDW interaction weights with the warper's route cache (same warp to rounding, "
                              "faster; needs idwarp_jax's weight-cache version, else ignored with a warning)")
     parser.add_argument("--ptc-warm-cfl-max", type=float, default=1e4,
-                        help="largest CFL of a warm-started full-order PTC solve (model.ptc_warm_start_cfl_max; "
-                             "default 1e4; <= 0: no cap). A converged solve ends at CFL 1e8-1e10, where a pseudo step "
+                        help="largest initial CFL of a warm-started full-order PTC solve, which then grows as in any "
+                             "other solve (model.ptc_warm_start_cfl_max; default 1e4; <= 0: no cap). A converged solve ends at CFL 1e8-1e10, where a pseudo step "
                              "is a plain Newton step; the test3 FOM run's warm start at CFL 2e9 stalled at the wing tip")
     parser.add_argument("--fom-restart", choices=["warm", "cold", "off"], default="warm",
                         help="when a warm-started full-order solve does not converge, solve once more: 'warm' from the "
@@ -279,12 +279,12 @@ if __name__ == '__main__':
     # One solution frame per design (CSDL evaluates each design twice)
     csdl_flow_model.write_once_per_design = True
     csdl_flow_model.set_up_sim()
-    # warm-started full-order solves: a capped CFL, and one more solve if they fail (fom_restart)
+    # warm-started full-order solves: a capped initial CFL, and one more solve if they fail (fom_restart)
     csdl_flow_model.sim_model.ptc_warm_start_cfl_max = args.ptc_warm_cfl_max if args.ptc_warm_cfl_max > 0 else None
     csdl_flow_model.fom_restart = None if args.fom_restart == "off" else args.fom_restart
     csdl_flow_model.fom_restart_cfl0 = args.fom_restart_cfl0
     csdl_flow_model.fom_restart_max_steps = args.fom_restart_max_steps
-    PETSc.Sys.Print("Full-order PTC: warm-start CFL cap {}, restart after a failed warm-started solve: {} (CFL0 {:g}, "
+    PETSc.Sys.Print("Full-order PTC: warm-start initial CFL cap {}, restart after a failed warm-started solve: {} (CFL0 {:g}, "
                     "{} steps)".format(csdl_flow_model.sim_model.ptc_warm_start_cfl_max, args.fom_restart,
                                        args.fom_restart_cfl0, args.fom_restart_max_steps))
     csdl_flow_model.set_adjoint_options(cell_centre_matrix=True, cache_jacobians=True, structured_gradient=True,

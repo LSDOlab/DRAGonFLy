@@ -395,6 +395,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         the values are nan and there are no gradients, unless required (the start: the error is raised)."""
         if warm_start is not None:
             self.windtunnel.previous_solution = warm_start
+        before = self._snapshot_counts()
         with self._rom_skipped():
             try:
                 out = self._evaluate(x, 0.0, derivatives=True)
@@ -405,10 +406,39 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                     type(error).__name__, str(error).splitlines()[0][:160]))
                 self._count(x)
                 out = dict(f=np.nan, c=np.full(np.size(self.al.c_lower), np.nan), rom=False, solution=None)
-        if self._full_order_failed():
+        failed = self._full_order_failed()
+        if failed:
             # a failed design solved again (the next subproblem can return it) is another full-order solve
             self._full_order_designs.discard(np.asarray(x, dtype=float).tobytes())
+        self._report_snapshots(before, failed)
         return out
+
+    def _snapshot_counts(self):
+        """(the ROM's state snapshots, the MDEIM snapshots of its Jacobian hyper-reduction or None); None for
+        a count the ROM does not keep."""
+        n_state = getattr(self.rom, 'n_snapshots', None)
+        hr = getattr(self.rom, 'jacobian_hyper_reduction', None) or getattr(self.windtunnel, 'hyper_reduction', None)
+        mdeim = (getattr(hr, 'models', None) or {}).get('mdeim')
+        return n_state, getattr(mdeim, 'n_snapshots', None)
+
+    def _report_snapshots(self, before, failed):
+        """Every converged full-order solve (the start, each trial point whether its step is then accepted or
+        rejected, a restoration step) enriches the ROM: its state is a snapshot of the state basis and its Newton
+        Jacobians are MDEIM snapshots (DG_windtunnel_model._solve); both bases are rebuilt from all of them at the
+        next center. Prints the counts. A converged solve adds no snapshot only at a design whose snapshot is
+        already stored (the start, which the problem's setup evaluated)."""
+        (n0, m0), (n1, m1) = before, self._snapshot_counts()
+        if n0 is None:
+            return
+        mdeim = "" if m1 is None else ", MDEIM snapshots {} -> {}".format(m0, m1)
+        if failed:
+            self.printer("TR-RB: the full-order solve failed: no snapshot (state snapshots {}{})".format(n1, mdeim))
+        elif n1 > n0:
+            self.printer("TR-RB: the full-order solution enriches the ROM whether the step is accepted or not: "
+                         "state snapshots {} -> {}{}".format(n0, n1, mdeim))
+        else:
+            self.printer("TR-RB: the full-order solution's snapshot is already stored (state snapshots {}{})".format(
+                n1, mdeim))
 
     def _raw_estimate(self, out, l):
         """The uncalibrated estimate of |l - l_r| at the last (ROM) evaluation, nan without one."""

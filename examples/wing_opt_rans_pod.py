@@ -39,13 +39,14 @@ L, D and the two moments; the fuel model and the geometry are exact CSDL):
 - The subproblem is SLSQP on the fuel burn and constraints from the model's drag, lift and moments within a box
   around the center. The ROM's calibrated relative error estimate (its residual) is reported but does not cut
   the step (--error-estimate diagnostic; 'bound' cuts it back to q <= delta as in Algorithm 1). The full-order model at the result decides by the ratio rho of the actual to the predicted decrease
-  of the L1 merit whether it becomes the next center; every full-order solve is also a snapshot. The lift
+  of the L1 merit whether it becomes the next center; every converged full-order solve, accepted or rejected,
+  is also a snapshot of the state basis and of the MDEIM (the log prints the counts after each). The lift
   equality goes to SLSQP as an equality. The merit weight starts at --merit-weight (2) and moves toward 1.5 x
   the largest least-squares multiplier at each full-order center (--merit-weight-update center), by at most 10x
   per iteration and up to 100: below the multipliers the merit's minimum is infeasible (which stalled one run
   2e-5 outside the lift and wing-loading limits), and SLSQP's own multipliers were spurious in another (8.6e4,
   which took the weight to 1e4 and stalled that run at a feasible, non-stationary design). A subproblem gets at
-  most 100 ROM evaluations (--subproblem-max-evaluations).
+  most 10 SLSQP iterations (--subproblem-maxiter) and 100 ROM evaluations (--subproblem-max-evaluations).
 - Convergence is a first-order test on the full-order center: the projected gradient of the Lagrangian (least-
   squares multipliers of the active constraints) over max(1, |grad f|) at most --first-order-tol and the
   violation at most --feasibility-tol. At an infeasible center without a step, a restoration step (the shortest
@@ -232,9 +233,11 @@ if __name__ == '__main__':
                         help="convergence: the largest scaled constraint violation (default 1e-5)")
     parser.add_argument("--max-no-step", type=int, default=2,
                         help="stop after this many consecutive iterations without a step (default 2)")
-    parser.add_argument("--subproblem-maxiter", type=int, default=30,
-                        help="SLSQP iterations per subproblem (default 30; at 10, 31 of the 40 subproblem exits of the "
-                             "30 November run were the iteration limit)")
+    parser.add_argument("--subproblem-maxiter", type=int, default=10,
+                        help="SLSQP iterations per subproblem (default 10). At 30, every subproblem of the test3 run "
+                             "(2 December) ran into the limit and ended at its box, where the few-vector ROM was "
+                             "furthest off (model errors 0.35-0.47 of the merit); at 10, 31 of the 40 subproblem exits "
+                             "of the 30 November run were the limit")
     parser.add_argument("--max-iterations", type=int, default=100, help="trust-region iterations (default 100)")
     parser.add_argument("--max-full-order", type=int, default=150,
                         help="full-order solves of new designs, at most (default 150)")
@@ -256,8 +259,8 @@ if __name__ == '__main__':
                              "warps, forward and reverse, then skip computing them (default on; about twice the route "
                              "cache's memory, ~0.16 GiB per rank on 8 ranks at err_tol 5e-4)")
     parser.add_argument("--ptc-warm-cfl-max", type=float, default=1e4,
-                        help="largest CFL of a warm-started full-order PTC solve (model.ptc_warm_start_cfl_max; "
-                             "default 1e4; <= 0: no cap). A converged solve ends at CFL 1e8-1e10, where a pseudo step "
+                        help="largest initial CFL of a warm-started full-order PTC solve, which then grows as in any "
+                             "other solve (model.ptc_warm_start_cfl_max; default 1e4; <= 0: no cap). A converged solve ends at CFL 1e8-1e10, where a pseudo step "
                              "is a plain Newton step; the test3 FOM run's warm start at CFL 2e9 stalled at the wing tip")
     parser.add_argument("--fom-restart", choices=["warm", "cold", "off"], default="warm",
                         help="when a warm-started full-order solve does not converge, solve once more: 'warm' from the "
@@ -501,12 +504,12 @@ if __name__ == '__main__':
     # hundreds of designs with the ROM
     csdl_flow_model.write_rom_solutions = False
     csdl_flow_model.set_up_sim()
-    # warm-started full-order solves: a capped CFL, and one more solve if they fail (fom_restart)
+    # warm-started full-order solves: a capped initial CFL, and one more solve if they fail (fom_restart)
     csdl_flow_model.sim_model.ptc_warm_start_cfl_max = args.ptc_warm_cfl_max if args.ptc_warm_cfl_max > 0 else None
     csdl_flow_model.fom_restart = None if args.fom_restart == "off" else args.fom_restart
     csdl_flow_model.fom_restart_cfl0 = args.fom_restart_cfl0
     csdl_flow_model.fom_restart_max_steps = args.fom_restart_max_steps
-    PETSc.Sys.Print("Full-order PTC: warm-start CFL cap {}, restart after a failed warm-started solve: {} (CFL0 {:g}, "
+    PETSc.Sys.Print("Full-order PTC: warm-start initial CFL cap {}, restart after a failed warm-started solve: {} (CFL0 {:g}, "
                     "{} steps)".format(csdl_flow_model.sim_model.ptc_warm_start_cfl_max, args.fom_restart,
                                        args.fom_restart_cfl0, args.fom_restart_max_steps))
     csdl_flow_model.set_adjoint_options(cell_centre_matrix=True, cache_jacobians=True, structured_gradient=True,
