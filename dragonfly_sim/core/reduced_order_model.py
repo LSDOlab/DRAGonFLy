@@ -195,7 +195,8 @@ Petrov-Galerkin, T^T S R(mean + V a) = 0 (FrozenTestSolver; LSPG at u_k; with an
 core/hyper_reduction.py HyperReducedFrozenTestSolver, the same equations with the step's T^T S A V from the
 MDEIM), and the outputs are corrected with
 the frozen dual, f(u_r) - psi_k^T R(u_r), psi_k the full-order adjoint of f at u_k (recorded by the windtunnel
-model, record_full_order_adjoint). Its adjoint (FrozenTestAdjoint) is the exact derivative of the corrected
+model, record_full_order_adjoint; an optimization's objective and constraints are often combinations of the
+outputs, whose adjoints are the same combinations of the outputs' own, recovered from them by frozen_duals). Its adjoint (FrozenTestAdjoint) is the exact derivative of the corrected
 outputs, with no terms dropped, and equals the full-order one at u_k: the model's gradient is the derivative
 of its values at every design, and matches the full-order model's to first order at the center.
 """
@@ -793,8 +794,10 @@ class FrozenTestAdjoint(LSPGAdjoint):
     A, so no term is dropped. At the center (u_r = u_k, A^T psi_k = g) z = 0 and the derivative is the
     full-order one. An output without a center adjoint is not corrected and has psi = S T z with V^T g.
 
-    `duals` maps output names to psi_k (this rank's entries); solve() takes the name and the factor s of the
-    right-hand side g = s (df_name/du) (the windtunnel model matches it, DG_windtunnel_model._match_output).
+    `duals` maps output names to psi_k (this rank's entries); solve() takes the coefficients s_i of the
+    right-hand side g = sum_i s_i (df_i/du) (the windtunnel model fits them, DG_windtunnel_model._match_outputs):
+    the adjoint being linear, its dual is sum_i s_i psi_k,i over the outputs with a frozen dual, and the
+    derivative is that of the correspondingly corrected combination.
     """
     frozen_dual = True
 
@@ -823,26 +826,29 @@ class FrozenTestAdjoint(LSPGAdjoint):
                              "(|U_ii| from {:.3e} to {:.3e})".format(diag.min(), diag.max()))
 
     def solve(self, model, rhs_local, dual=None):
-        """psi for the right-hand side g (owned entries); dual = (output name, s) with g = s df_name/du, or
-        None (no correction). Collective."""
+        """psi for the right-hand side g (owned entries); dual = {output name: s_i} with g = sum_i s_i
+        df_i/du (or one (name, s) pair), or None (no correction). Collective."""
         first = self._lu is None
         if first:
             self._factor(model)
         rhs = np.asarray(rhs_local, dtype=float)
         b = self.comm.allreduce(self.V.getDenseArray().T @ rhs, op=MPI.SUM)
-        name, s = (None, 0.0) if dual is None else dual
-        psi_k = self.duals.get(name)
-        if psi_k is not None:
+        coefficients = {} if dual is None else dict([dual]) if isinstance(dual, tuple) else dict(dual)
+        used = {name: float(s) for name, s in coefficients.items() if name in self.duals and s != 0.0}
+        for name, s in used.items():
             b = b - s * self._VtATpsi[name]
         z = sp_la.lu_solve(self._lu, b, trans=1)
         S = np.ones_like(rhs) if self.S is None else self.S.getArray(readonly=True)
         psi = S * (self.T @ z)
-        if psi_k is not None:
-            psi = psi + s * psi_k
+        for name, s in used.items():
+            psi = psi + s * self.duals[name]
         if not np.isfinite(np.sqrt(self.comm.allreduce(float(psi @ psi), op=MPI.SUM))):
             raise ValueError("frozen-test-space adjoint: non-finite solution")
-        PETSc.Sys.Print("frozen-test-space adjoint ({}): condition {:.3e}, |z| {:.3e}".format(
-            "output {} x {:.6g}, frozen dual".format(name, s) if psi_k is not None else "no dual",
+        missing = sorted(set(coefficients) - set(used))
+        PETSc.Sys.Print("frozen-test-space adjoint ({}{}): condition {:.3e}, |z| {:.3e}".format(
+            ("output" + ("s " if len(used) > 1 else " ") + ", ".join("{} x {:.6g}".format(n, s) for n, s in
+                                                                     used.items()) + ", frozen dual")
+            if used else "no dual", "; no frozen dual for {}".format(missing) if missing else "",
             self.condition_number, float(np.linalg.norm(z))))
         return psi
 
@@ -1299,11 +1305,13 @@ class ReducedOrderModel:
         self._changes = 0
         self._last_accepted = None
         # test_space='frozen': the frozen basis, offset, weight and test basis (dict, None before the first
-        # freeze), whether the next solve freezes, and the full-order adjoints of the last few designs by
-        # output name, {design bytes: {name: this rank's psi}} (record_full_order_adjoint)
+        # freeze), whether the next solve freezes, and the full-order adjoints of the last few designs with
+        # the output combinations they belong to, {design bytes: [(coefficients, this rank's psi)]}
+        # (record_full_order_adjoint)
         self._frozen = None
         self._freeze_requested = False
         self._full_order_adjoints = {}
+        self._dual_recovery = (0, None)
         # test_space='frozen': a core.hyper_reduction.HyperReductionComparison(drive='mdeim') whose
         # operators, built at every freeze, give the Newton loop its Jacobian (set by its set_up); None:
         # the exact Jacobian
@@ -1585,15 +1593,55 @@ class ReducedOrderModel:
         self._freeze_requested = True
         self._last_accepted = None
 
-    def record_full_order_adjoint(self, parameter_vector, name, psi_local):
-        """test_space='frozen': the full-order adjoint psi (this rank's entries) of the output `name` (of its
-        state derivative, unscaled) at design parameter_vector, for the frozen dual of a freeze there."""
+    def record_full_order_adjoint(self, parameter_vector, outputs, psi_local):
+        """test_space='frozen': the full-order adjoint psi (this rank's entries) at design parameter_vector of
+        the right-hand side sum_i s_i (d output_i / du), outputs = {name: s_i} (a name alone: s = 1), for the
+        frozen duals of a freeze there (frozen_duals). A row with the same combination replaces the earlier."""
+        coefficients = {outputs: 1.0} if isinstance(outputs, str) else {n: float(c) for n, c in outputs.items()}
         key = np.asarray(parameter_vector, dtype=float).ravel().tobytes()
         if key not in self._full_order_adjoints:
             while len(self._full_order_adjoints) >= self.FULL_ORDER_ADJOINT_DESIGNS:
                 self._full_order_adjoints.pop(next(iter(self._full_order_adjoints)))
-            self._full_order_adjoints[key] = {}
-        self._full_order_adjoints[key][name] = np.array(psi_local, dtype=float)
+            self._full_order_adjoints[key] = []
+        rows = self._full_order_adjoints[key]
+        names = sorted(set(coefficients).union(*(c for c, _ in rows)))
+
+        def vector(c):
+            return np.array([c.get(n, 0.0) for n in names])
+        v = vector(coefficients)
+        rows[:] = [(c, p) for c, p in rows if not np.allclose(vector(c), v, rtol=1e-10, atol=0.0)]
+        rows.append((coefficients, np.array(psi_local, dtype=float)))
+
+    # an output's dual is recovered from the rows' when e_i is a combination of their coefficient vectors to
+    # within this (relative)
+    DUAL_RECOVERY_RTOL = 1e-8
+
+    def frozen_duals(self, parameter_vector, comm=None):
+        """{output name: psi_i} (this rank's entries), the full-order adjoints of the individual outputs at
+        parameter_vector, from the recorded rows (record_full_order_adjoint): psi_row = sum_i s_i psi_i, the
+        adjoint being linear, so psi_i = sum_j w_j psi_row_j with C^T w = e_i, C the rows' coefficients (each
+        row scaled to unit norm). Outputs whose e_i is not in the rows' span get none. Collective only in that
+        every rank computes the same w from the same coefficients."""
+        rows = self._full_order_adjoints.get(np.asarray(parameter_vector, dtype=float).ravel().tobytes(), [])
+        self._dual_recovery = (len(rows), None)
+        if not rows:
+            return {}
+        names = sorted(set().union(*(c for c, _ in rows)))
+        C = np.array([[c.get(n, 0.0) for n in names] for c, _ in rows])
+        scale = np.linalg.norm(C, axis=1)
+        keep = scale > 0.0
+        C, scale = C[keep] / scale[keep, None], scale[keep]
+        psis = [p for (c, p), k in zip(rows, keep) if k]
+        self._dual_recovery = (len(rows), float(np.linalg.cond(C)) if C.size else None)
+        duals = {}
+        for i, name in enumerate(names):
+            e = np.zeros(len(names))
+            e[i] = 1.0
+            w = np.linalg.lstsq(C.T, e, rcond=1e-12)[0]
+            if np.linalg.norm(C.T @ w - e) > self.DUAL_RECOVERY_RTOL or not np.all(np.isfinite(w)):
+                continue
+            duals[name] = sum((wj / sj) * p for wj, sj, p in zip(w, scale, psis) if wj != 0.0)
+        return duals
 
     def _freeze(self, model, parameter_vector, comm):
         """Freeze at the model's current state (the solve's warm start) and design. Collective."""
@@ -1613,12 +1661,14 @@ class ReducedOrderModel:
             SAV, AV = scaled_jacobian_basis(model, V, S)
             T = np.array(SAV, copy=True)
         AV.destroy()
-        duals = dict(self._full_order_adjoints.get(np.asarray(parameter_vector, dtype=float).ravel().tobytes(), {}))
+        duals = self.frozen_duals(parameter_vector)
         self._frozen = dict(V=V, mean=mean, S=S, T=T, duals=duals, design=np.array(parameter_vector, dtype=float))
         self._freeze_requested = False
         PETSc.Sys.Print("ROM frozen (test_space='frozen') at design {}: basis width {}, frozen dual for {}".format(
             np.array2string(np.asarray(parameter_vector, dtype=float), precision=4), V.getSize()[1],
-            sorted(duals) if duals else "no output (no full-order adjoints recorded there)"))
+            (str(sorted(duals)) if duals else "no output") + " (from {} full-order adjoint(s){})".format(
+                self._dual_recovery[0], "" if self._dual_recovery[1] is None else
+                ", coefficient condition {:.3e}".format(self._dual_recovery[1]))))
 
     def discard_adjoint(self):
         """Drop the adjoint of the last accepted solve. Collective."""

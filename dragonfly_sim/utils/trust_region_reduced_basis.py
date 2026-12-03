@@ -61,8 +61,8 @@ Two departures from Algorithm 1, as options:
   step is the lowest model merit among the subproblem's evaluations within the trust region (not before:
   the lowest of many model values favours the model's largest errors). The full-order model is evaluated (and the
   ROM enriched) at the step, and rho of the L1 merit decides (acceptance='ratio'). delta changes as in
-  Algorithm 1 (not without a step: the model was not tested); the box radius r_k doubles when rho >=
-  radius_expand_rho and the step reached it, and becomes radius_shrink times the step on a rejection (both
+  Algorithm 1 (not without a step: the model was not tested); the box radius r_k grows by radius_expand
+  (default 2) when rho >= radius_expand_rho and the step reached it, and becomes radius_shrink times the step on a rejection (both
   default to delta's eta_rho and beta1). With radius_scaling='gradient' the box is |s_i| <= r_k w_i, with
   per-variable weights from the center's full-order gradients (the class docstring), set at every center.
   SLSQP gets the equality constraints as equalities. The merit weight follows the constraint multipliers
@@ -198,9 +198,11 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         radius_scaling='gradient': the largest ratio of a weight to the median weight (and of the median to
         a weight).
     radius_expand_rho, radius_shrink : float or None
-        constraints='sqp': an accepted step with rho >= radius_expand_rho that reached the box doubles r_k;
-        a rejected one (or no step) sets it to radius_shrink times the step (times r_k). None: eta_rho and
-        beta1, the factors of delta.
+        constraints='sqp': an accepted step with rho >= radius_expand_rho that reached the box multiplies r_k
+        by radius_expand (at most radius_max); a rejected one (or no step) sets it to radius_shrink times the
+        step (times r_k). None: eta_rho and beta1, the factors of delta.
+    radius_expand : float
+        constraints='sqp': the factor r_k grows by after a good step that reached the box (default 2; > 1).
     merit_weight, ftol : float
         constraints='sqp': the L1 merit's (initial) constraint weight, and SLSQP's ftol.
     merit_weight_update : 'center', 'multipliers' or None
@@ -266,7 +268,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                  max_iterations=40, max_full_order=80, delta_min=1e-8, delta_max=1.0, calibration_window=3,
                  active_eps=1e-3, constraints='augmented_lagrangian', acceptance=None, eta_accept=0.1,
                  radius0=0.25, radius_max=2.0, radius_scaling=None, radius_weight_clip=10.0,
-                 radius_expand_rho=None, radius_shrink=None, merit_weight=10.0, ftol=1e-6,
+                 radius_expand_rho=None, radius_shrink=None, radius_expand=2.0, merit_weight=10.0, ftol=1e-6,
                  merit_weight_update='center', merit_weight_factor=1.5, merit_weight_growth=10.0,
                  merit_weight_max=100.0, max_subproblem_evaluations=None, restoration=True,
                  max_no_step=2, radius_min=1e-4, radius_shrink_failed=None, trial_max_steps=None,
@@ -300,6 +302,9 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         self.radius_shrink = beta1 if radius_shrink is None else float(radius_shrink)
         if not 0.0 < self.radius_shrink < 1.0:
             raise ValueError("radius_shrink must be in (0, 1), got {!r}".format(self.radius_shrink))
+        self.radius_expand = float(radius_expand)
+        if not self.radius_expand > 1.0:
+            raise ValueError("radius_expand must be > 1, got {!r}".format(radius_expand))
         # per-variable box weights w_i (radius_scaling='gradient'; ones otherwise), set at every center
         self.radius_weights = None
         if merit_weight_update not in (None, 'center', 'multipliers'):
@@ -889,7 +894,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         center = self._full_order(x_k, None, required=True)
         delta, radius = self.delta0, self.radius0
         self.printer("TR-RB: start, SLSQP subproblems, {} indicator, delta {:.3e}, box radius {:.3e}{}, merit weight "
-                     "{:.3g}{}; box expands at rho >= {:.3g}, shrinks to {:.3g} of the step ({:.3g} after a failed "
+                     "{:.3g}{}; box grows x{:.3g} at rho >= {:.3g}, shrinks to {:.3g} of the step ({:.3g} after a failed "
                      "solve), at most {:.3g}; error estimate: {}; trial solves at most {} pseudo steps; first-order "
                      "tolerance {:.1e}, feasibility {:.1e}".format(
                          self.indicator, delta, radius,
@@ -903,7 +908,8 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                              self.merit_weight_max)
                          + ("; at most {} ROM evaluations per subproblem".format(self.max_subproblem_evaluations)
                             if self.max_subproblem_evaluations is not None else ""),
-                         self.radius_expand_rho, self.radius_shrink, self.radius_shrink_failed, self.radius_max,
+                         self.radius_expand, self.radius_expand_rho, self.radius_shrink, self.radius_shrink_failed,
+                         self.radius_max,
                          "cuts the step to q <= delta" if self.estimate_mode == 'bound' else "diagnostic only",
                          self.trial_max_steps if self.trial_max_steps is not None else "the model's",
                          self.tau_foc, self.feasibility_tol))
@@ -994,7 +1000,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                     if rho >= self.eta_rho:
                         delta = min(delta / self.beta1, self.delta_max)
                     if rho >= self.radius_expand_rho and step >= 0.99 * radius:
-                        radius = min(2.0 * radius, self.radius_max)
+                        radius = min(self.radius_expand * radius, self.radius_max)
                 else:
                     delta *= self.beta1
                     radius = self.radius_shrink * step

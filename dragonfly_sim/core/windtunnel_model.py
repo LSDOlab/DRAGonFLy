@@ -975,30 +975,60 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             gradients["M_" + spec.name] = pp.compute_moment_deriv(solution, spec)
         return {name: np.asarray(g, dtype=float) for name, g in gradients.items()}
 
-    # a right-hand side of the adjoint is an output's state derivative times s when its distance from that
-    # direction is below this, relative
+    # a right-hand side of the adjoint is a combination sum_i s_i (d output_i / du) of the outputs' state
+    # derivatives when its distance from their span is below this, relative
     OUTPUT_MATCH_RTOL = 1e-8
+    # coefficients whose term is below this, relative to the right-hand side, are dropped (rounding)
+    OUTPUT_MATCH_DROP = 1e-10
 
-    def _match_output(self, rhs, solution):
-        """(output name, s) with rhs = s (d output / du) at `solution` (both owned entries), None if rhs is no
-        output's: which output an adjoint right-hand side belongs to. Collective."""
+    def _match_outputs(self, rhs, solution):
+        """{output name: s_i} with rhs = sum_i s_i (d output_i / du) at `solution` (owned entries), by least
+        squares onto the span of the outputs' state derivatives (D, L, M_<name>), or None if rhs is not in that
+        span: which outputs an adjoint right-hand side belongs to. The objective and constraints of an
+        optimization are often functions of several outputs (fuel burn of D, L and M_root_bending): their
+        right-hand sides are such combinations, and the adjoint being linear, their duals the same
+        combinations of the outputs' duals. Collective."""
         comm = self.mesh.mesh.comm
         rhs = np.asarray(rhs, dtype=float)
-        rr = comm.allreduce(float(rhs @ rhs), op=MPI.SUM)
-        best = None
-        for name, g in self._output_state_gradients(solution).items():
-            gg, gr = comm.allreduce(np.array([float(g @ g), float(g @ rhs)]), op=MPI.SUM)
-            if gg <= 0.0:
+        rr = np.sqrt(max(comm.allreduce(float(rhs @ rhs), op=MPI.SUM), 0.0))
+        gradients = self._output_state_gradients(solution)
+        # classical Gram-Schmidt, twice, on the (normalized) derivatives: Q and R of G = Q R, columns kept
+        # while they add a direction
+        names, norms, Q, R = [], [], [], []
+        for name, g in gradients.items():
+            gn = np.sqrt(max(comm.allreduce(float(g @ g), op=MPI.SUM), 0.0))
+            if not gn > 0.0:
                 continue
-            s = gr / gg
-            d = rhs - s * g
-            distance = np.sqrt(max(comm.allreduce(float(d @ d), op=MPI.SUM), 0.0) / max(rr, 1e-300))
-            if best is None or distance < best[2]:
-                best = (name, float(s), float(distance))
-        if best is None or best[2] > self.OUTPUT_MATCH_RTOL:
-            PETSc.Sys.Print("adjoint right-hand side matches no output (closest {}); no frozen dual".format(best))
+            q, r = g / gn, np.zeros(len(Q) + 1)
+            for _ in range(2):
+                if Q:
+                    c = comm.allreduce(np.array([float(qj @ q) for qj in Q]), op=MPI.SUM)
+                    q = q - sum(cj * qj for cj, qj in zip(c, Q))
+                    r[:-1] += c
+            qn = np.sqrt(max(comm.allreduce(float(q @ q), op=MPI.SUM), 0.0))
+            if qn <= 1e-10:
+                continue
+            r[-1] = qn
+            names.append(name)
+            norms.append(gn)
+            Q.append(q / qn)
+            R.append(r)
+        if not Q or not rr > 0.0:
             return None
-        return best[0], best[1]
+        k = len(Q)
+        Rm = np.zeros((k, k))
+        for j, r in enumerate(R):
+            Rm[:j + 1, j] = r
+        qr = comm.allreduce(np.array([float(qj @ rhs) for qj in Q]), op=MPI.SUM)
+        d = rhs - sum(c * qj for c, qj in zip(qr, Q))
+        distance = np.sqrt(max(comm.allreduce(float(d @ d), op=MPI.SUM), 0.0)) / rr
+        coefficients = np.linalg.solve(Rm, qr) / np.array(norms)
+        if not (distance <= self.OUTPUT_MATCH_RTOL and np.all(np.isfinite(coefficients))):
+            PETSc.Sys.Print("adjoint right-hand side is no combination of the outputs {} (distance {:.3e} from "
+                            "their span); no frozen dual".format(names, distance))
+            return None
+        return {name: float(s) for name, s, gn in zip(names, coefficients, norms)
+                if abs(s) * gn > self.OUTPUT_MATCH_DROP * rr}
 
     def _output_correction_for(self, u_vec):
         """The corrections of _dual_output_corrections, {output name: correction}, if u_vec (owned
@@ -1344,7 +1374,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             rom_start = perf_counter()
             with _PROF.phase("rom:adjoint"):
                 if getattr(adjoint, "frozen_dual", False):
-                    dual = self._match_output(d_outputs['u_vec'], u_vec)
+                    dual = self._match_outputs(d_outputs['u_vec'], u_vec)
                     self.sim_model.set_u_vec(u_vec)
                     d_residuals['u_vec'] = adjoint.solve(self.sim_model, d_outputs['u_vec'], dual=dual)
                 else:
@@ -1365,12 +1395,13 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                           pre_apply_inverse_jacobian_time)
         self._add_adjoint_snapshot(parameter_vector, d_residuals['u_vec'])
         if rom is not None and rom.test_space == 'frozen':
-            # the frozen dual of a freeze at this design: the adjoint of the output this row belongs to
-            match = self._match_output(d_outputs['u_vec'], u_vec)
+            # the frozen duals of a freeze at this design: this row's adjoint with the combination of outputs
+            # it belongs to (the freeze recovers the outputs' own duals from the rows')
+            match = self._match_outputs(d_outputs['u_vec'], u_vec)
             self.sim_model.set_u_vec(u_vec)
-            if match is not None and match[1] != 0.0:
-                rom.record_full_order_adjoint(parameter_vector, match[0],
-                                              np.asarray(d_residuals['u_vec'], dtype=float) / match[1])
+            if match:
+                rom.record_full_order_adjoint(parameter_vector, match,
+                                              np.asarray(d_residuals['u_vec'], dtype=float))
         psi_rom = None
         if (self.compute_all_adjoint_errors and adjoint is not None and not adjoint.accepted
                 and adjoint.matches_design(parameter_vector)):

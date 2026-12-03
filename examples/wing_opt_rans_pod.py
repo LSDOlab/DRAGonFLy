@@ -54,10 +54,13 @@ L, D and the two moments; the fuel model and the geometry are exact CSDL):
   reports both values.
 - One box radius r_k for every scaled variable (--radius-scaling uniform, the default; 'gradient' scales it per
   variable by the center's gradients, which on the STW gave aspect ratio and span the smallest boxes). r_k
-  doubles when an accepted step with rho >= 0.5 reached it (--radius-expand-rho) and becomes 0.7 times the step
+  triples (--radius-expand) when an accepted step with rho >= 0.5 reached it (--radius-expand-rho) and becomes
+  0.7 times the step
   on a rejection (--radius-shrink); in the 28 November run (0.75 and 0.5) it fell to 0.002-0.008 and the
   planform crept along at the box in 59 of 66 iterations. delta keeps Algorithm 1's 0.75 and 0.5. The box
-  starts at and never exceeds 0.25 (--radius0, --radius-max). A trial point's full-order solve gets at most 60
+  starts at 0.03 (--radius0) and never exceeds 0.25 (--radius-max): the model starts from one or two snapshots,
+  and the 2 December diagnostic (examples/trrb_model_diagnostic.py) found its corrected fuel burn 7-13% off at
+  steps of 0.125-0.25 (a predicted merit decrease where the full order rose) but rho 0.98 at 0.002; tripling reaches 0.25 after two good steps. A trial point's full-order solve gets at most 60
   pseudo-transient steps (--trial-max-steps); a failed one sets the box to 0.25 times its step
   (--radius-shrink-failed).
 - --hyper-reduction mdeim (the default) gives the ROM's Newton loop the Jacobian of an MDEIM
@@ -190,13 +193,17 @@ if __name__ == '__main__':
                              "and span the smallest boxes)")
     parser.add_argument("--radius-weight-clip", type=float, default=10.0,
                         help="--radius-scaling gradient: largest ratio of a box weight to the median (default 10)")
+    parser.add_argument("--radius-expand", type=float, default=3.0,
+                        help="the factor the box radius grows by after a good step that reached it (default 3; "
+                             "the class default is 2)")
     parser.add_argument("--radius-expand-rho", type=float, default=0.5,
-                        help="the box radius doubles after an accepted step with rho at least this that reached "
+                        help="the box radius grows (--radius-expand) after an accepted step with rho at least this that reached "
                              "the box (default 0.5)")
     parser.add_argument("--radius-shrink", type=float, default=0.7,
                         help="the box radius after a rejection, as a fraction of the step (default 0.7)")
-    parser.add_argument("--radius0", type=float, default=0.25,
-                        help="initial box radius, scaled design variables (default 0.25)")
+    parser.add_argument("--radius0", type=float, default=0.03,
+                        help="initial box radius, scaled design variables (default 0.03; it was 0.25, where the "
+                             "first trials of test3 and test4 were all rejected)")
     parser.add_argument("--radius-max", type=float, default=0.25,
                         help="largest box radius (default 0.25; both failed full-order solves of the 30 November run "
                              "were at the largest steps, 0.25 and 0.34)")
@@ -745,6 +752,7 @@ if __name__ == '__main__':
                                    radius_scaling=None if args.radius_scaling == 'uniform' else args.radius_scaling,
                                    radius_weight_clip=args.radius_weight_clip,
                                    radius_expand_rho=args.radius_expand_rho, radius_shrink=args.radius_shrink,
+                                   radius_expand=args.radius_expand,
                                    radius0=args.radius0, radius_max=args.radius_max,
                                    radius_shrink_failed=args.radius_shrink_failed,
                                    trial_max_steps=args.trial_max_steps, estimate_mode=args.error_estimate,
