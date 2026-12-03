@@ -249,6 +249,13 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         constraints='sqp': the pseudo-transient step limit (the flow model's max_newton_iterations) of the
         full-order solves at trial and restoration points, so that a solve that will not converge fails early;
         the start keeps the model's own limit. None: no change.
+    trial_adjoints : 'always' or 'accepted'
+        constraints='sqp': whether the full-order solve at a trial (or restoration) point also computes the full-order
+        adjoints and gradients ('always'), or only its values, the derivatives following when the point is accepted
+        as the next center ('accepted'): a re-evaluation of the design the full-order model solved last restarts from
+        its own converged solution (no Newton steps, no second snapshot), and its derivatives are the adjoint solves
+        and the frozen duals of the new center. A rejected trial point needs only its values (rho, the calibration,
+        the snapshot); on the STW its adjoints took ~35% of the run time.
     estimate_mode : 'bound' or 'diagnostic'
         constraints='sqp': 'bound' (Algorithm 1) cuts the step back to q <= delta and stops when delta falls
         below delta_min; 'diagnostic' keeps calibrating and reporting the estimate and delta but lets rho and
@@ -272,7 +279,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                  merit_weight_update='center', merit_weight_factor=1.5, merit_weight_growth=10.0,
                  merit_weight_max=100.0, max_subproblem_evaluations=None, restoration=True,
                  max_no_step=2, radius_min=1e-4, radius_shrink_failed=None, trial_max_steps=None,
-                 estimate_mode='bound', data_store_file=None, printer=print):
+                 estimate_mode='bound', trial_adjoints='always', data_store_file=None, printer=print):
         super().__init__(prob, windtunnel, model='rom', delta0=delta0, delta_max=delta_max, delta_min=delta_min,
                          eta_accept=eta_accept, merit_weight=merit_weight, subproblem_maxiter=max_subproblem_iterations,
                          ftol=ftol, max_iterations=max_iterations, max_full_order=max_full_order,
@@ -341,6 +348,9 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         if estimate_mode not in ('bound', 'diagnostic'):
             raise ValueError("estimate_mode must be 'bound' or 'diagnostic', got {!r}".format(estimate_mode))
         self.estimate_mode = estimate_mode
+        if trial_adjoints not in ('always', 'accepted'):
+            raise ValueError("trial_adjoints must be 'always' or 'accepted', got {!r}".format(trial_adjoints))
+        self.trial_adjoints = trial_adjoints
         # the first-order test at the last center (constraints='sqp'): dict(residual, violation, multipliers)
         self.kkt = None
         self.indicator = indicator
@@ -393,17 +403,18 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         finally:
             self.rom.min_snapshots = before
 
-    def _full_order(self, x, warm_start, required=False):
-        """The full-order values and gradients at x, from the full-order solution warm_start (None: the
-        windtunnel's): the enrichment of the ROM with the state and adjoint snapshots there. Where the solve
-        fails (_full_order_failed) and its adjoints fail with it (e.g. the linear solve at a stalled state),
-        the values are nan and there are no gradients, unless required (the start: the error is raised)."""
+    def _full_order(self, x, warm_start, required=False, derivatives=True):
+        """The full-order values and gradients (derivatives=False: values only, _full_order_derivatives adds the
+        gradients) at x, from the full-order solution warm_start (None: the windtunnel's): the enrichment of the
+        ROM with the state snapshot there. Where the solve fails (_full_order_failed) and its adjoints fail with
+        it (e.g. the linear solve at a stalled state), the values are nan and there are no gradients, unless
+        required (the start: the error is raised)."""
         if warm_start is not None:
             self.windtunnel.previous_solution = warm_start
         before = self._snapshot_counts()
         with self._rom_skipped():
             try:
-                out = self._evaluate(x, 0.0, derivatives=True)
+                out = self._evaluate(x, 0.0, derivatives=derivatives)
             except Exception as error:
                 if required or not self._full_order_failed():
                     raise
@@ -417,6 +428,30 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
             self._full_order_designs.discard(np.asarray(x, dtype=float).tobytes())
         self._report_snapshots(before, failed)
         return out
+
+    def _trial_full_order(self, x, center):
+        """The full-order solve at a trial or restoration point x (warm start: the center's solution, at most
+        trial_max_steps pseudo steps), with its gradients unless trial_adjoints='accepted'."""
+        with self._trial_limits():
+            return self._full_order(x, center['solution'], derivatives=self.trial_adjoints == 'always')
+
+    def _full_order_derivatives(self, x, out):
+        """trial_adjoints='accepted': the gradients at an accepted trial point x whose full-order solve (out, values
+        only) was the last one: the re-evaluation restarts from that converged solution, so only the adjoints (and
+        the frozen duals they record) are computed. Returns out with them; out unchanged if it has them."""
+        if 'g' in out:
+            return out
+        self.printer("TR-RB: the step is accepted: the full-order adjoints at the new center")
+        with self._rom_skipped():
+            full = self._evaluate(x, 0.0, derivatives=True)
+        if self._full_order_failed():
+            raise RuntimeError("TR-RB: the re-evaluation of the accepted trial point for its derivatives did not "
+                               "converge, although its first solve did")
+        moved = max(abs(full['f'] - out['f']), float(np.max(np.abs(np.asarray(full['c']) - np.asarray(out['c'])),
+                                                             initial=0.0)))
+        if moved > 1e-8 * max(1.0, abs(out['f'])):
+            self.printer("TR-RB: the values at the re-evaluated center moved by {:.3e}".format(moved))
+        return full
 
     def _snapshot_counts(self):
         """(the ROM's state snapshots, the MDEIM snapshots of its Jacobian hyper-reduction or None); None for
@@ -895,8 +930,8 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         delta, radius = self.delta0, self.radius0
         self.printer("TR-RB: start, SLSQP subproblems, {} indicator, delta {:.3e}, box radius {:.3e}{}, merit weight "
                      "{:.3g}{}; box grows x{:.3g} at rho >= {:.3g}, shrinks to {:.3g} of the step ({:.3g} after a failed "
-                     "solve), at most {:.3g}; error estimate: {}; trial solves at most {} pseudo steps; first-order "
-                     "tolerance {:.1e}, feasibility {:.1e}".format(
+                     "solve), at most {:.3g}; error estimate: {}; trial solves at most {} pseudo steps, full-order adjoints {}; "
+                     "first-order tolerance {:.1e}, feasibility {:.1e}".format(
                          self.indicator, delta, radius,
                          " (gradient-scaled)" if self.radius_scaling == 'gradient' else "", self.merit_weight,
                          {None: " (fixed)",
@@ -912,6 +947,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                          self.radius_max,
                          "cuts the step to q <= delta" if self.estimate_mode == 'bound' else "diagnostic only",
                          self.trial_max_steps if self.trial_max_steps is not None else "the model's",
+                         "at every trial point" if self.trial_adjoints == 'always' else "at accepted points only",
                          self.tau_foc, self.feasibility_tol))
         self._set_radius_weights(center)
         k, no_step = 0, 0
@@ -976,8 +1012,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                     break
                 continue
             no_step = 0
-            with self._trial_limits():
-                trial = self._full_order(x_t, center['solution'])
+            trial = self._trial_full_order(x_t, center)
             phi_t = self.merit(trial['f'], trial['c'])
             if self._full_order_failed():
                 delta *= self.beta1
@@ -1017,7 +1052,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                                  "accepted" if accepted else "rejected", delta, radius,
                                  self.effectivity, self.merit_weight, self.kkt['residual']))
                 if accepted:
-                    x_k, center = x_t, trial
+                    x_k, center = x_t, self._full_order_derivatives(x_t, trial)
                     self._set_radius_weights(center)
             if (self.estimate_mode == 'bound' and delta < self.delta_min) or radius < self.delta_min:
                 self.reason = "small trust region"
@@ -1047,8 +1082,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
             return False, x_k, center
         x_r, m_r = found
         step = self._box_step(x_r - x_k)
-        with self._trial_limits():
-            trial = self._full_order(x_r, center['solution'])
+        trial = self._trial_full_order(x_r, center)
         phi_t = self.merit(trial['f'], trial['c'])
         if self._full_order_failed():
             self._record_trrb(dict(base, step=step), kind="restoration failed", accepted=False,
@@ -1064,7 +1098,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                      "{:.8f} -> {:.8f}: {}".format(k, step, v_k, v_t, self.al.violation(m_r['c']),
                                                    self.merit(center['f'], center['c']), phi_t,
                                                    "accepted" if accepted else "rejected"))
-        return (True, x_r, trial) if accepted else (False, x_k, center)
+        return (True, x_r, self._full_order_derivatives(x_r, trial)) if accepted else (False, x_k, center)
 
     # -- the iteration -------------------------------------------------------------------------
     def solve(self):

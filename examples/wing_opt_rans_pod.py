@@ -40,13 +40,15 @@ L, D and the two moments; the fuel model and the geometry are exact CSDL):
   around the center. The ROM's calibrated relative error estimate (its residual) is reported but does not cut
   the step (--error-estimate diagnostic; 'bound' cuts it back to q <= delta as in Algorithm 1). The full-order model at the result decides by the ratio rho of the actual to the predicted decrease
   of the L1 merit whether it becomes the next center; every converged full-order solve, accepted or rejected,
-  is also a snapshot of the state basis and of the MDEIM (the log prints the counts after each). The lift
+  is also a snapshot of the state basis and of the MDEIM (the log prints the counts after each). Only an
+  accepted trial point gets its full-order adjoints, once accepted (--trial-adjoints accepted): a rejected one needs
+  only its values, and its adjoints took ~35% of test5's time. The lift
   equality goes to SLSQP as an equality. The merit weight starts at --merit-weight (2) and moves toward 1.5 x
   the largest least-squares multiplier at each full-order center (--merit-weight-update center), by at most 10x
   per iteration and up to 100: below the multipliers the merit's minimum is infeasible (which stalled one run
   2e-5 outside the lift and wing-loading limits), and SLSQP's own multipliers were spurious in another (8.6e4,
   which took the weight to 1e4 and stalled that run at a feasible, non-stationary design). A subproblem gets at
-  most 10 SLSQP iterations (--subproblem-maxiter) and 100 ROM evaluations (--subproblem-max-evaluations).
+  most 5 SLSQP iterations (--subproblem-maxiter) and 100 ROM evaluations (--subproblem-max-evaluations).
 - Convergence is a first-order test on the full-order center: the projected gradient of the Lagrangian (least-
   squares multipliers of the active constraints) over max(1, |grad f|) at most --first-order-tol and the
   violation at most --feasibility-tol. At an infeasible center without a step, a restoration step (the shortest
@@ -54,13 +56,14 @@ L, D and the two moments; the fuel model and the geometry are exact CSDL):
   reports both values.
 - One box radius r_k for every scaled variable (--radius-scaling uniform, the default; 'gradient' scales it per
   variable by the center's gradients, which on the STW gave aspect ratio and span the smallest boxes). r_k
-  triples (--radius-expand) when an accepted step with rho >= 0.5 reached it (--radius-expand-rho) and becomes
+  grows by 1.5 (--radius-expand) when an accepted step with rho >= 0.5 reached it (--radius-expand-rho) and becomes
   0.7 times the step
   on a rejection (--radius-shrink); in the 28 November run (0.75 and 0.5) it fell to 0.002-0.008 and the
   planform crept along at the box in 59 of 66 iterations. delta keeps Algorithm 1's 0.75 and 0.5. The box
-  starts at 0.03 (--radius0) and never exceeds 0.25 (--radius-max): the model starts from one or two snapshots,
+  starts at 0.03 (--radius0) and never exceeds 0.1 (--radius-max): the model starts from one or two snapshots,
   and the 2 December diagnostic (examples/trrb_model_diagnostic.py) found its corrected fuel burn 7-13% off at
-  steps of 0.125-0.25 (a predicted merit decrease where the full order rose) but rho 0.98 at 0.002; tripling reaches 0.25 after two good steps. A trial point's full-order solve gets at most 60
+  steps of 0.125-0.25 (a predicted merit decrease where the full order rose) but rho 0.98 at 0.002. In test5 (3 December; x3 up to 0.25) accepted
+  steps were 0.03-0.1, 8 of 16 rejections came right after a tripling and the steps of 0.25 failed badly. A trial point's full-order solve gets at most 60
   pseudo-transient steps (--trial-max-steps); a failed one sets the box to 0.25 times its step
   (--radius-shrink-failed).
 - --hyper-reduction mdeim (the default) gives the ROM's Newton loop the Jacobian of an MDEIM
@@ -193,9 +196,10 @@ if __name__ == '__main__':
                              "and span the smallest boxes)")
     parser.add_argument("--radius-weight-clip", type=float, default=10.0,
                         help="--radius-scaling gradient: largest ratio of a box weight to the median (default 10)")
-    parser.add_argument("--radius-expand", type=float, default=3.0,
-                        help="the factor the box radius grows by after a good step that reached it (default 3; "
-                             "the class default is 2)")
+    parser.add_argument("--radius-expand", type=float, default=1.5,
+                        help="the factor the box radius grows by after a good step that reached it (default 1.5; "
+                             "the class default is 2). At 3 (test5, 3 December) 8 of 16 rejections came right after a "
+                             "tripling: every step >= 0.09 after one failed")
     parser.add_argument("--radius-expand-rho", type=float, default=0.5,
                         help="the box radius grows (--radius-expand) after an accepted step with rho at least this that reached "
                              "the box (default 0.5)")
@@ -204,9 +208,10 @@ if __name__ == '__main__':
     parser.add_argument("--radius0", type=float, default=0.03,
                         help="initial box radius, scaled design variables (default 0.03; it was 0.25, where the "
                              "first trials of test3 and test4 were all rejected)")
-    parser.add_argument("--radius-max", type=float, default=0.25,
-                        help="largest box radius (default 0.25; both failed full-order solves of the 30 November run "
-                             "were at the largest steps, 0.25 and 0.34)")
+    parser.add_argument("--radius-max", type=float, default=0.1,
+                        help="largest box radius (default 0.1; accepted steps of test5 were 0.03-0.1 and its steps of "
+                             "0.25 were catastrophic, rho -7; both failed full-order solves of the 30 November run were "
+                             "at the largest steps, 0.25 and 0.34)")
     parser.add_argument("--radius-shrink-failed", type=float, default=0.25,
                         help="the box radius after a failed full-order solve at a trial point, as a fraction of the "
                              "step (default 0.25)")
@@ -214,6 +219,10 @@ if __name__ == '__main__':
                         help="pseudo-transient step limit of the trial points' full-order solves, so that one that "
                              "will not converge fails early (default 60; successful trial solves took at most 26 in "
                              "the November runs, and a failed one 400 steps and 77 minutes); the start keeps 400")
+    parser.add_argument("--trial-adjoints", choices=["accepted", "always"], default="accepted",
+                        help="full-order adjoints only at accepted trial points, after the step is accepted "
+                             "(default; the re-evaluation restarts from the converged solution), or at every trial "
+                             "point (in test5 those of rejected trials took ~35%% of the run time)")
     parser.add_argument("--error-estimate", choices=["diagnostic", "bound"], default="diagnostic",
                         help="the ROM's calibrated error estimate is only reported (default), or also cuts the step "
                              "back to the trust region q <= delta (Algorithm 1; its effectivity swung between 2e3 "
@@ -240,8 +249,11 @@ if __name__ == '__main__':
                         help="convergence: the largest scaled constraint violation (default 1e-5)")
     parser.add_argument("--max-no-step", type=int, default=2,
                         help="stop after this many consecutive iterations without a step (default 2)")
-    parser.add_argument("--subproblem-maxiter", type=int, default=10,
-                        help="SLSQP iterations per subproblem (default 10). At 30, every subproblem of the test3 run "
+    parser.add_argument("--subproblem-maxiter", type=int, default=5,
+                        help="SLSQP iterations per subproblem (default 5). In test5 (3 December, 10) SLSQP reached "
+                             "the box at its first or second iterate and had ~96%% of the final model decrease of the "
+                             "accepted steps by iterate 5 (~81%% of the rejected ones'), at ~20 s per iteration "
+                             "(cluster data/trrb_subproblem_paths.py). At 30, every subproblem of the test3 run "
                              "(2 December) ran into the limit and ended at its box, where the few-vector ROM was "
                              "furthest off (model errors 0.35-0.47 of the merit); at 10, 31 of the 40 subproblem exits "
                              "of the 30 November run were the limit")
@@ -756,6 +768,7 @@ if __name__ == '__main__':
                                    radius0=args.radius0, radius_max=args.radius_max,
                                    radius_shrink_failed=args.radius_shrink_failed,
                                    trial_max_steps=args.trial_max_steps, estimate_mode=args.error_estimate,
+                                   trial_adjoints=args.trial_adjoints,
                                    merit_weight=args.merit_weight,
                                    merit_weight_update=None if args.merit_weight_update == 'fixed'
                                    else args.merit_weight_update,
