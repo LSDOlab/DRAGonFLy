@@ -186,6 +186,177 @@ class SnapshotMatrix:
                             "{}); rank remains {}.".format(self.qr_rank_tol, self.rank))
         return new_direction_found
 
+    def process_and_append_batch(self, X_local, par_vecs, layout_vec, tags=None, companions_local=None,
+                                 overwrite=False):
+        """
+        Incorporate several snapshots at once: the columns of X_local (this rank's rows, in the layout of
+        `layout_vec`), with parameter vectors `par_vecs` and kinds `tags` (default None: states), and
+        optionally the companions' columns `companions_local` (this rank's rows of L x_j). Returns one bool
+        per snapshot, as process_and_append_to_snapshot_lists would, in order.
+
+        The result is that of appending them one at a time -- the same directions are accepted (each
+        snapshot's relative weighted residual against the earlier ones, qr_rank_tol) and the same
+        bookkeeping -- up to round-off, except that with max_rank the basis is truncated once at the end
+        instead of after every snapshot (keeping the leading directions of all of them). But Q and the
+        companion P are rotated into the new singular basis once, instead of once per snapshot: one
+        O(n (r + b)^2) update instead of b of them (the one-at-a-time cost grows with the square of the
+        rank), and the projection reads Q twice for the whole batch instead of twice per snapshot.
+
+        Memory: the residuals and then the new directions live in one (n_local, b) array -- X_local itself
+        with `overwrite` (a float64 array; its contents are then undefined), else a copy -- besides one
+        column at a time; with companions, likewise one (n_companion_local, b) array. Duplicate parameters
+        (among the earlier snapshots of a tag or within the batch) take the one-at-a-time path after the
+        batch. Collective.
+        """
+        comm = self.comm
+        if not (overwrite and isinstance(X_local, np.ndarray) and X_local.dtype == np.float64):
+            X_local = np.array(X_local, dtype=np.float64)
+            overwrite = True
+        n = X_local.shape[1]
+        tags = [None] * n if tags is None else list(tags)
+        has_companion = companions_local is not None
+        if self._has_companion is None:
+            self._has_companion = has_companion
+        elif self._has_companion != has_companion:
+            raise ValueError("either every snapshot carries a companion or none does")
+        if self.n_dofs is not None and self.Q is None:
+            assert layout_vec.getSize() == self.n_dofs, (
+                "snapshot size {} does not match n_dofs {}".format(layout_vec.getSize(), self.n_dofs))
+        pars = [np.asarray(p, dtype=np.float64).ravel() for p in par_vecs]
+        batch, later = [], []
+        for j in range(n):
+            dup = self._is_duplicate_parameter(pars[j], tags[j]) or any(
+                tags[i] == tags[j] and np.linalg.norm(pars[j] - pars[i]) <= 1e-10 for i in batch)
+            (later if dup else batch).append(j)
+        added = [False] * n
+        t0 = perf_counter()
+        # the duplicates' columns, before the batch overwrites them
+        later_cols = {j: X_local[:, j].copy() for j in later}
+
+        if batch:
+            work, Wwork = layout_vec.duplicate(), layout_vec.duplicate()
+
+            def W_cols(M):
+                if self.W is None:
+                    return M
+                out = np.empty_like(M)
+                for c in range(M.shape[1]):
+                    work.setArray(M[:, c])
+                    self.W.mult(work, Wwork)
+                    out[:, c] = Wwork.getArray(readonly=True)
+                return out
+
+            def gdot(A, B):
+                return comm.allreduce(A.T @ B, op=MPI.SUM)
+
+            b = len(batch)
+            # the batch's columns first, in place (a no-op without duplicates)
+            for i, j in enumerate(batch):
+                if i != j:
+                    X_local[:, i] = X_local[:, j]
+            E = X_local[:, :b]
+            x_norms = np.sqrt(np.maximum(comm.allreduce(np.einsum('ij,ij->j', E, W_cols(E)), op=MPI.SUM), 0.0))
+            # against the current basis: block CGS2 (Q read twice for all columns), updated a column at a time
+            r_old = 0 if self.Q is None else self.Q.getSize()[1]
+            C_old = np.zeros((r_old, b))
+            if r_old:
+                Q_local = self.Q.getDenseArray()
+                for _ in range(2 if self.reorthogonalize else 1):
+                    C = gdot(Q_local, W_cols(E))
+                    for j in range(b):
+                        E[:, j] -= Q_local @ C[:, j]
+                    C_old += C
+            # among themselves, in order, with the one-at-a-time rank test. New direction m is stored in
+            # column m <= j of E, whose residual has been used by then
+            C_new = np.zeros((b, b))        # row i: coefficients on new direction i
+            creator = []                    # the batch column that made each new direction
+            for j in range(b):
+                e = E[:, j].copy()
+                m = len(creator)
+                if m:
+                    D = E[:, :m]
+                    for _ in range(2 if self.reorthogonalize else 1):
+                        c = gdot(D, W_cols(e[:, None])[:, 0])
+                        e -= D @ c
+                        C_new[:m, j] += c
+                rho = float(np.sqrt(max(comm.allreduce(float(e @ W_cols(e[:, None])[:, 0]), op=MPI.SUM), 0.0)))
+                if rho > self.qr_rank_tol * x_norms[j]:
+                    E[:, m] = e / rho
+                    C_new[m, j] = rho
+                    creator.append(j)
+                    added[batch[j]] = True
+                del e
+            work.destroy()
+            Wwork.destroy()
+            m = len(creator)
+            D = E[:, :m]                    # the new directions, W-orthonormal
+            # the companions of the new directions: the same column operations
+            G = None
+            if has_companion:
+                F = np.array(np.asarray(companions_local, dtype=np.float64)[:, batch], copy=True)
+                if self.P is not None and r_old:
+                    F -= self.P.getDenseArray() @ C_old
+                G = np.empty((F.shape[0], m))
+                for i, j in enumerate(creator):
+                    G[:, i] = (F[:, j] - G[:, :i] @ C_new[:i, j]) / C_new[i, j]
+                del F
+
+            R_old = petsc_small_mat_to_numpy(self.R)
+            n_old = R_old.shape[1]
+            R_new = np.zeros((r_old + m, n_old + b))
+            R_new[:r_old, :n_old] = R_old
+            R_new[:r_old, n_old:] = C_old
+            R_new[r_old:, n_old:] = C_new[:m]
+            if R_new.shape[0] > 0:
+                U_R, Sigma, VT = sp_la.svd(R_new, full_matrices=False)
+            else:
+                PETSc.Sys.Print("WARNING: the snapshots have weighted norms below tolerance {}; basis remains "
+                                "empty.".format(self.qr_rank_tol))
+                U_R, Sigma, VT = np.zeros((0, 0)), np.zeros((0,)), np.zeros((0, R_new.shape[1]))
+            if self.Q is not None or m:
+                k = Sigma.shape[0] if self.max_rank is None else min(Sigma.shape[0], self.max_rank)
+                Q_new = self._rotated_Q(D if m else None, U_R, k)
+                if has_companion:
+                    P_new = self._rotated(self.P, G if m else None, U_R, k)
+                    if self.P is not None and self.P is not P_new:
+                        self.P.destroy()
+                    self.P = P_new
+                Sigma, VT = Sigma[:k], VT[:k, :]
+                R_new = Sigma[:, None] * VT
+            else:
+                Q_new = None
+            if self.Q is not None and self.Q is not Q_new:
+                self.Q.destroy()
+            for obj in (self.R, self.Sigma, self.VT):
+                if obj is not None:
+                    obj.destroy()
+            self.Q = Q_new
+            self.R = petsc_small_mat_from_numpy(R_new)
+            self.Sigma = petsc_small_vec_from_numpy(Sigma)
+            self.VT = petsc_small_mat_from_numpy(VT)
+            self.rank = 0 if self.Q is None else self.Q.getSize()[1]
+            self.n_snapshots = self.R.getSize()[1]
+            self.snapshot_list_parameters += [deepcopy(par_vecs[j]) for j in batch]
+            self.snapshot_list_tags += [tags[j] for j in batch]
+            assert len(self.snapshot_list_parameters) == self.n_snapshots
+            PETSc.Sys.Print("Snapshot batch append: {} snapshots, {} new directions, rank {}, {:.3f} s".format(
+                b, m, self.rank, perf_counter() - t0))
+
+        if later:
+            vec = layout_vec.duplicate()
+            comp = None
+            for j in later:
+                vec.setArray(later_cols[j])
+                if has_companion:
+                    comp = PETSc.Vec().createMPI((companions_local.shape[0], PETSc.DECIDE), comm=comm)
+                    comp.setArray(np.asarray(companions_local)[:, j])
+                added[j] = self.process_and_append_to_snapshot_lists(vec, par_vecs[j], tag=tags[j],
+                                                                     companion=comp)
+                if comp is not None:
+                    comp.destroy()
+            vec.destroy()
+        return added
+
     def _project_onto_Q(self, x_k, Wx):
         """
         W-orthogonal projection of x_k onto Q: (r, e_local, rho) with r =
@@ -242,19 +413,21 @@ class SnapshotMatrix:
 
     def _rotated(self, mat, e_local, U_R, k):
         """
-        mat' = [mat e] U_R[:, :k] = mat U_R[:r, :k] (+ e U_R[r, :k] with a new direction e,
-        this rank's slice), without forming [mat e]: a block of rows at a time, written
-        straight into mat', or over mat itself when its width does not change (k = r, e.g.
-        at max_rank). The peak is then mat and mat' (one copy of mat in place) instead of
-        mat, [mat e], the product and mat'. Used for Q and for the companion P, which see
-        the same column operations. Collective.
+        mat' = [mat e] U_R[:, :k] = mat U_R[:r, :k] (+ e U_R[r:, :k] with new directions e,
+        this rank's slice: one column, or several as an (n_local, m) array), without forming
+        [mat e]: a block of rows at a time, written straight into mat', or over mat itself
+        when its width does not change (k = r, e.g. at max_rank). The peak is then mat and
+        mat' (one copy of mat in place) instead of mat, [mat e], the product and mat'. Used
+        for Q and for the companion P, which see the same column operations. Collective.
         """
         comm = self.comm
         r = 0 if mat is None else mat.getSize()[1]
         mat_local = None if mat is None else mat.getDenseArray()
+        if e_local is not None and e_local.ndim == 1:
+            e_local = e_local[:, None]
         n_local = mat_local.shape[0] if mat_local is not None else e_local.shape[0]
         top = U_R[:r, :k]
-        e_row = None if e_local is None else U_R[r, :k]
+        e_row = None if e_local is None else U_R[r:r + e_local.shape[1], :k]
         if mat is not None and k == r:
             mat_new, out = mat, mat_local
         else:
@@ -267,7 +440,7 @@ class SnapshotMatrix:
             rows = slice(start, min(start + block, n_local))
             part = mat_local[rows] @ top if r > 0 else np.zeros((rows.stop - rows.start, k))
             if e_row is not None:
-                part += e_local[rows, None] * e_row[None, :]
+                part += e_local[rows] @ e_row
             out[rows] = part
         mat_new.assemble()
         return mat_new

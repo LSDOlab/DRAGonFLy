@@ -175,6 +175,119 @@ def transfer_pitch_moment(M_ref, point_ref, x_new, z_new, L, D, alpha, cos, sin)
 MESH_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "meshes")
 
 
+def wing_shape():
+    """The optimization's shape parameterization: the FFD block and the WingShape layer (planform, section
+    thickness and camber modes, twist). Returns (shape, wing). examples/wing_warp_benchmark.py uses it too."""
+    # FFD block: (chord, span, vertical). Three spanwise sections (root, mid-span, tip) are the
+    # stations of the section variables; the chordwise basis is a quartic Bezier (5 control points),
+    # which holds the thickness and camber modes below exactly.
+    ffd_bspline_deg = [4, 2, 1]
+    ffd_shape = [5, 5, 2]
+    ffd_block_corner_list = [[(-0.1, -1e-8, 0.32), (5.1, -1e-8, -0.3)], [(7.4, 14.1, 0.32), (9.1, 14.1, -0.3)]]
+
+    # The shape design variables and their bounds (see shape_design.WingShape).
+    # The baseline planform is measured from the mesh: quarter-chord sweep
+    # 25.3 deg, AR 8.615, span 28 (semi-span 14), root chord 5.0, taper ratio
+    # 0.3. Planform variables are absolute values starting at the baseline
+    # (their bounds must bracket it); leave one out to keep it fixed. AR, span
+    # and root chord are tied by s = AR * c_r * (1 + taper) / 4: with span, AR
+    # and taper as variables the root chord follows (the derived one; see
+    # WingShape's `derived`). A taper change is exact at the three FFD
+    # sections and blended between them (chord error < 1% for taper 0.2-0.5).
+    #
+    # Section variables are deltas from the baseline, with `modes` chordwise
+    # values at each of the ffd_shape[1] = 5 spanwise sections (root first,
+    # all modes of a section together: 5 x 4 thickness and 5 x 3 camber
+    # values). With xi the local chord fraction and B_m the Bernstein
+    # polynomials of degree modes - 1:
+    #   thickness: relative change of t/c, sum_m tau_m B_m(xi) (0.1 in every
+    #              mode: 10% thicker everywhere)
+    #   camber:    change of camber over local chord, sum_m kappa_m 4 xi (1 - xi)
+    #              B_m(xi) (leading and trailing edge fixed; kappa in every mode:
+    #              a parabolic camber line of maximum kappa)
+    #   twist:     change of the section incidence [rad], one value per section,
+    #              positive nose-up, about the quarter-chord line (the sweep
+    #              reference). The root is pinned at 0: alpha already sets the
+    #              wing's incidence there, so the outboard sections twist relative
+    #              to the root, within +-3 deg.
+    # Bounds may also be per-section arrays, e.g. to pin the root:
+    # {'bounds': (np.array([0., -0.1, -0.1, -0.1, -0.1]), np.array([0., 0.1, 0.1, 0.1, 0.1])), 'modes': 4}.
+    n_sections = ffd_shape[1]
+    twist_bound = np.radians(np.r_[0., np.full(n_sections - 1, 3.)])
+    wing = WingShape(
+        planform={'sweep': np.radians((20., 30.)),     # quarter-chord sweep [rad]
+                  'aspect_ratio': (7.5, 12.),
+                  'span': (22., 34.),                  # full span; the model is the half wing
+                  'taper_ratio': (0.2, 0.4)},
+        sections={'thickness': {'bounds': 0.1, 'modes': 4},
+                  'camber': {'bounds': 0.1, 'modes': 3},
+                  'twist': {'bounds': (-twist_bound, twist_bound)}},
+        sweep_chord_fraction=0.25,
+        # the STW's trapezoid ends at y = 14; the wall's largest y (the default)
+        # would include the rounded tip cap and shift AR and taper slightly
+        semi_span=14.0)
+    # Raw control-point motions can be added on top as a second layer, e.g.
+    # ControlPointMotions({2: spanwise_linear_bounds(base_bound=0.1, scale_at_root=1.0,
+    #                                                scale_at_ref=1.0, y_ref=14.1)})
+    shape = FFDShapeParameterization(ffd_shape, ffd_bspline_deg, ffd_block_corner_list,
+                                     layers=[wing])
+    return shape, wing
+
+
+def add_mesh_warp_arguments(parser):
+    """The mesh-warp options (full or reduced-order IDW warp). examples/wing_warp_benchmark.py uses them too."""
+    parser.add_argument("--mesh-warp", choices=["full", "rom"], default="rom",
+                        help="the mesh warp of the subproblems' ROM evaluations: the reduced-order IDW warp "
+                             "(default; the full-order evaluations, i.e. the start and the trial points, keep the "
+                             "full IDW warp), or the full IDW warp for every evaluation "
+                             "(DG_windtunnel_model(mesh_warp_rom=True), "
+                             "core/meshwarping_rom.py, module docstring)")
+    parser.add_argument("--warp-err-tol", type=float, default=5e-4,
+                        help="kd-tree pruning tolerance of the IDW warp (IDWarp_jax err_tol; default 5e-4), for the "
+                             "full warps (and the reduced warp's snapshots)")
+    parser.add_argument("--warp-weight-cache", choices=["on", "off"], default="on",
+                        help="keep the IDW interaction weights, which do not depend on the design, with the warper's "
+                             "route cache (idwarp_jax weight_cache='host'; needs its weight-cache version): the full "
+                             "warps, forward and reverse, then skip computing them (default on; about twice the route "
+                             "cache's memory, ~0.16 GiB per rank on 8 ranks at err_tol 5e-4)")
+    parser.add_argument("--warp-rom-min-jacobian-ratio", type=float, default=0.1,
+                        help="reduced warp acceptance: smallest corner det J / det J0 (default 0.1)")
+    parser.add_argument("--warp-rom-min-scaled-jacobian", type=float, default=0.5,
+                        help="reduced warp acceptance: smallest corner scaled Jacobian over its baseline value "
+                             "(default 0.5)")
+    parser.add_argument("--warp-rom-tol", type=float, default=None,
+                        help="reduced warp: optional limit on its indicator, an estimate of the deviation from the "
+                             "full warp over the local node spacing (default: none; it is loose by ~1e4 on L3)")
+    parser.add_argument("--warp-rom-basis", choices=["global", "local_weighted"], default="global",
+                        help="reduced warp: the POD basis of the rotation part (default global)")
+    parser.add_argument("--warp-rom-rb-size", type=int, default=None,
+                        help="reduced warp: rotation basis width (default: every direction for global, 20 for "
+                             "local_weighted)")
+    parser.add_argument("--warp-rom-seed-random", type=int, default=10,
+                        help="reduced warp: Latin-hypercube seed designs on top of the +-bound ones (default 10)")
+    parser.add_argument("--warp-rom-seed-one-sided", action="store_true",
+                        help="reduced warp: seed each variable at its upper bound only (half the seed warps)")
+
+
+def make_mesh_warp_kwargs(args):
+    """DG_windtunnel_model's mesh-warp keyword arguments from add_mesh_warp_arguments' options."""
+    # The reduced-order mesh warp (module docstring): seeded on the first warp, rotation basis global
+    # unless asked otherwise
+    if args.mesh_warp == "rom":
+        warp_rb_size = args.warp_rom_rb_size
+        if warp_rb_size is None and args.warp_rom_basis == "local_weighted":
+            warp_rb_size = 20
+        mesh_warp_kwargs = dict(mesh_warp_rom=True, mesh_warp_rom_options=dict(
+            tol=args.warp_rom_tol, min_jacobian_ratio=args.warp_rom_min_jacobian_ratio,
+            min_scaled_jacobian_ratio=args.warp_rom_min_scaled_jacobian, basis_mode=args.warp_rom_basis, rb_size=warp_rb_size,
+            seed_random=args.warp_rom_seed_random, seed_one_sided=args.warp_rom_seed_one_sided))
+    else:
+        mesh_warp_kwargs = dict(mesh_warp_rom=False)
+    mesh_warp_kwargs["mesh_warp_err_tol"] = args.warp_err_tol
+    mesh_warp_kwargs["mesh_warp_weight_cache"] = args.warp_weight_cache == "on"
+    return mesh_warp_kwargs
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="RANS wing fuel-burn minimization with TR-RB on the frozen POD ROM")
     parser.add_argument("--basis", choices=["local_weighted", "global"], default="local_weighted",
@@ -263,20 +376,7 @@ if __name__ == '__main__':
     parser.add_argument("--write-every-iteration", action="store_true",
                         help="write the DataStore (Result_dicts/TRRB_<suffix>.npy) after every trust-region "
                              "iteration, replacing the previous one, instead of only at the end")
-    parser.add_argument("--mesh-warp", choices=["full", "rom"], default="rom",
-                        help="the mesh warp of the subproblems' ROM evaluations: the reduced-order IDW warp "
-                             "(default; the full-order evaluations, i.e. the start and the trial points, keep the "
-                             "full IDW warp), or the full IDW warp for every evaluation "
-                             "(DG_windtunnel_model(mesh_warp_rom=True), "
-                             "core/meshwarping_rom.py, module docstring)")
-    parser.add_argument("--warp-err-tol", type=float, default=5e-4,
-                        help="kd-tree pruning tolerance of the IDW warp (IDWarp_jax err_tol; default 5e-4), for the "
-                             "full warps (and the reduced warp's snapshots)")
-    parser.add_argument("--warp-weight-cache", choices=["on", "off"], default="on",
-                        help="keep the IDW interaction weights, which do not depend on the design, with the warper's "
-                             "route cache (idwarp_jax weight_cache='host'; needs its weight-cache version): the full "
-                             "warps, forward and reverse, then skip computing them (default on; about twice the route "
-                             "cache's memory, ~0.16 GiB per rank on 8 ranks at err_tol 5e-4)")
+    add_mesh_warp_arguments(parser)
     parser.add_argument("--ptc-warm-cfl-max", type=float, default=1e4,
                         help="largest initial CFL of a warm-started full-order PTC solve, which then grows as in any "
                              "other solve (model.ptc_warm_start_cfl_max; default 1e4; <= 0: no cap). A converged solve ends at CFL 1e8-1e10, where a pseudo step "
@@ -290,23 +390,6 @@ if __name__ == '__main__':
     parser.add_argument("--fom-restart-max-steps", type=int, default=400,
                         help="PTC step budget of the retry (default 400, a cold solve's budget; the first solve's "
                              "own budget may be lower, e.g. --trial-max-steps)")
-    parser.add_argument("--warp-rom-min-jacobian-ratio", type=float, default=0.1,
-                        help="reduced warp acceptance: smallest corner det J / det J0 (default 0.1)")
-    parser.add_argument("--warp-rom-min-scaled-jacobian", type=float, default=0.5,
-                        help="reduced warp acceptance: smallest corner scaled Jacobian over its baseline value "
-                             "(default 0.5)")
-    parser.add_argument("--warp-rom-tol", type=float, default=None,
-                        help="reduced warp: optional limit on its indicator, an estimate of the deviation from the "
-                             "full warp over the local node spacing (default: none; it is loose by ~1e4 on L3)")
-    parser.add_argument("--warp-rom-basis", choices=["global", "local_weighted"], default="global",
-                        help="reduced warp: the POD basis of the rotation part (default global)")
-    parser.add_argument("--warp-rom-rb-size", type=int, default=None,
-                        help="reduced warp: rotation basis width (default: every direction for global, 20 for "
-                             "local_weighted)")
-    parser.add_argument("--warp-rom-seed-random", type=int, default=10,
-                        help="reduced warp: Latin-hypercube seed designs on top of the +-bound ones (default 10)")
-    parser.add_argument("--warp-rom-seed-one-sided", action="store_true",
-                        help="reduced warp: seed each variable at its upper bound only (half the seed warps)")
     args = parser.parse_args()
 
     # The Simple Transonic Wing's L3 grid: 12 structured blocks in CGNS, read with PyVista and merged
@@ -369,59 +452,7 @@ if __name__ == '__main__':
     attack_lower = np.radians(1.)
     attack_upper = np.radians(5.)
 
-    # FFD block: (chord, span, vertical). Three spanwise sections (root, mid-span, tip) are the
-    # stations of the section variables; the chordwise basis is a quartic Bezier (5 control points),
-    # which holds the thickness and camber modes below exactly.
-    ffd_bspline_deg = [4, 2, 1]
-    ffd_shape = [5, 5, 2]
-    ffd_block_corner_list = [[(-0.1, -1e-8, 0.32), (5.1, -1e-8, -0.3)], [(7.4, 14.1, 0.32), (9.1, 14.1, -0.3)]]
-
-    # The shape design variables and their bounds (see shape_design.WingShape).
-    # The baseline planform is measured from the mesh: quarter-chord sweep
-    # 25.3 deg, AR 8.615, span 28 (semi-span 14), root chord 5.0, taper ratio
-    # 0.3. Planform variables are absolute values starting at the baseline
-    # (their bounds must bracket it); leave one out to keep it fixed. AR, span
-    # and root chord are tied by s = AR * c_r * (1 + taper) / 4: with span, AR
-    # and taper as variables the root chord follows (the derived one; see
-    # WingShape's `derived`). A taper change is exact at the three FFD
-    # sections and blended between them (chord error < 1% for taper 0.2-0.5).
-    #
-    # Section variables are deltas from the baseline, with `modes` chordwise
-    # values at each of the ffd_shape[1] = 5 spanwise sections (root first,
-    # all modes of a section together: 5 x 4 thickness and 5 x 3 camber
-    # values). With xi the local chord fraction and B_m the Bernstein
-    # polynomials of degree modes - 1:
-    #   thickness: relative change of t/c, sum_m tau_m B_m(xi) (0.1 in every
-    #              mode: 10% thicker everywhere)
-    #   camber:    change of camber over local chord, sum_m kappa_m 4 xi (1 - xi)
-    #              B_m(xi) (leading and trailing edge fixed; kappa in every mode:
-    #              a parabolic camber line of maximum kappa)
-    #   twist:     change of the section incidence [rad], one value per section,
-    #              positive nose-up, about the quarter-chord line (the sweep
-    #              reference). The root is pinned at 0: alpha already sets the
-    #              wing's incidence there, so the outboard sections twist relative
-    #              to the root, within +-3 deg.
-    # Bounds may also be per-section arrays, e.g. to pin the root:
-    # {'bounds': (np.array([0., -0.1, -0.1, -0.1, -0.1]), np.array([0., 0.1, 0.1, 0.1, 0.1])), 'modes': 4}.
-    n_sections = ffd_shape[1]
-    twist_bound = np.radians(np.r_[0., np.full(n_sections - 1, 3.)])
-    wing = WingShape(
-        planform={'sweep': np.radians((20., 30.)),     # quarter-chord sweep [rad]
-                  'aspect_ratio': (7.5, 12.),
-                  'span': (22., 34.),                  # full span; the model is the half wing
-                  'taper_ratio': (0.2, 0.4)},
-        sections={'thickness': {'bounds': 0.1, 'modes': 4},
-                  'camber': {'bounds': 0.1, 'modes': 3},
-                  'twist': {'bounds': (-twist_bound, twist_bound)}},
-        sweep_chord_fraction=0.25,
-        # the STW's trapezoid ends at y = 14; the wall's largest y (the default)
-        # would include the rounded tip cap and shift AR and taper slightly
-        semi_span=14.0)
-    # Raw control-point motions can be added on top as a second layer, e.g.
-    # ControlPointMotions({2: spanwise_linear_bounds(base_bound=0.1, scale_at_root=1.0,
-    #                                                scale_at_ref=1.0, y_ref=14.1)})
-    shape = FFDShapeParameterization(ffd_shape, ffd_bspline_deg, ffd_block_corner_list,
-                                     layers=[wing])
+    shape, wing = wing_shape()
 
     recorder = csdl.Recorder(inline=False)
     recorder.start()
@@ -434,7 +465,7 @@ if __name__ == '__main__':
     # weights.
     weighting = dict(distance_weighting='total_derivative', cubic_cutoff=0.8) \
         if args.basis == 'local_weighted' else {}
-    rom = ReducedOrderModel(rb_size=args.rb_size, basis_mode=args.basis, max_rank=60, eta_threshold=0.0,
+    rom = ReducedOrderModel(rb_size=args.rb_size, basis_mode=args.basis, max_rank=80, eta_threshold=0.0,
                             min_snapshots=1, test_space='frozen', **weighting)
 
     # The MDEIM driving the ROM's Newton loop; its basis follows the ROM's (local_weighted about the center).
@@ -443,20 +474,7 @@ if __name__ == '__main__':
         methods=("mdeim",), drive="mdeim", mdeim_n_modes=args.mdeim_modes, mdeim_max_rank=args.mdeim_max_rank,
         mdeim_max_snapshots_per_solve=args.mdeim_snapshots_per_solve) if args.hyper_reduction == "mdeim" else None
 
-    # The reduced-order mesh warp (module docstring): seeded on the first warp, rotation basis global
-    # unless asked otherwise
-    if args.mesh_warp == "rom":
-        warp_rb_size = args.warp_rom_rb_size
-        if warp_rb_size is None and args.warp_rom_basis == "local_weighted":
-            warp_rb_size = 20
-        mesh_warp_kwargs = dict(mesh_warp_rom=True, mesh_warp_rom_options=dict(
-            tol=args.warp_rom_tol, min_jacobian_ratio=args.warp_rom_min_jacobian_ratio,
-            min_scaled_jacobian_ratio=args.warp_rom_min_scaled_jacobian, basis_mode=args.warp_rom_basis, rb_size=warp_rb_size,
-            seed_random=args.warp_rom_seed_random, seed_one_sided=args.warp_rom_seed_one_sided))
-    else:
-        mesh_warp_kwargs = dict(mesh_warp_rom=False)
-    mesh_warp_kwargs["mesh_warp_err_tol"] = args.warp_err_tol
-    mesh_warp_kwargs["mesh_warp_weight_cache"] = args.warp_weight_cache == "on"
+    mesh_warp_kwargs = make_mesh_warp_kwargs(args)
     PETSc.Sys.Print("Mesh warp: {}, err_tol {:.0e}".format(
         "full IDW warp" if args.mesh_warp == "full" else
         "full IDW warp for the full-order evaluations, reduced-order for the ROM's, options {}".format(

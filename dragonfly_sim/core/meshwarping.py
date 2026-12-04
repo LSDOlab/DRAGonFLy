@@ -721,14 +721,20 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         if rom.m is None:
             rom.add_displacement_snapshot(z, v_full, p)
             return interior_3d
+        rom.add_rotation_snapshot(z, v_full - self._displacement_response(Xs, z, p), p)
+        return interior_3d
+
+    def _displacement_response(self, Xs, z, p):
+        """A_u u of the features z (n_interior, dim): from the displacement snapshots when u is in their span,
+        else from a rotation-free warp of Xs, which then becomes one."""
+        rom = self.rom
         v_u, du = rom.displacement_part(z, p)
         if rom.u.n_snapshots == 0 or du > self.rom_u_tol:
             with _PROF.phase("mesh:warp"):
                 v_u = self._interior_rows(self._warp_u(Xs, _NO_PITCH) - self._Xv0)
             rom.add_displacement_snapshot(z, v_u, p)
             self.rom_stats["u_warps"] += 1
-        rom.add_rotation_snapshot(z, v_full - v_u, p)
-        return interior_3d
+        return v_u
 
     def seed_rom(self, wall_displacements, parameter_vectors):
         """Full warps of the given wall displacements, added as ROM snapshots.
@@ -743,9 +749,19 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         surfaces = [self._surface_rows(self._project(np.asarray(disp, dtype=np.float64)))
                     for disp in wall_displacements]
         full = self._batched(self._warp, self._warp_many_fn, surfaces)
-        for Xs, interior_3d, p in zip(surfaces, full, parameter_vectors):
-            self._add_rom_snapshot(Xs, self._features(Xs), p, interior_3d=interior_3d)
-            self.rom_stats["seed_warps"] += 1
+        if self.rom.m is None:
+            for Xs, interior_3d, p in zip(surfaces, full, parameter_vectors):
+                self._add_rom_snapshot(Xs, self._features(Xs), p, interior_3d=interior_3d)
+                self.rom_stats["seed_warps"] += 1
+        else:
+            # every rotation snapshot in one batch append (one rotation of the basis instead of one per design)
+            def rotation_snapshots():
+                for Xs, interior_3d, p in zip(surfaces, full, parameter_vectors):
+                    z = self._features(Xs)
+                    v_full = self._interior_rows(interior_3d)
+                    self.rom_stats["seed_warps"] += 1
+                    yield z, v_full - self._displacement_response(Xs, z, p), p
+            self.rom.add_rotation_snapshots(rotation_snapshots())
         self._rom_seeded = True
         dt = perf_counter() - t0
         self.rom_stats["t_seed"] += dt
@@ -794,19 +810,22 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         # the package pins symmetry rows to y = 0, so a design's features carry
         # u_y = -Xs0_y there (zero on an exact symmetry plane): its own snapshot
         r0 = responses[0]
-        rom.add_displacement_snapshot(self._features(self._Xs0), self._interior_rows(r0), p,
-                                      tag=('field', 'offset'))
-        for k, (phi, probe, rk) in enumerate(zip(fields, probes, responses[1:])):
-            r = (rk - r0)[:self._n_interior]
-            for d, col in enumerate(self._cols):
-                wall = np.zeros((self.M_global, self.dimensions))
-                wall[:, d] = probe[:, 1] if col == 1 else phi
-                z = np.zeros((n_rows, 12))
-                z[:, :3] = self._expand(wall)
-                v = np.zeros((self._n_interior, self.dimensions))
-                v[:, d] = r[:, 1] if col == 1 else r[:, 0]
-                rom.add_displacement_snapshot(z.reshape(-1), v, p, tag=('field', k, d))
-            self.rom_stats["u_warps"] += 1
+
+        # every displacement snapshot in one batch append (one rotation of the basis instead of one per snapshot)
+        def displacement_snapshots():
+            yield self._features(self._Xs0), self._interior_rows(r0), p, ('field', 'offset')
+            for k, (phi, probe, rk) in enumerate(zip(fields, probes, responses[1:])):
+                r = (rk - r0)[:self._n_interior]
+                for d, col in enumerate(self._cols):
+                    wall = np.zeros((self.M_global, self.dimensions))
+                    wall[:, d] = probe[:, 1] if col == 1 else phi
+                    z = np.zeros((n_rows, 12))
+                    z[:, :3] = self._expand(wall)
+                    v = np.zeros((self._n_interior, self.dimensions))
+                    v[:, d] = r[:, 1] if col == 1 else r[:, 0]
+                    yield z.reshape(-1), v, p, ('field', k, d)
+                self.rom_stats["u_warps"] += 1
+        rom.add_displacement_snapshots(displacement_snapshots())
         self.rom_stats["u_warps"] += 1
         dt = perf_counter() - t0
         self.rom_stats["t_seed"] += dt

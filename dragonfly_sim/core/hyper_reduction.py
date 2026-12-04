@@ -333,6 +333,24 @@ class DEIM:
             return False
         return self.snapshot_matrix.process_and_append_to_snapshot_lists(vec, np.asarray(key, dtype=float))
 
+    def add_snapshot_batch(self, X_local, keys, layout_vec):
+        """add_snapshot for every column of X_local (this rank's rows in the layout of `layout_vec`; a float64
+        array, overwritten -- column-major keeps each column contiguous) under the keys `keys`, as one batch
+        append (SnapshotMatrix.process_and_append_batch: the stored basis is projected on and rotated once,
+        not once per snapshot). Returns the number that added a direction. Collective."""
+        sq = self.comm.allreduce(np.einsum('ij,ij->j', X_local, X_local), op=MPI.SUM)
+        norms = np.sqrt(np.abs(sq))
+        keep = [j for j in range(X_local.shape[1])
+                if np.isfinite(sq[j]) and norms[j] > 0.0
+                and (self.min_snapshot_norm is None or norms[j] >= self.min_snapshot_norm)]
+        if not keep:
+            return 0
+        if len(keep) < X_local.shape[1]:
+            X_local = np.asfortranarray(X_local[:, keep])
+        added = self.snapshot_matrix.process_and_append_batch(
+            X_local, [np.asarray(keys[j], dtype=float) for j in keep], layout_vec, overwrite=True)
+        return int(sum(added))
+
     def build_basis(self, settings, layout_vec=None):
         """The basis of the next solve, built like the ROM's (`settings`,
         ReducedOrderModel.basis_settings). Returns its width. Collective."""
@@ -937,11 +955,22 @@ class HyperReductionComparison:
         counts = {}
         for name, hr in self.models.items():
             offered = added = 0
-            for slot, payload in self._buffers[name]:
-                if name == 'mdeim':
-                    offered += 1
-                    added += bool(hr.add_values(payload, np.append(pv, float(slot))))
-                    continue
+            buf = self._buffers[name]
+            if name == 'mdeim' and buf:
+                # the solve's snapshots in one batch append (the stored basis rotated once, not per snapshot),
+                # moved into one column-major array a snapshot at a time, each buffer released once copied
+                offered = len(buf)
+                X = np.empty((buf[0][1].shape[0], offered), order='F')
+                keys = []
+                for i in range(offered):
+                    slot, payload = buf[i]
+                    X[:, i] = payload
+                    keys.append(np.append(pv, float(slot)))
+                    buf[i] = payload = None
+                added = hr.add_snapshot_batch(X, keys, hr.template_vec)
+                del X
+                buf = []
+            for slot, payload in buf:
                 vec = PETSc.Vec().createMPI((payload.shape[0], PETSc.DECIDE), comm=self.comm)
                 for j in range(payload.shape[1]):
                     set_petsc_vec_array(vec, payload[:, j])

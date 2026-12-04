@@ -333,6 +333,37 @@ class _FeatureBlock:
         self.basis_key = None
         return added
 
+    def add_many(self, items):
+        """add() for several snapshots at once, (z_rows, v_local, p, tag) from the iterable `items`
+        (consumed one at a time, so each z_rows can be dropped once sliced): one batch append, whose basis
+        is rotated once instead of per snapshot (SnapshotMatrix.process_and_append_batch). Returns the number
+        of new basis directions. Collective."""
+        cols, comps, pars, tags = [], [], [], []
+        for z_rows, v_local, p, tag in items:
+            cols.append(np.ascontiguousarray(z_rows[self.rows, self.cols]).ravel())
+            comps.append(np.asarray(v_local, dtype=np.float64).ravel())
+            pars.append(np.asarray(p, dtype=np.float64).ravel().copy())
+            tags.append(tag)
+        if not cols:
+            return 0
+        X = np.stack(cols, axis=1)
+        del cols
+        # a zero snapshot has the response zero: skipped, as in add
+        local_max = np.abs(X).max(axis=0) if X.shape[0] else np.zeros(X.shape[1])
+        global_max = np.empty_like(local_max)
+        self.comm.Allreduce(local_max, global_max, op=MPI.MAX)
+        keep = np.flatnonzero(global_max > 0.0)
+        if keep.size == 0:
+            return 0
+        V = np.stack([comps[j] for j in keep], axis=1)
+        del comps
+        added = self.pod.snapshot_matrix.process_and_append_batch(
+            X[:, keep], [pars[j] for j in keep], self.vec, tags=[tags[j] for j in keep], companions_local=V,
+            overwrite=True)
+        self.n_added += int(keep.size)
+        self.basis_key = None
+        return int(sum(added))
+
     def ensure_basis(self, p, rb_size, basis_kwargs):
         if self.n_snapshots == 0:
             return              # project/reverse treat an empty block as a zero map
@@ -441,6 +472,30 @@ class WarpROM:
     def add_rotation_snapshot(self, z, v_m, p):
         """v_m = full warp - A_u u, the rotation part of the warp of z. Collective."""
         return self.m.add(self._rows(z), v_m, p)
+
+    def set_rotation_basis(self, basis_mode, rb_size=None):
+        """Build the rotation basis from the stored rotation snapshots another way: ``basis_mode`` 'global'
+        or 'local_weighted', ``rb_size`` its width (None: every direction). The snapshots are kept; the next
+        forward or reverse rebuilds the basis (examples/wing_warp_benchmark.py compares the options on one
+        snapshot set)."""
+        if self.m is None:
+            raise ValueError("set_rotation_basis: this reduced warp has no rotation part")
+        if basis_mode not in ('global', 'local_weighted'):
+            raise ValueError("basis_mode must be 'global' or 'local_weighted', got {!r}".format(basis_mode))
+        if (basis_mode, rb_size) != (self.basis_mode, self.rb_size):
+            self.m.pod.basis_mode = self.basis_mode = basis_mode
+            self.rb_size = rb_size
+            self.m.basis_key = None
+
+    def add_displacement_snapshots(self, items):
+        """add_displacement_snapshot for each (z, v_u, p, tag) of the iterable, as one batch append (the
+        basis is rotated once). Returns the number of new directions. Collective."""
+        return self.u.add_many((self._rows(z), v, p, tag) for z, v, p, tag in items)
+
+    def add_rotation_snapshots(self, items):
+        """add_rotation_snapshot for each (z, v_m, p) of the iterable, as one batch append. Returns the number
+        of new directions. Collective."""
+        return self.m.add_many((self._rows(z), v, p, None) for z, v, p in items)
 
     def forward(self, z, p):
         """(v_local (n_interior, dim), eta): the reduced interior motions of the
