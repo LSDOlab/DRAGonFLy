@@ -26,6 +26,12 @@ Errors per design and variant, with e = reduced - full node motions over all mes
     abs_err_wall  ||e|| over the wall nodes (the reduced warp writes the wall rows directly: zero up to round-off)
 The squared sums behind them (err2_*, ref2_*) are stored too, so other ratios can be formed afterwards.
 
+IDW pruning tolerance: --warp-err-tol (default 5e-4, wing_opt_rans_pod's) sets the kd-tree pruning tolerance of every
+full warp here -- the training warps (SpMM included) and the reference warp of each test design -- so the errors
+above are against the full warp at that same tolerance. Each tolerance gets its own default --out-dir
+(wing_warp_benchmark_warptol<tol>), so a sweep is one run per value:
+    for tol in 1e-3 5e-4 1e-4; do mpirun -n 8 python wing_warp_benchmark.py --warp-err-tol $tol; done
+
 Reduced wall times: the global basis does not depend on the design, so it is built before the timer (once, as in
 the optimization; its build time is in training.json).
 
@@ -114,7 +120,9 @@ def main():
                         "the bound designs (default 0 40 80; replaces --warp-rom-seed-random)")
     p.add_argument("--near-wall-distance", type=float, default=0.5,
                    help="the near-wall region of rel_err_near: nodes within this distance [m] of the wing surface")
-    p.add_argument("--out-dir", default="wing_warp_benchmark")
+    p.add_argument("--out-dir", default=None,
+                   help="output directory (default wing_warp_benchmark_warptol<--warp-err-tol>, e.g. "
+                        "wing_warp_benchmark_warptol5e-04)")
     p.add_argument("--resume", action="store_true", help="skip the designs already in <out-dir>/points.jsonl")
     add_mesh_warp_arguments(p)
     args = p.parse_args()
@@ -122,6 +130,8 @@ def main():
     if args.warp_rom_basis != "global" or args.warp_rom_rb_size is not None:
         p.error("the benchmark uses the global rotation basis of every snapshot direction: leave --warp-rom-basis "
                 "and --warp-rom-rb-size at their defaults")
+    if args.out_dir is None:
+        args.out_dir = "wing_warp_benchmark_warptol{:.0e}".format(args.warp_err_tol)
     t_start = perf_counter()
     if COMM.rank == 0:
         os.makedirs(args.out_dir, exist_ok=True)
@@ -184,10 +194,11 @@ def main():
             stored = np.load(samples_path) if os.path.exists(samples_path) else None
             old = json.load(open(config_path)) if os.path.exists(config_path) else {}
             ok = (stored is not None and stored.shape == samples.shape and np.array_equal(stored, samples)
-                  and old.get("variants") == variant_names)
+                  and old.get("variants") == variant_names and old.get("err_tol") == mw.err_tol)
         if not COMM.bcast(ok, root=0):
-            raise RuntimeError("--resume: {} holds no run with these designs and variants (other --n-samples, "
-                               "--lhs-seed or --seed-random-list)".format(args.out_dir))
+            raise RuntimeError("--resume: {} holds no run with these designs, variants and "
+                               "err_tol (other --n-samples, --lhs-seed, --seed-random-list or --warp-err-tol)"
+                               .format(args.out_dir))
         if COMM.rank == 0 and os.path.exists(points_path):
             with open(points_path) as f:
                 done = {json.loads(line)["i"] for line in f if line.strip()}
