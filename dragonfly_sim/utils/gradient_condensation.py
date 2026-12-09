@@ -122,6 +122,44 @@ class TransposedCondensedOperator:
         return M
 
 
+class CondensedOperator:
+    """
+    Python-Mat context of the condensed Jacobian itself without forming it,
+    the forward (tangent) counterpart of TransposedCondensedOperator:
+
+        A x = (A_UU + A_UG B) x = P x + A_UG (B x),    P = A_UU
+
+    with B = M_G^-1 dG/dU (any Mat with mult, e.g. the structured
+    GreenGaussStateOperator). Neither A nor the product A_UG B is ever
+    assembled. It owns P (also the preconditioning matrix), A_UG and B
+    (released through `release_B`, a callable) and frees them in destroy().
+    """
+
+    def __init__(self, P, A_UG, B, release_B):
+        self.P, self.A_UG, self.B, self._release_B = P, A_UG, B, release_B
+        self._w = A_UG.createVecRight()
+
+    def mult(self, mat, x, y):
+        self.B.mult(x, self._w)
+        self.A_UG.mult(self._w, y)
+        self.P.multAdd(x, y, y)
+
+    def destroy(self, mat=None):
+        # called by PETSc when the python Mat is destroyed
+        if self.P is None:
+            return
+        self._release_B(self.B)
+        for obj in (self._w, self.A_UG, self.P):
+            obj.destroy()
+        self.P = self.A_UG = self.B = None
+
+    def create_mat(self, comm):
+        M = PETSc.Mat().createPython(self.P.getSizes(), comm=comm)
+        M.setPythonContext(self)
+        M.setUp()
+        return M
+
+
 class CondensedGradientProblem(NonlinearProblem_mod):
     """
     NonlinearProblem_mod for R_U(U, G(U)).

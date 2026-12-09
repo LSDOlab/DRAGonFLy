@@ -66,6 +66,35 @@ def ksp_norm_type_name(norm_type):
     return _KSP_NORM_TYPE_NAMES.get(int(norm_type), "NORM({})".format(norm_type))
 
 
+_HPDDM_AVAILABLE = None
+
+
+def hpddm_available():
+    """
+    Whether this PETSc build has KSPHPDDM, the KSP type whose block Krylov
+    methods (bgmres, bgcrodr, ...) solve all columns of KSPMatSolve together.
+
+    It exists only when PETSc was configured with --download-hpddm, which
+    conda-forge's PETSc is not. petsc4py lists the type name (KSP.Type.HPDDM)
+    either way, so the name alone proves nothing: the build must report the
+    package, and a KSP must accept the type. Checked once per process; every
+    rank loads the same library, so every rank gets the same answer.
+    """
+    global _HPDDM_AVAILABLE
+    if _HPDDM_AVAILABLE is None:
+        available = bool(PETSc.Sys.hasExternalPackage("hpddm"))
+        if available:
+            ksp = PETSc.KSP().create(PETSc.COMM_SELF)
+            try:
+                ksp.setType(PETSc.KSP.Type.HPDDM)
+            except PETSc.Error:
+                available = False
+            finally:
+                ksp.destroy()
+        _HPDDM_AVAILABLE = available
+    return _HPDDM_AVAILABLE
+
+
 def ksp_pc_side_name(pc_side):
     """Human-readable name for a PETSc preconditioner side (LEFT/RIGHT/SYMMETRIC)."""
     return _enum_name_map(PETSc.PC.Side).get(

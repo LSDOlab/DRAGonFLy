@@ -1,21 +1,83 @@
 """
-Drag minimization of the Simple Transonic Wing with the SA-neg RANS model: the
-RANS counterpart of wing_opt_euler.py, with the same planform (sweep, aspect
-ratio, span, taper) and section (thickness and camber modes at three spanwise
-stations) design variables plus the angle of attack, at M 0.75.
+Fuel-burn minimization of the Simple Transonic Wing with the SA-neg RANS model, with its total derivatives from
+forward-mode (direct) sensitivities solved by block GMRES, and a benchmark of that approach: wall time and memory of
+the block tangent solves and of their block-low-rank (BLR) LU preconditioner.
 
-The flow model is CompressibleRANSModel (p = 0, Green-Gauss gradients
-condensed out of Newton, MUSCL, pseudo-transient continuation from the free
-stream), passed to DG_windtunnel_model as model_class; the drag includes the
-wall friction. The lift and the pitching moment may not fall below, and the
-root bending moment may not exceed, their values on the undeformed wing. The wing wall is
-adiabatic no-slip, the y = 0 symmetry plane slip. The L3 grid is wall-resolved (first cell ~9e-6, root chord 5); the
-wall-merged XDMF variant coarsens exactly those layers, so it is not meant
-for RANS.
+The optimization problem is the one of wing_opt_rans.py on the hyperreduction_test branch -- the same design
+variables and bounds, objective, constraints, scalers, flow model, mesh and mesh warp (err_tol 5e-4); keep the two in
+step: the FFD block, WingShape, the fuel-burn inputs and the constraints are copies. Planform (sweep, aspect ratio,
+span, taper) and section (thickness and camber modes and twist at the FFD's spanwise stations) design variables plus
+the angle of attack, at cruise at 10,400 m (rho 0.3926 kg/m^3, T 220.55 K, p 24857 Pa) and M 0.77:
 
-    OMP_NUM_THREADS=1 mpirun -n 8 python wing_opt_rans.py
+  * objective: the fuel burn from STW_fuelburn (STW_opt.py): the wing mass (Raymer's transport wing-weight equation,
+    from the take-off mass, area, aspect ratio, root t/c, taper and quarter-chord sweep) coupled to the take-off mass
+    through the Breguet cruise and climb segments, which use the CFD lift and drag (plus a fixed fuselage drag);
+  * the lift equals the mid-cruise weight g sqrt(M_cruise_start M_landing);
+  * the wing loading (take-off gross mass over wing area) is at most 650 kg/m^2;
+  * 85% of the wing volume between the spars (15% and 65% chord) plus an auxiliary 2.763 m^3 holds the fuel burn plus
+    the reserve fuel (804 kg/m^3);
+  * the pitching moment about the mean aerodynamic chord's quarter chord (which moves with the planform) may not fall
+    below, and the root bending moment may not exceed, their values on the undeformed wing.
+
+The flow model is CompressibleRANSModel (p = 0, Green-Gauss gradients condensed out of Newton, MUSCL, pseudo-transient
+continuation from the free stream); the drag includes the wall friction; the wing wall is adiabatic no-slip, the
+y = 0 symmetry plane slip. Not carried over from the hyperreduction_test branch, whose DRAGonFLy has them and this
+one does not: the IDW weight cache, the capped CFL of warm-started PTC solves and the restart of a failed one
+(fom_restart), and the phase profiling -- solver settings, not part of the problem.
+
+Derivatives (--derivative-mode forward, the default): DG_windtunnel_model(derivative_mode='forward') computes the
+sensitivities S = du/dq of the flow state to all n_q = 44 shape parameters and alpha once per design -- n_q tangent
+solves dR/du S = -dR/dq on one operator and preconditioner -- and answers the reverse requests of every output (fuel
+burn, the five constraints) from S. The tangent solves (see DG_windtunnel_model._tangent_solve):
+
+  * block GMRES (PETSc KSPHPDDM bgmres, KSPMatSolve) on all right-hand sides together, or in blocks of
+    --block-max-columns; needs a PETSc built with HPDDM: install_hpddm_env.sh in the repository root. The script
+    stops if it is missing, instead of silently solving one column at a time (--columns does that on purpose);
+  * preconditioner (--tangent-pc): 'blr' (default) the MUMPS block-low-rank LU of the full second-order Jacobian,
+    eps --blr-eps (1e-4: the best of the OAT15A study, reports/forward_derivatives); 'lu' the exact MUMPS LU; 'compact'
+    ASM/ILU(2) of the first-order A_UU, the adjoint's default (many more iterations);
+  * warm start: each design starts from the previous design's sensitivities;
+  * residual check: after the solve, every column's true residual ||b_j - dR/du s_j|| is computed and has to be at
+    most --true-residual-factor x linear_residual_accept_limit (10 x 1e-8). A block whose columns fail it (block
+    GMRES's deflation can report convergence for a column whose true residual is 1e-4 relative) is repeated column
+    by column with the same factored preconditioner, and a column that still fails stops the run with an error --
+    the optimizer never gets derivatives from an unconverged solve.
+
+--derivative-mode reverse runs the reference adjoint (DGMRES(200) on ASM/ILU(2), as on the hyperreduction_test
+branch, or with --adjoint-pc blr/lu the same MUMPS preconditioner as the tangent solves) for comparison.
+
+Benchmark output. Per design the log has the tangent solve lines (fwd_ ...), and at the end a table and a JSON file
+(--out-dir, rank 0) with, per evaluation: the flow solve (compute_optimization_functions) and derivative
+(compute_optimization_derivatives) wall times; the right-hand-side time (IDWarp JVPs and dR/dx), preconditioner
+setup (assembly of the full operator excluded) and Krylov solve times; block iterations; every column's true
+residual; the MUMPS factor entries full-rank and with BLR (INFOG(29), INFOG(35)), MUMPS memory in total and on the
+busiest process (INFOG(22), INFOG(21)); the summed resident size of the ranks before and after the preconditioner
+setup and at the end, and the peak resident size (total and busiest rank). The DataStore (with
+forward_sensitivity_stats) is saved as SLSQP_<suffix>.npy as before. Run it under examples/memory_guard.py to log the
+memory of the whole process group over time.
+
+Modes:
+  * optimization (default): SLSQP, --maxiter, --ftol, as on the hyperreduction_test branch;
+  * --benchmark-designs N: evaluate the functions and derivatives at N designs without the optimizer -- the initial
+    design (cold) and N - 1 perturbed ones (warm-started; each design variable moved by --perturbation of its bound
+    range, alternating in sign, then clipped) -- and save them (designs_<suffix>.npz) for --compare-to: the
+    relative difference of the derivatives to those of another run (e.g. forward vs reverse mode) per design.
+
+    OMP_NUM_THREADS=1 mpirun -n 32 python wing_opt_rans.py --benchmark-designs 4
+    OMP_NUM_THREADS=1 mpirun -n 32 python wing_opt_rans.py --benchmark-designs 4 --derivative-mode reverse \
+        --compare-to <out-dir>/designs_<forward run's suffix>.npz
+    OMP_NUM_THREADS=1 mpirun -n 32 python wing_opt_rans.py --maxiter 150      # the optimization
+
+Memory (L3, 181,152 cells, 1.09M unknowns): on the hyperreduction_test branch one assembly of the condensed dR/dU
+took more than 33 GB on 4 ranks. The BLR factors of the full operator add to that (OAT15A 2D: ~2.5 GB of MUMPS
+memory at 317k unknowns, growing faster than linearly; in 3D faster still), and the block Krylov basis holds
+n_q x (--block-restart + 1) vectors of 1.09M entries (45 x 41 x 8.7 MB = 16 GB at restart 40, over all ranks; fewer
+with --block-max-columns). Plan on a large-memory node.
 """
+import argparse
+import json
 import os
+import time
 
 import numpy as np
 from mpi4py import MPI
@@ -28,30 +90,254 @@ from modopt import COBYLA, SLSQP, PySLSQP
 
 from dragonfly_sim.utils.mesh_manager_utils import wing_inner_bdry_function
 from dragonfly_sim.utils.mesh_io_utils import load_dolfinx_mesh
+from dragonfly_sim.utils.solver_utils import hpddm_available
 from dragonfly_sim.core.windtunnel_model import DG_windtunnel_model
 from dragonfly_sim.core.RANS_model import CompressibleRANSModel
 from dragonfly_sim.core.postprocessor import DG_postprocessor
 
 from dragonfly_sim.utils.ffd_dv_utils import spanwise_linear_bounds
 from dragonfly_sim.core.shape_design import (FFDShapeParameterization, WingShape,
-                                             ControlPointMotions)
+                                             ControlPointMotions, _section_mode_profiles)
+
+from STW_opt import STW_fuelburn
+
+
+def mac_quarter_chord(semi_span, taper_ratio, sweep, tan, baseline):
+    """x, y, z of the quarter chord of the mean aerodynamic chord of the
+    trapezoidal half wing (quarter-chord sweep, root quarter chord at
+    baseline['x_ref_root']). z is on the chord plane of the baseline fit, at
+    the same fraction of the semi-span (span changes stretch y, not z). Works on
+    numbers (tan = np.tan) and csdl variables (tan = csdl.tan)."""
+    y_mac = semi_span / 3. * (1. + 2. * taper_ratio) / (1. + taper_ratio)
+    x_mac = baseline['x_ref_root'] + y_mac * tan(sweep)
+    z_slope, z_root = baseline['z_chord_plane']
+    z_mac = z_root + z_slope * baseline['semi_span'] * y_mac / semi_span
+    return x_mac, y_mac, z_mac
+
+
+def transfer_pitch_moment(M_ref, point_ref, x_new, z_new, L, D, alpha, cos, sin):
+    """The moment about the y direction through (x_new, ., z_new) of a wall
+    force whose moment about point_ref is M_ref: M = M_ref + dx F_z - dz F_x,
+    with the force from the lift (direction (-sin a, 0, cos a)) and the drag
+    (direction (cos a, 0, sin a))."""
+    F_x = D * cos(alpha) - L * sin(alpha)
+    F_z = D * sin(alpha) + L * cos(alpha)
+    return M_ref + (x_new - point_ref[0]) * F_z - (z_new - point_ref[2]) * F_x
 
 
 # Meshes are read from the repository's meshes/ directory
 MESH_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "meshes")
 
 
+
+def tangent_preconditioner(kind, blr_eps, ordering, extra):
+    """(preconditioner operator, PETSc options) of a tangent / adjoint preconditioner kind: 'compact' (ASM/ILU of
+    A_UU, the model's default), 'lu' (MUMPS LU of the full second-order Jacobian) or 'blr' (its block-low-rank LU,
+    accuracy blr_eps). ordering: 'metis' (sequential analysis, ICNTL(7) = 5, as in the OAT15A study) or 'parmetis'
+    (parallel analysis, ICNTL(28) = 2, ICNTL(29) = 2: the graph is not gathered on one rank). extra: further
+    options (KEY=VALUE strings), applied last."""
+    options = {}
+    if kind == "compact":
+        operator = "compact"
+    else:
+        operator = "full"
+        options = {"pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}
+        if ordering == "metis":
+            options["mat_mumps_icntl_7"] = 5
+        else:
+            options.update(mat_mumps_icntl_28=2, mat_mumps_icntl_29=2)
+        if kind == "blr":
+            # BLR factorization and BLR forward/backward solves
+            options.update(mat_mumps_icntl_35=2, mat_mumps_cntl_7=blr_eps)
+    for kv in extra or []:
+        key, _, value = kv.partition("=")
+        options[key.lstrip("-")] = value
+    return operator, options
+
+
+def use_fd_warp_derivative():
+    """Replace the IDWarp forward derivative (idwarp-jax's deform_jvp, which runs op by op and whose compilation
+    needed several GiB per rank on a 63k-cell 2D grid) by a central difference of the compiled forward warp: two
+    warps per shape column, accurate to about 1e-10 relative (step 1e-6 of the largest wall motion of the column; the
+    warp is smooth). For when the JVP does not fit in memory."""
+    from dragonfly_sim.core import meshwarping as mw
+
+    def jacvec_forward(self, bdry_motions, d_bdry_motions):
+        bdry = np.asarray(bdry_motions, dtype=np.float64)
+        d = np.asarray(d_bdry_motions, dtype=np.float64)
+        scale = float(np.abs(d).max())
+        if scale == 0.0:
+            return self._assemble_motions(self._project(d), np.zeros_like(self._Xv0))
+        h = 1e-6 / scale
+        Xp = self._warp(self._Xs0 + self._expand(self._project(bdry + h * d)), mw._NO_PITCH)
+        Xm = self._warp(self._Xs0 + self._expand(self._project(bdry - h * d)), mw._NO_PITCH)
+        return self._assemble_motions(self._project(d), (np.asarray(Xp) - np.asarray(Xm)) / (2.0 * h))
+
+    mw.IDWarp_jax.prepare_forward = lambda self: None
+    mw.IDWarp_jax.jacvec_forward = jacvec_forward
+
+
+def memory_gib(comm):
+    """(summed resident size of the ranks, summed peak resident size, largest peak resident size of one rank)
+    [GiB], from /proc/self/status. Collective."""
+    rss = hwm = 0.0
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith("VmRSS:"):
+                rss = int(line.split()[1]) / 1048576.0
+            elif line.startswith("VmHWM:"):
+                hwm = int(line.split()[1]) / 1048576.0
+    return comm.allreduce(rss, op=MPI.SUM), comm.allreduce(hwm, op=MPI.SUM), comm.allreduce(hwm, op=MPI.MAX)
+
+
+class EvaluationLog:
+    """Wall time and memory of every function and derivative evaluation of the simulator -- the calls the optimizer
+    makes -- with the forward-sensitivity record of the tangent solves each derivative evaluation ran
+    (data_store.forward_sensitivity_stats, on rank 0) and the number of adjoint solves (reverse mode)."""
+
+    def __init__(self, sim, flow_model, comm):
+        self.sim, self.flow_model, self.comm = sim, flow_model, comm
+        self.records = []
+        for name in ("compute_optimization_functions", "compute_optimization_derivatives"):
+            setattr(sim, name, self._timed(name, getattr(sim, name)))
+
+    def _timed(self, name, method):
+        def call(*args, **kwargs):
+            store = self.flow_model.data_store
+            n_fwd = len(store.forward_sensitivity_stats)
+            n_adj = len(store.adjoint_solves)
+            t0 = time.perf_counter()
+            result = method(*args, **kwargs)
+            walltime = time.perf_counter() - t0
+            rss, peak_sum, peak_max = memory_gib(self.comm)
+            record = dict(call=name.replace("compute_optimization_", ""), index=len(self.records),
+                          walltime=walltime, rss_gib=rss, peak_rss_gib_sum=peak_sum, peak_rss_gib_max_rank=peak_max)
+            if self.comm.rank == 0:
+                record["tangent"] = store.forward_sensitivity_stats[n_fwd:]
+                record["adjoint_solves"] = len(store.adjoint_solves) - n_adj
+            self.records.append(record)
+            PETSc.Sys.Print("[benchmark] {} {}: {:.2f} s, resident {:.2f} GiB (peak {:.2f} GiB, busiest rank "
+                            "{:.2f} GiB)".format(record["call"], record["index"], walltime, rss, peak_sum, peak_max))
+            return result
+        return call
+
+    def summary(self):
+        """A table of the derivative evaluations (rank 0)."""
+        head = ("{:>4s} {:>9s} {:>9s} {:>8s} {:>8s} {:>8s} {:>11s} {:>9s} {:>9s} {:>7s} {:>9s} {:>9s} {:>9s}"
+                .format("eval", "funcs [s]", "derivs[s]", "rhs [s]", "pc [s]", "solve[s]", "block its",
+                        "max rel r", "MUMPS MB", "BLR %", "MB/proc", "peak GiB", "rank GiB"))
+        lines = [head]
+        last_functions = None
+        for r in self.records:
+            if r["call"] == "functions":
+                last_functions = r["walltime"]
+                continue
+            for t in (r.get("tangent") or [{}]):
+                mumps = t.get("mumps") or {}
+                its = t.get("block_iterations") or []
+                rel = t.get("relative_true_residuals") or [float("nan")]
+                lines.append("{:>4d} {:>9.1f} {:>9.1f} {:>8.1f} {:>8.1f} {:>8.1f} {:>11s} {:>9.1e} {:>9.0f} {:>7.1f} "
+                             "{:>9.0f} {:>9.1f} {:>9.1f}".format(
+                                 r["index"], last_functions or float("nan"), r["walltime"],
+                                 t.get("rhs_time", float("nan")), t.get("setup_time", float("nan")),
+                                 t.get("solve_time", float("nan")),
+                                 "/".join(map(str, its)) + ("+cols" if t.get("fallback_columns") else "")
+                                 if its else str(sum(t.get("iterations", [])) or "-"),
+                                 max(rel), mumps.get("mb_total", float("nan")),
+                                 100.0 * mumps["entries_blr"] / mumps["entries_full_rank"] if mumps else float("nan"),
+                                 mumps.get("mb_max_process", float("nan")), r["peak_rss_gib_sum"],
+                                 r["peak_rss_gib_max_rank"]))
+        return "\n".join(lines)
+
+
+def benchmark_designs(sim, n_designs, perturbation):
+    """The design vectors of the benchmark: the initial design, then designs with every variable moved by
+    perturbation x its bound range (variables without finite bounds stay), in a pattern that changes from design to
+    design, clipped to the bounds."""
+    (scaler, lower, upper, x0, *_), _, _ = sim.get_optimization_metadata()
+    x0, lower, upper = (np.asarray(v, dtype=np.float64).ravel() for v in (x0, lower, upper))
+    span = np.where(np.isfinite(upper - lower), upper - lower, 0.0)
+    idx = np.arange(x0.size)
+    designs = [x0.copy()]
+    for k in range(1, n_designs):
+        x = x0 + perturbation * span * np.cos(1.3 * k * idx + 0.7 * k)
+        designs.append(np.clip(x, lower, upper))
+    return designs
+
+
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--mesh", default=os.path.join(MESH_DIR, "wing_vol_L3.cgns"),
+                        help="the volume mesh (default: meshes/wing_vol_L3.cgns of the repository)")
+    parser.add_argument("--warp-err-tol", type=float, default=5e-4,
+                        help="kd-tree pruning tolerance of the IDW warp (IDWarp_jax err_tol; default 5e-4, as on the "
+                             "hyperreduction_test branch)")
+    parser.add_argument("--maxiter", type=int, default=150, help="SLSQP iterations (default 150)")
+    parser.add_argument("--ftol", type=float, default=1e-6, help="SLSQP ftol (default 1e-6)")
+    # derivatives
+    parser.add_argument("--derivative-mode", choices=["forward", "reverse"], default="forward",
+                        help="forward: stored sensitivities from block tangent solves (default); reverse: adjoint")
+    parser.add_argument("--tangent-pc", choices=["blr", "lu", "compact"], default="blr",
+                        help="tangent-solve preconditioner: MUMPS BLR LU (default) or exact LU of the full Jacobian, "
+                             "or ASM/ILU(2) of the compact A_UU")
+    parser.add_argument("--blr-eps", type=float, default=1e-4, help="BLR accuracy (MUMPS CNTL(7); default 1e-4)")
+    parser.add_argument("--mumps-ordering", choices=["metis", "parmetis"], default="metis",
+                        help="MUMPS analysis: sequential METIS (default) or parallel ParMETIS")
+    parser.add_argument("--tangent-ksp-option", action="append", default=[], metavar="KEY=VALUE",
+                        help="further PETSc option of the tangent solver (no prefix), e.g. mat_mumps_icntl_14=60; "
+                             "repeatable")
+    parser.add_argument("--columns", action="store_true",
+                        help="solve the tangent right-hand sides one at a time instead of with block GMRES")
+    parser.add_argument("--block-restart", type=int, default=40,
+                        help="block GMRES restart length in block iterations (default 40); the block basis holds "
+                             "(columns per block) x (restart + 1) vectors")
+    parser.add_argument("--block-max-columns", type=int, default=None,
+                        help="right-hand sides per block solve (default: all 45 in one block)")
+    parser.add_argument("--block-orthogonalization", choices=["mgs", "cgs"], default="mgs",
+                        help="HPDDM block orthogonalization (default mgs, as in the OAT15A study)")
+    parser.add_argument("--true-residual-factor", type=float, default=10.0,
+                        help="accept a column whose true residual norm is at most this factor x "
+                             "linear_residual_accept_limit (default 10)")
+    parser.add_argument("--no-warm-start", action="store_true",
+                        help="start every design's tangent solves from zero instead of the previous sensitivities")
+    parser.add_argument("--warp-derivative", choices=["jvp", "fd"], default="jvp",
+                        help="mesh-warp derivative of the shape right-hand sides: idwarp-jax's JVP (default) or "
+                             "central differences of the warp (less memory)")
+    parser.add_argument("--adjoint-pc", choices=["dgmres", "blr", "lu"], default="dgmres",
+                        help="reverse mode: DGMRES(200) on ASM/ILU(2) of A_UU (default, the hyperreduction_test "
+                             "setup) or FGMRES with the MUMPS (BLR) LU of the full Jacobian")
+    # benchmark
+    parser.add_argument("--benchmark-designs", type=int, default=0,
+                        help="evaluate this many designs (initial + perturbed) instead of optimizing")
+    parser.add_argument("--perturbation", type=float, default=0.05,
+                        help="benchmark design perturbation as a fraction of each variable's bound range")
+    parser.add_argument("--compare-to", default=None,
+                        help="designs_*.npz of another --benchmark-designs run: compare the derivatives")
+    parser.add_argument("--out-dir", default="wing_opt_rans_benchmark", help="benchmark JSON / npz directory")
+    args = parser.parse_args()
+    comm = MPI.COMM_WORLD
+
+    if args.derivative_mode == "forward" and not args.columns and not hpddm_available():
+        raise SystemExit("this PETSc has no HPDDM, so the tangent solves would run one column at a time: activate an "
+                         "environment built by install_hpddm_env.sh, or pass --columns")
+    if args.warp_derivative == "fd":
+        use_fd_warp_derivative()
+    tag = "{}_{}{}_np{}_{}".format(
+        args.derivative_mode,
+        args.tangent_pc if args.derivative_mode == "forward" else args.adjoint_pc,
+        "{:.0e}".format(args.blr_eps) if "blr" in (args.tangent_pc, args.adjoint_pc) else "",
+        comm.size, time.strftime("%Y%m%d-%H%M%S"))
+    tag = comm.bcast(tag, root=0)
+    PETSc.Sys.Print("wing_opt_rans: {}; {}".format(tag, " ".join(
+        "{}={}".format(k, v) for k, v in sorted(vars(args).items()))))
+
     # The Simple Transonic Wing's L3 grid: 12 structured blocks in CGNS, read with PyVista and merged
     # into one hexahedral dolfinx mesh in memory (181,152 cells). The boundary conditions in the file
     # are not used; the wall is found geometrically. wing_vol_L2.cgns and wing_vol_L1.cgns are the
-    # finer levels. wing_vol_L3_xdmf_wallmerged.xdmf is the L3 mesh with its first wall layers merged
-    # (fewer cells, aspect ratio max ~415 instead of ~113k); load it with mesh_name="Grid".
-    mesh_from_file, mesh_info = load_dolfinx_mesh(os.path.join(MESH_DIR, "wing_vol_L3.cgns"),
-                                                  MPI.COMM_WORLD, tdim=3)
-    PETSc.Sys.Print("wing_vol_L3.cgns: {n_cells} cells, {n_points} nodes from {n_blocks} blocks"
-                    .format(**mesh_info))
-
+    # finer levels.
+    mesh_from_file, mesh_info = load_dolfinx_mesh(args.mesh, comm, tdim=3)
+    PETSc.Sys.Print("{}: {n_cells} cells, {n_points} nodes from {n_blocks} blocks"
+                    .format(os.path.basename(args.mesh), **mesh_info))
 
     # NOTE: In the simple transonic wing mesh: - x: LE-TE wing line, flow in positive x-direction
     #                                          - y: spanwise coordinate, wing tip in positive y-direction 
@@ -61,23 +347,34 @@ if __name__ == '__main__':
     poly_o = 0
     gamma = 1.4
 
-    # Inlet flow conditions
+    # Flight condition: cruise at 10,400 m. The mesh is in metres (root chord
+    # 5 m, semi-span 14 m, wing area 91 m^2).
+    rho_dim = 0.3926     # [kg/m^3]
+    T_dim = 220.55       # [K]
+    p_dim = 24857.       # [Pa]
+    M_0 = 0.77
+    a_dim = np.sqrt(gamma * p_dim / rho_dim)      # speed of sound, ~297.7 m/s
+    V_dim = M_0 * a_dim                           # cruise speed, ~229.2 m/s
+    q_inf_dim = 0.5 * rho_dim * V_dim ** 2        # dynamic pressure, ~10.3 kPa
+
+    # The flow solver works in nondimensional units, rho_inf = p_inf = 1 with
+    # lengths in metres: only the Mach number carries the flight condition,
+    # and the solver's force unit is p_dim * (1 m)^2.
     rho_0 = 1.0
-    M_0 = 0.75
     p_0 = 1.0
-    attack = np.radians(2)
+    attack = np.radians(2.6)  # this initial angle of attack should make the initial design approximately feasible
 
     # Reynolds number. The RANS model's Re is per unit length of the mesh
-    # (mu_inf = rho_inf U_inf / Re), and the mesh is in the wing's own units
-    # (root chord 5), so it is set from the Reynolds number on the baseline
-    # mean aerodynamic chord. It stays fixed per unit length when the planform
-    # changes, i.e. the physical scale of the wing is what is held, not Re_mac.
-    # Re_mac is a chosen value, not one from a reference case; set it to the
-    # flight condition of interest (and check the first-cell y+ for it).
-    Re_mac = 5e6
-    c_root, taper = 5.0, 0.3
-    mac = 2. / 3. * c_root * (1. + taper + taper ** 2) / (1. + taper)    # 3.564
-    Re = Re_mac / mac
+    # (mu_inf = rho_inf U_inf / Re), i.e. per metre: rho V / mu at the flight
+    # condition, with mu from Sutherland's law (~1.443e-5 Pa s at 220.55 K),
+    # so ~6.2e6 per metre (Re_mac ~2.2e7 on the baseline mean aerodynamic chord
+    # of 3.564 m). It stays fixed per unit length when the planform changes:
+    # the physical scale of the wing is what is held. Estimated first-cell y+
+    # on the L3 grid (first cell ~9e-6 m): ~2.
+    mu_dim = 1.458e-6 * T_dim ** 1.5 / (T_dim + 110.4)
+    Re = rho_dim * V_dim / mu_dim
+    PETSc.Sys.Print("Flight condition: M {:.3f}, V {:.3f} m/s, q {:.1f} Pa, Re {:.4e} per metre"
+                    .format(M_0, V_dim, q_inf_dim, Re))
 
     # inflow_angle is derived from alpha inside define_farfield_conditions
     # now, so that alpha is the single source of truth for the freestream
@@ -85,15 +382,17 @@ if __name__ == '__main__':
     # direction has to follow it on every evaluation.
     boundary_dict = {'rho': rho_0, 'M': M_0, 'p': p_0, 'alpha': attack}
 
-    # Angle-of-attack design-variable bounds.
-    attack_lower = np.radians(1.5)
-    attack_upper = np.radians(2.5)
+    # Angle-of-attack design-variable bounds. The lift has to carry the
+    # mid-cruise weight (~52 t, c_L ~0.54 at this q and 91 m^2), more than the
+    # baseline's c_l at 2 deg (~0.43), hence the wide upper bound.
+    attack_lower = np.radians(1.)
+    attack_upper = np.radians(5.)
 
     # FFD block: (chord, span, vertical). Three spanwise sections (root, mid-span, tip) are the
     # stations of the section variables; the chordwise basis is a quartic Bezier (5 control points),
     # which holds the thickness and camber modes below exactly.
     ffd_bspline_deg = [4, 2, 1]
-    ffd_shape = [5, 3, 2]
+    ffd_shape = [5, 5, 2]
     ffd_block_corner_list = [[(-0.1, -1e-8, 0.32), (5.1, -1e-8, -0.3)], [(7.4, 14.1, 0.32), (9.1, 14.1, -0.3)]]
 
     # The shape design variables and their bounds (see shape_design.WingShape).
@@ -107,8 +406,8 @@ if __name__ == '__main__':
     # sections and blended between them (chord error < 1% for taper 0.2-0.5).
     #
     # Section variables are deltas from the baseline, with `modes` chordwise
-    # values at each of the ffd_shape[1] = 3 spanwise sections (root first,
-    # all modes of a section together: 3 x 4 thickness and 3 x 3 camber
+    # values at each of the ffd_shape[1] = 5 spanwise sections (root first,
+    # all modes of a section together: 5 x 4 thickness and 5 x 3 camber
     # values). With xi the local chord fraction and B_m the Bernstein
     # polynomials of degree modes - 1:
     #   thickness: relative change of t/c, sum_m tau_m B_m(xi) (0.1 in every
@@ -116,15 +415,23 @@ if __name__ == '__main__':
     #   camber:    change of camber over local chord, sum_m kappa_m 4 xi (1 - xi)
     #              B_m(xi) (leading and trailing edge fixed; kappa in every mode:
     #              a parabolic camber line of maximum kappa)
+    #   twist:     change of the section incidence [rad], one value per section,
+    #              positive nose-up, about the quarter-chord line (the sweep
+    #              reference). The root is pinned at 0: alpha already sets the
+    #              wing's incidence there, so the outboard sections twist relative
+    #              to the root, within +-3 deg.
     # Bounds may also be per-section arrays, e.g. to pin the root:
-    # {'bounds': (np.array([0., -0.1, -0.1]), np.array([0., 0.1, 0.1])), 'modes': 4}.
+    # {'bounds': (np.array([0., -0.1, -0.1, -0.1, -0.1]), np.array([0., 0.1, 0.1, 0.1, 0.1])), 'modes': 4}.
+    n_sections = ffd_shape[1]
+    twist_bound = np.radians(np.r_[0., np.full(n_sections - 1, 3.)])
     wing = WingShape(
         planform={'sweep': np.radians((20., 30.)),     # quarter-chord sweep [rad]
-                  'aspect_ratio': (7.5, 10.),
-                  'span': (26., 30.),                  # full span; the model is the half wing
+                  'aspect_ratio': (7.5, 12.),
+                  'span': (22., 34.),                  # full span; the model is the half wing
                   'taper_ratio': (0.2, 0.4)},
         sections={'thickness': {'bounds': 0.1, 'modes': 4},
-                  'camber': {'bounds': 0.01, 'modes': 3}},
+                  'camber': {'bounds': 0.1, 'modes': 3},
+                  'twist': {'bounds': (-twist_bound, twist_bound)}},
         sweep_chord_fraction=0.25,
         # the STW's trapezoid ends at y = 14; the wall's largest y (the default)
         # would include the rounded tip cap and shift AR and taper slightly
@@ -141,49 +448,66 @@ if __name__ == '__main__':
     csdl_flow_model = DG_windtunnel_model(mesh_from_file, boundary_dict, shape,
                                           mesh_inner_bdry_function=wing_inner_bdry_function,
                                           poly_order=poly_o, gamma=1.4,
-                                          filename_suffix="wing_opt_rans_L3mesh_p=0_M=0_75",
+                                          filename_suffix="wing_opt_rans_fuelburn_p=0_M=0_77_{}".format(tag),
                                           asm_overlap=1, ilu_levels=2,
                                           model_class=CompressibleRANSModel,
-                                          model_kwargs={'Re': Re})
+                                          model_kwargs={'Re': Re, 'T_inf_dim': T_dim},
+                                          derivative_mode=args.derivative_mode,
+                                          mesh_warp_err_tol=args.warp_err_tol)
+    PETSc.Sys.Print("Mesh warp: full IDW warp, err_tol {:.0e}".format(args.warp_err_tol))
     # Pseudo-transient continuation from the free stream needs many more steps
     # than a plain Newton solve (~60 for a 2D airfoil at M 0.7; more for a
     # transonic wing).
     csdl_flow_model.max_newton_iterations = 400
-    # The residual tolerance stays at its default (1e-9). check_totals'
-    # finite differences need a tightly converged flow, but on this wing the
-    # Euler residual stalls at ~2.6e-10, and a solve that misses its tolerance
-    # returns the sentinel drag (finite differences 0 for every variable).
-    # Check where the RANS residual levels off before tightening it.
-    # Memory (L3, p = 0, 4 ranks, measured 2026-10-07): the PTC solve peaks at
-    # ~22 GB in total, but one assembly of the exact condensed Jacobian dR/dU
-    # -- what the adjoint (check_totals, optimization) solves on -- went past
-    # 33 GB, more than a 46 GB workstation had left. Plan the derivative runs
-    # for a larger machine.
-    # Adjoint linear solves: absolute residual tolerance 1e-9 (the default is 1e-11). The
+    # Linear solves (adjoint and tangent): absolute residual tolerance 1e-9 (the default is 1e-11). The
     # check that rejects a degraded solve (linear_residual_accept_limit) keeps its ten-fold
-    # margin above the tolerance. The transposed Jacobian and preconditioner built for a design
-    # are reused by the adjoint solves of all its outputs (see DG_windtunnel_model).
+    # margin above the tolerance.
     csdl_flow_model.linear_solver_atol = 1e-9
     csdl_flow_model.linear_residual_accept_limit = 1e-8
-    # Adjoint speed-ups, measured in examples/benchmark_adjoint_options.py and benchmark_adjoint_ksp.py
-    # (the derivative evaluation takes 498 s instead of 674 s on 6 ranks, with identical derivatives):
-    # the derived-field Jacobians, the dR/dx operator and the cell-centre matrix are built once per
-    # design, and the adjoint's Krylov method is DGMRES(200) with 30 deflated vectors instead of FGMRES(200).
-    # They are applied after set_up_sim(), below.
-    adjoint_ksp_options = {"ksp_type": "dgmres", "ksp_gmres_restart": 200, "ksp_dgmres_eigen": 30,
-                           "ksp_dgmres_max_eigen": 60, "ksp_pc_side": "right",
-                           "ksp_norm_type": "unpreconditioned"}
-    # Free the solver's matrices after each forward solve and the adjoint's
-    # after each design's adjoints, so the two never coexist (rebuilt when next needed).
+    # Free the solver's matrices after each forward solve and the tangent (adjoint) solver's after each
+    # design's derivatives, so the two never coexist (rebuilt when next needed).
     csdl_flow_model.release_solver_memory = True
     # No per-evaluation mesh_deformation file; the solution files are still written
     csdl_flow_model.write_mesh_deformation = False
     # One solution frame per design (CSDL evaluates each design twice)
     csdl_flow_model.write_once_per_design = True
     csdl_flow_model.set_up_sim()
+    # The derived-field Jacobians, the dR/dx operator and the cell-centre matrix built once per design
+    # (examples/benchmark_adjoint_options.py); the forward mode's right-hand sides use the same dR/dx operator.
     csdl_flow_model.set_adjoint_options(cell_centre_matrix=True, cache_jacobians=True, structured_gradient=True,
                                         cache_jacvec_operators=True)
-    csdl_flow_model.adjoint_ksp_options = adjoint_ksp_options
+
+    if args.derivative_mode == "forward":
+        operator, options = tangent_preconditioner(args.tangent_pc, args.blr_eps, args.mumps_ordering,
+                                                   args.tangent_ksp_option)
+        csdl_flow_model.forward_preconditioner_operator = operator
+        csdl_flow_model.forward_ksp_options = options or None
+        csdl_flow_model.forward_block_krylov = not args.columns
+        csdl_flow_model.forward_block_type = "bgmres"
+        csdl_flow_model.forward_block_restart = args.block_restart
+        csdl_flow_model.forward_block_max_columns = args.block_max_columns
+        csdl_flow_model.forward_block_options = {"ksp_hpddm_orthogonalization": args.block_orthogonalization}
+        csdl_flow_model.forward_block_true_residual_factor = args.true_residual_factor
+        csdl_flow_model.forward_warm_start = not args.no_warm_start
+        PETSc.Sys.Print("Tangent solves: {}, preconditioner of the {} Jacobian, options {}; block restart {}, "
+                        "at most {} columns per block, true residual limit {:.1e}, warm start {}".format(
+                            "columns" if args.columns else "block GMRES (HPDDM bgmres)", operator, options,
+                            args.block_restart, args.block_max_columns or "all",
+                            args.true_residual_factor * csdl_flow_model.linear_residual_accept_limit,
+                            not args.no_warm_start))
+    elif args.adjoint_pc == "dgmres":
+        # DGMRES(200) with 30 deflated vectors instead of FGMRES(200) (examples/benchmark_adjoint_ksp.py)
+        csdl_flow_model.adjoint_ksp_options = {"ksp_type": "dgmres", "ksp_gmres_restart": 200, "ksp_dgmres_eigen": 30,
+                                               "ksp_dgmres_max_eigen": 60, "ksp_pc_side": "right",
+                                               "ksp_norm_type": "unpreconditioned"}
+    else:
+        operator, options = tangent_preconditioner(args.adjoint_pc, args.blr_eps, args.mumps_ordering,
+                                                   args.tangent_ksp_option)
+        csdl_flow_model.adjoint_preconditioner_operator = operator
+        csdl_flow_model.adjoint_ksp_options = options
+        csdl_flow_model.adjoint_warm_start = True
+    if args.derivative_mode == "reverse":
+        PETSc.Sys.Print("Adjoint solves: {}, options {}".format(args.adjoint_pc, csdl_flow_model.adjoint_ksp_options))
 
     # Moments of the wall force (see DG_postprocessor), both constrained below:
     #   root_bending: about the x direction (chordwise axis) through the origin, on the
@@ -191,7 +515,11 @@ if __name__ == '__main__':
     #   pitch:        about the y direction (spanwise axis) through the quarter chord of the
     #                 root section, from the fitted baseline planform (x of the root
     #                 quarter chord, z of the chord plane at the root).
-    # The points are fixed in space, also when a design variable moves the root.
+    # The points are fixed in space. The root quarter chord stays there under every
+    # planform and thickness change (the sections scale about the quarter-chord line and
+    # the root does not translate), but the mean aerodynamic chord's quarter chord moves:
+    # the pitching-moment constraint below is posed about that moving point, by
+    # transferring this root moment with the wall force (transfer_pitch_moment).
     root_quarter_chord = (wing.baseline['x_ref_root'], 0., wing.baseline['z_chord_plane'][1])
     moments = [("root_bending", (0., 0., 0.), (1., 0., 0.)),
                ("pitch", root_quarter_chord, (0., 1., 0.))]
@@ -199,7 +527,7 @@ if __name__ == '__main__':
                     .format(np.round(root_quarter_chord, 6)))
 
     # D includes the wall friction (D_friction is its viscous part)
-    csdl_coeff_model = DG_postprocessor(csdl_flow_model.mesh, csdl_flow_model.sim_model, csdl_flow_model.WALL_TAG, moments=moments, p_inf_dim=101325.)
+    csdl_coeff_model = DG_postprocessor(csdl_flow_model.mesh, csdl_flow_model.sim_model, csdl_flow_model.WALL_TAG, moments=moments, p_inf_dim=p_dim)
 
     # The moments of the undeformed wing at the initial flow conditions, from a forward solve on
     # the undeformed mesh: the limits of the moment constraints below (upper for root bending,
@@ -212,6 +540,16 @@ if __name__ == '__main__':
     baseline_moments = baseline_forces["moments"]
     PETSc.Sys.Print("Baseline moments (nondimensional): " + ", ".join(
         "{} {:.8f}".format(name, m["M"]) for name, m in baseline_moments.items()))
+
+    # The baseline pitching moment about the baseline wing's MAC quarter chord: the lower
+    # limit of the pitching-moment constraint
+    wb = wing.baseline
+    x_mac0, y_mac0, z_mac0 = mac_quarter_chord(wb['semi_span'], wb['taper_ratio'], wb['sweep'], np.tan, wb)
+    M_pitch_mac_baseline = transfer_pitch_moment(baseline_moments["pitch"]["M"], root_quarter_chord,
+                                                 x_mac0, z_mac0, baseline_forces["L"], baseline_forces["D"],
+                                                 attack, np.cos, np.sin)
+    PETSc.Sys.Print("Baseline MAC quarter chord ({:.6f}, {:.6f}, {:.6f}); pitching moment about it {:.8f}"
+                    .format(x_mac0, y_mac0, z_mac0, M_pitch_mac_baseline))
 
     # Shape design variables first (all of them as one flat vector), then alpha
     shape_param_vector = shape.declare_design_variables()
@@ -241,36 +579,114 @@ if __name__ == '__main__':
     L, D = outputs.L, outputs.D
     M_root_bending, M_pitch = outputs.M_root_bending, outputs.M_pitch
 
-    D.add_name('drag')
-    # The objective and the constraints are scaled by their undeformed-wing values, so that SLSQP's
-    # absolute ftol acts as a relative tolerance (SLSQP has no rtol option): the convergence test is
-    # then on the relative drag change and the relative constraint violation.
-    D.set_as_objective(scaler=1./baseline_forces["D"])
+    # Fuel-burn model. Its inputs follow the current design variables: the
+    # planform quantities (full wing area, aspect ratio, taper ratio and
+    # quarter-chord sweep, as Raymer's wing-weight equation wants) from the
+    # wing layer, and a wing t/c from the thickness modes of all FFD spanwise
+    # sections: per section, the baseline t/c (0.121, RAE2822) scaled by the
+    # relative thickness change at the maximum-thickness chord fraction (~0.38),
+    # combined as the 2-norm over the sections divided by sqrt(n_sections) (the
+    # RMS), so that the baseline wing keeps t/c = 0.121 in Raymer's (t/c)^-0.4.
+    # The thickness variable is section-major (root section's modes first).
+    planform = shape.outputs()['wing']
+    S_wings = planform['area']
+    AR = planform['aspect_ratio']
+    taper_ratio = planform['taper_ratio']
+    sweep = planform['sweep']
 
-    # Define lower limit constraint on lift
+    tc_baseline = 0.121
+    n_thickness_modes = wing.section_spec['thickness']['modes']
+    n_thickness_sections = wing.variables['thickness'].size // n_thickness_modes
+    max_thickness_weights = _section_mode_profiles('thickness', n_thickness_modes, np.array([0.38]))[0]
+    section_thickness_modes = csdl.reshape(wing.variables['thickness'],
+                                           (n_thickness_sections, n_thickness_modes))
+    tc_sections = tc_baseline * (1. + csdl.matvec(section_thickness_modes, max_thickness_weights))
+    tc_wing = csdl.norm(tc_sections) / np.sqrt(n_thickness_sections)
+
+    # Dimensional lift and drag [N] of both wings: the solver's force unit is
+    # p_dim * (1 m)^2, and the model is the half wing.
+    L_total = 2. * p_dim * L
+    D_wings = 2. * p_dim * D
+
+    fuelburn_model = STW_fuelburn(q_inf_dim, V_cruise=V_dim)
+    TOGM, LGM, cruise_start_mass, fuel_burn = fuelburn_model.evaluate(
+        S_wings, AR, tc_wing, taper_ratio, sweep, L_total, D_wings)
+    TOGM.add_name('take_off_gross_mass')
+    LGM.add_name('landing_gross_mass')
+    cruise_start_mass.add_name('cruise_start_mass')
+    tc_sections.add_name('tc_sections')
+    tc_wing.add_name('tc_wing')
+
+    # The pitching moment about the current wing's MAC quarter chord
+    x_mac, y_mac, z_mac = mac_quarter_chord(planform['semi_span'], taper_ratio, sweep, csdl.tan,
+                                            wing.baseline)
+    M_pitch_mac = transfer_pitch_moment(M_pitch, root_quarter_chord, x_mac, z_mac, L, D, alpha,
+                                        csdl.cos, csdl.sin)
+    x_mac.add_name('x_mac_quarter_chord')
+
+    # Objective: the fuel burn mass [kg]. It is ~1e4 kg (the baseline value is
+    # not known before the simulator runs), so the scaler brings it to O(1).
+    D.add_name('drag')   # monitored only
+    fuel_burn.add_name('fuel_burn')
+    fuel_burn_scaler = 1e-4
+    fuel_burn.set_as_objective(scaler=fuel_burn_scaler)
+
+    # Lift constraint: the lift of both wings has to equal the mid-cruise
+    # weight g sqrt(M_cruise_start M_landing), the geometric mean of the
+    # cruise segment's start and end weights. As a ratio it is O(1) scaled.
+    # An equality, not a lower bound: the Breguet segments use the CFD L/D,
+    # and with the fixed fuselage drag a lift above the weight raises L/D, so
+    # an inequality let the optimizer fly at a lift coefficient the aircraft
+    # would not trim at (5.4% excess lift in the first 12 h run).
     with csdl.namespace('Constraint 2'):
-        # NOTE: L is always the raw nondimensional pressure-force integral 
-        # (the optimizer never sees a dimensional value, regardless of 
-        # p_inf_dim/L_ref_dim -- those only scale the console printout in 
-        # compute())
-        # Lower bound: the lift of the undeformed wing at these conditions
-        # (M 0.75, alpha 2 deg, Re_mac 5e6), from a converged forward solve
-        # (2026-10-07: 66 PTC steps to |R| 3.6e-10; c_l 0.42571, c_d 0.017270)
-        L_baseline = 7.633754061772796
-        L_constraint = L
+        W_cruise = fuelburn_model.g * csdl.sqrt(cruise_start_mass * LGM)
+        L_constraint = L_total / W_cruise
         L_constraint.add_name('L_limit')
-        L_constraint.set_as_constraint(lower=L_baseline, scaler=1./L_baseline)
+        L_constraint.set_as_constraint(equals=1.0)
 
-    # Moment constraints: the root bending moment may not exceed, and the pitching moment may not
-    # fall below, its value on the undeformed wing. M_<name> are the raw nondimensional moment integrals (like
-    # L), the quantities to constrain; their coefficients are monitoring only.
+    # Wing loading: the take-off gross mass per unit wing area (both wings)
+    # may not exceed 650 kg/m^2 (~634 kg/m^2 for the baseline wing at this
+    # flight condition, from the fuel model alone).
+    wing_loading_limit = 650.
+    with csdl.namespace('Constraint 4'):
+        wing_loading = TOGM / S_wings
+        wing_loading.add_name('wing_loading')
+        wing_loading.set_as_constraint(upper=wing_loading_limit, scaler=1./wing_loading_limit)
+
+    # Fuel volume: the internal volume of both wings between the front and rear spar (15%
+    # and 65% of the local chord), plus an auxiliary volume of 2.763 m^3, has to hold the
+    # fuel burn plus the reserve fuel at a density of 804 kg/m^3. We also assume that only 
+    # 85% of the available volume can be used for fuel storage. The spar-box volume is
+    # the area of the section polygon between the spars (11 chordwise stations) integrated
+    # with the trapezoidal rule over 15 span stations from the root to the end of the
+    # trapezoid (y = 14, the tip cap beyond it is left out); the stations are embedded in
+    # the FFD, so they stay at their chord fractions when the planform changes. On the L3
+    # wall the baseline half-wing volume is 8.849 m^3 (8.851 m^3 with 57 x 41 stations),
+    # i.e. 17.70 m^3 for both wings: with the auxiliary volume 20.46 m^3, against
+    # ~17.7-19.6 m^3 of fuel (fuel burn 12-14 t plus the 2 t reserve).
+    with csdl.namespace('Constraint 5'):
+        wall_geometry = shape.geometry
+        spar_box = wall_geometry.add_spar_box_stations(0.15, 0.65, np.linspace(0., 14., 15), n_chord=11)
+        PETSc.Sys.Print("Baseline spar-box volume (both wings): {:.4f} m^3".format(
+            2. * spar_box['baseline_volume']))
+        V_spar_box = 2. * wall_geometry.spar_box_volume(shape.coefficients(), spar_box)
+        V_spar_box.add_name('spar_box_volume')
+        V_fuel_required = (fuel_burn + fuelburn_model.M_fuel_res) / 804.
+        fuel_volume_ratio = ((V_spar_box * 0.85) + 2.763) / V_fuel_required  # include a 15% penalty on available fuel volume in the wing
+        fuel_volume_ratio.add_name('fuel_volume_limit')
+        fuel_volume_ratio.set_as_constraint(lower=1.0)
+
+    # Moment constraints: the root bending moment may not exceed, and the pitching moment
+    # about the current wing's MAC quarter chord may not fall below, its value on the
+    # undeformed wing. M_<name> are the raw nondimensional moment integrals (like L), the
+    # quantities to constrain; their coefficients are monitoring only.
     with csdl.namespace('Constraint 3'):
         M_root_bending.add_name('root_bending_limit')
         M_root_bending.set_as_constraint(upper=baseline_moments["root_bending"]["M"],
                                          scaler=1./abs(baseline_moments["root_bending"]["M"]))
-        M_pitch.add_name('pitch_limit')
-        M_pitch.set_as_constraint(lower=baseline_moments["pitch"]["M"],
-                                  scaler=1./abs(baseline_moments["pitch"]["M"]))
+        M_pitch_mac.add_name('pitch_mac_limit')
+        M_pitch_mac.set_as_constraint(lower=M_pitch_mac_baseline,
+                                      scaler=1./abs(M_pitch_mac_baseline))
 
     # Geometric constraints. The wing's planform quantities follow directly from
     # its variables (shape.outputs()['wing']: area, span, semi_span, root_chord,
@@ -292,34 +708,87 @@ if __name__ == '__main__':
     # thickness_ratio.add_name('thickness_ratio')
     # thickness_ratio.set_as_constraint(lower=0.9)
 
+
     recorder.stop()
 
     sim = csdl.experimental.JaxSimulator(recorder, gpu=False)
+    log = EvaluationLog(sim, csdl_flow_model, comm)
+    if comm.rank == 0:
+        os.makedirs(args.out_dir, exist_ok=True)
 
-    # PETSc.Sys.Print("starting sim run...")
-    # sim.run()
-    # PETSc.Sys.Print("finished sim run")
-    
-    # test accuracy of simulation object
-    # print("Starting check_totals...")
-    # sim.check_totals(step_size=1e-6)
+    def write_results():
+        """The benchmark records (JSON) and the DataStore, also when the run stops early (rank 0)."""
+        if comm.rank != 0:
+            return
+        path = os.path.join(args.out_dir, "benchmark_{}.json".format(tag))
+        with open(path, "w") as f:
+            json.dump(dict(tag=tag, ranks=comm.size, cells=mesh_info["n_cells"], args=vars(args),
+                           evaluations=log.records), f, indent=1, default=float)
+        print("Wrote {}".format(path))
+        print(log.summary())
+        csdl_flow_model.data_store.write_store_to_numpy_file(
+            save_filename="SLSQP_{}.npy".format(csdl_flow_model.filename_suffix))
 
-    PETSc.Sys.Print("Defining optimization problem...")
-
-    prob = CSDLAlphaProblem(problem_name='shape_opt',simulator=sim)
-    # optimizer = COBYLA(prob, solver_options={'maxiter':400, 'catol':1e-6, 'rhobeg': 0.025}, turn_off_outputs=True)
-
-    # modopt writes its outputs into a timestamped folder that every rank would
-    # create at once (a FileExistsError race): only rank 0 writes them
-    optimizer = SLSQP(prob, solver_options={'ftol':1e-6, 'maxiter':150},
-                      turn_off_outputs=mesh_from_file.comm.Get_rank() != 0)
-    # optimizer = PySLSQP(prob, solver_options={'acc':1e-8, 'maxiter':100})
-
-    PETSc.Sys.Print("Solving optimization problem...")
-
-    optimizer.solve()
-
-    # save data store file
-    if mesh_from_file.comm.Get_rank() == 0:
-        csdl_flow_model.data_store.write_store_to_numpy_file(save_filename="SLSQP_{}.npy".format(csdl_flow_model.filename_suffix))
-    optimizer.print_results()
+    try:
+        if args.benchmark_designs > 0:
+            # the functions and derivatives at fixed designs, as the optimizer asks for them
+            designs = benchmark_designs(sim, args.benchmark_designs, args.perturbation)
+            values = {key: [] for key in ("x", "f", "c", "df", "dc")}
+            for k, x in enumerate(designs):
+                PETSc.Sys.Print("=== benchmark design {} of {} ({})".format(
+                    k + 1, len(designs), "initial" if k == 0 else "perturbed"))
+                sim.update_design_variables(x)
+                functions = sim.compute_optimization_functions()
+                derivatives = sim.compute_optimization_derivatives()
+                values["x"].append(x)
+                for key in ("f", "c"):
+                    values[key].append(np.ravel(functions[key]))
+                for key in ("df", "dc"):
+                    values[key].append(np.asarray(derivatives[key], dtype=np.float64))
+                PETSc.Sys.Print("design {}: objective {}, constraints {}".format(
+                    k + 1, np.ravel(functions["f"]), np.ravel(functions["c"])))
+            if comm.rank == 0:
+                path = os.path.join(args.out_dir, "designs_{}.npz".format(tag))
+                np.savez(path, **{key: np.array(v) for key, v in values.items()})
+                print("Wrote {}".format(path))
+            if args.compare_to:
+                other = np.load(args.compare_to)
+                for k in range(min(len(designs), len(other["x"]))):
+                    if not np.allclose(other["x"][k], values["x"][k], rtol=1e-12, atol=0.0):
+                        PETSc.Sys.Print("design {}: not the same design as in {}".format(k + 1, args.compare_to))
+                        continue
+                    diffs = []
+                    for key in ("df", "dc"):
+                        a, b = values[key][k], other[key][k]
+                        diffs.append("{} max |diff| / max |value| {:.2e}".format(
+                            key, np.abs(a - b).max() / max(np.abs(b).max(), 1e-300)))
+                    PETSc.Sys.Print("design {} vs {}: {}".format(k + 1, os.path.basename(args.compare_to),
+                                                                 ", ".join(diffs)))
+        else:
+            PETSc.Sys.Print("Defining optimization problem...")
+            prob = CSDLAlphaProblem(problem_name='shape_opt', simulator=sim)
+            # modopt writes its outputs into a timestamped folder that every rank would
+            # create at once (a FileExistsError race): only rank 0 writes them
+            optimizer = SLSQP(prob, solver_options={'ftol': args.ftol, 'maxiter': args.maxiter},
+                              turn_off_outputs=comm.rank != 0)
+            PETSc.Sys.Print("Solving optimization problem...")
+            optimizer.solve()
+            optimizer.print_results()
+            # the final design's values, unscaled, and how far each constraint is inside its limit, relative to it
+            # (negative: violated; for the lift equality, the relative mismatch)
+            constraints = (  # name, csdl variable, limit, side (+1 lower bound, -1 upper bound, 0 equality)
+                ("L / W_cruise", L_constraint, 1.0, 0.0),
+                ("wing loading [kg/m^2]", wing_loading, wing_loading_limit, -1.0),
+                ("fuel volume ratio", fuel_volume_ratio, 1.0, 1.0),
+                ("M_root_bending", M_root_bending, baseline_moments["root_bending"]["M"], -1.0),
+                ("M_pitch_mac", M_pitch_mac, M_pitch_mac_baseline, 1.0))
+            margins = []
+            for name, var, limit, side in constraints:
+                value = float(np.ravel(sim[var])[0])
+                margin = (value - limit) / abs(limit)
+                margins.append("{} {:.8f} ({} {:+.3e})".format(name, value, "mismatch" if side == 0. else "margin",
+                                                              margin if side == 0. else side * margin))
+            PETSc.Sys.Print("Final design, full order: fuel burn {:.2f} kg, {}".format(
+                float(np.ravel(sim[fuel_burn])[0]), ", ".join(margins)))
+    finally:
+        write_results()

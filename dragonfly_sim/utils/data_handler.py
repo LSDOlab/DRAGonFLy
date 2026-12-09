@@ -57,6 +57,20 @@ class DataStore():
         # (eval_idx, 'rom' or 'fom', wall time). 'rom' is the reduced adjoint
         # of an accepted ROM solution, 'fom' the full-order adjoint.
         self.adjoint_solves = []
+        # Forward mode (DG_windtunnel_model derivative_mode='forward'), per design whose
+        # sensitivities were computed: (eval_idx, number of right-hand sides, Krylov
+        # iterations per right-hand side, wall time). Its output rows then appear in
+        # adjoint_solves as kind 'stored_fwd' (answered without a solve).
+        self.forward_sensitivity_solves = []
+        # How each entry of forward_sensitivity_solves was solved: 'block <hpddm type>'
+        # (all right-hand sides together; every one counted with the block's
+        # iterations) or 'columns' (one Krylov solve per right-hand side)
+        self.forward_sensitivity_methods = []
+        # Per entry of forward_sensitivity_solves, a dict of the tangent solve's details
+        # (DG_windtunnel_model._tangent_solve): times of the right-hand sides, of the
+        # preconditioner setup and of the Krylov solves; block iterations per block;
+        # every column's true residual; MUMPS factor entries and memory; resident sizes
+        self.forward_sensitivity_stats = []
 
         # Number of DoFs in simulation
         self.fe_dofs = 0

@@ -871,7 +871,8 @@ class CompressibleEulerModel():
 
     def linearized_solver(self, transpose=False, prefix="lin_", rtol=1e-10,
                           atol=1e-11, max_it=1000, gmres_restart=200, release_operands=False,
-                          matrix_free=False, ksp_options=None):
+                          matrix_free=False, ksp_options=None, pc_operator="compact",
+                          pc_block_size=None):
         """
         The KSP of dR/dU x = rhs (or its transpose, for the adjoint) at the
         current state, for models whose dR/dU is a condensed product
@@ -886,19 +887,50 @@ class CompressibleEulerModel():
         it solves any number of right-hand sides at this state; the caller
         destroys it. Collective.
 
-        matrix_free (with transpose): the operator is the python Mat of
-        TransposedCondensedOperator, A_UU^T x + B^T (A_UG^T x), which never
-        forms A or the product A_UG B; its context owns the matrices and is
-        destroyed with destroy_adjoint_operator(ksp).
+        matrix_free: the operator is a python Mat that never forms A or the
+        product A_UG B -- with transpose (the adjoint) TransposedCondensedOperator,
+        A_UU^T x + B^T (A_UG^T x); without (tangent / forward-sensitivity solves)
+        CondensedOperator, A_UU x + A_UG (B x). Its context owns the matrices
+        and is destroyed with destroy_adjoint_operator(ksp).
+
+        pc_operator: the matrix the preconditioner is built from -- "compact"
+        (A_UU, the default) or "full" (the assembled condensed dR/dU itself,
+        whose wider second-order stencil gives ILU more fill but a closer
+        approximation), or "full_on_compact" (dR/dU's values on A_UU's
+        nearest-neighbour sparsity pattern: the second-order Jacobian without
+        its distance-2 couplings). Both need the assembled operator (not
+        matrix_free); with transpose the preconditioner is built from the
+        transpose of the chosen matrix.
+
+        pc_block_size: build the preconditioner from a point-block (BAIJ) copy
+        of the preconditioning matrix with this block size (n_state: one block
+        per cell), so ILU factors the cells' coupled equations as blocks.
         """
-        if transpose and matrix_free:
-            return self._matrix_free_adjoint_solver(prefix, rtol, atol, max_it, gmres_restart, ksp_options)
+        if pc_operator not in ("compact", "full", "full_on_compact"):
+            raise ValueError("pc_operator must be 'compact', 'full' or 'full_on_compact', got {!r}".format(
+                pc_operator))
+        if matrix_free:
+            if pc_operator != "compact" or pc_block_size:
+                raise ValueError("pc_operator={!r} / pc_block_size need the assembled operator, not "
+                                 "matrix_free".format(pc_operator))
+            return self._matrix_free_linearized_solver(transpose, prefix, rtol, atol, max_it,
+                                                       gmres_restart, ksp_options)
         A = self.assemble_dRdu_mat()
-        P = self._dRdu_condensed.A_UU
+        if pc_operator == "full":
+            P = A
+        elif pc_operator == "full_on_compact":
+            P = _values_on_pattern(A, self._dRdu_condensed.A_UU)
+        else:
+            P = self._dRdu_condensed.A_UU
+        if pc_block_size:
+            P = _point_block_copy(P, int(pc_block_size))
         if transpose:
             # out of place: Mat.transpose() without an argument transposes the
             # cached matrices themselves
-            A, P = A.transpose(PETSc.Mat()), P.transpose(PETSc.Mat())
+            if P is A:
+                A = P = A.transpose(PETSc.Mat())
+            else:
+                A, P = A.transpose(PETSc.Mat()), P.transpose(PETSc.Mat())
             if release_operands:
                 self._release_condensed_jacobian()
                 self._return_freed_memory()
@@ -939,7 +971,17 @@ class CompressibleEulerModel():
         ksp.setFromOptions()
 
     def _matrix_free_adjoint_solver(self, prefix, rtol, atol, max_it, gmres_restart, ksp_options=None):
-        from dragonfly_sim.utils.gradient_condensation import TransposedCondensedOperator
+        return self._matrix_free_linearized_solver(True, prefix, rtol, atol, max_it, gmres_restart,
+                                                   ksp_options)
+
+    def _matrix_free_linearized_solver(self, transpose, prefix, rtol, atol, max_it, gmres_restart,
+                                       ksp_options=None):
+        """The KSP of linearized_solver(matrix_free=True): the condensed operator
+        as a python Mat -- TransposedCondensedOperator with P = A_UU^T for the
+        adjoint (transpose), CondensedOperator with P = A_UU for tangent solves.
+        P is the preconditioning matrix in both."""
+        from dragonfly_sim.utils.gradient_condensation import (TransposedCondensedOperator,
+                                                               CondensedOperator)
         self.update_derived_fields()
         rec = self.reconstruction
         forms = rec.compact_forms(self.F)
@@ -949,11 +991,15 @@ class CompressibleEulerModel():
             M.zeroEntries()
             dolfinx.fem.petsc.assemble_matrix(M, a)
             M.assemble()
-        P = A_UU.transpose(PETSc.Mat())
-        A_UU.destroy()
         gradient = rec.gradient
         B = gradient.state_jacobian()
-        ctx = TransposedCondensedOperator(P, A_UG, B, gradient.discard)
+        if transpose:
+            P = A_UU.transpose(PETSc.Mat())
+            A_UU.destroy()
+            ctx = TransposedCondensedOperator(P, A_UG, B, gradient.discard)
+        else:
+            ctx = CondensedOperator(A_UU, A_UG, B, gradient.discard)
+            P = A_UU
         A = ctx.create_mat(self.mesh_obj.mesh.comm)
         self._return_freed_memory()
         ksp = PETSc.KSP().create(self.mesh_obj.mesh.comm)
@@ -1356,3 +1402,35 @@ class CompressibleEulerModel():
         self.dRdxmesh_mat.assemble()
 
         return self.dRdxmesh_mat
+
+
+def _values_on_pattern(A, pattern):
+    """A new matrix with the sparsity pattern of `pattern` holding A's values
+    there (zero where A has no entry). Collective."""
+    P = pattern.duplicate(copy=False)
+    rstart, rend = A.getOwnershipRange()
+    ai, aj, av = A.getValuesCSR()
+    pi, pj, _ = pattern.getValuesCSR()
+    ncols = A.getSize()[1]
+    nloc = rend - rstart
+    akeys = np.repeat(np.arange(nloc, dtype=np.int64), np.diff(ai)) * ncols + aj
+    pkeys = np.repeat(np.arange(nloc, dtype=np.int64), np.diff(pi)) * ncols + pj
+    order = np.argsort(akeys, kind="stable")
+    akeys, av = akeys[order], av[order]
+    idx = np.minimum(np.searchsorted(akeys, pkeys), max(len(akeys) - 1, 0))
+    vals = np.where(akeys[idx] == pkeys, av[idx], 0.0) if len(akeys) else np.zeros(len(pkeys))
+    for i in range(nloc):
+        lo, hi = pi[i], pi[i + 1]
+        P.setValues(rstart + i, pj[lo:hi], vals[lo:hi])
+    P.assemble()
+    return P
+
+
+def _point_block_copy(P, bs):
+    """A BAIJ copy of P with block size bs (P's rows and columns must be
+    ordered by blocks of bs, as a DG space of n_state components is). Collective."""
+    if P.getBlockSize() != bs:
+        Q = P.duplicate(copy=True)
+        Q.setBlockSizes(bs, bs)
+        P = Q
+    return P.convert(PETSc.Mat.Type.BAIJ, out=PETSc.Mat())

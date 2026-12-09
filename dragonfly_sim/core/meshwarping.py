@@ -3,6 +3,8 @@ import numpy as np
 from petsc4py import PETSc
 
 import resource
+import ctypes
+import gc
 import datetime
 import os
 from time import perf_counter
@@ -440,6 +442,10 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         # part of re-entering JAX from a callback.
         self._warp(self._Xs0, _NO_PITCH)
         self._warp_vjp(self._Xs0, _NO_PITCH, np.zeros_like(self._Xv0))
+        # The forward derivative (J v) of the warp; compiled by prepare_forward,
+        # only when forward-mode derivatives are requested.
+        self._warp_jvp = aux["kdtree"]["deform_jvp"]
+        self._jvp_compiled = False
 
         routes_gib = aux["kdtree"]["routes"].nbytes / 2**30
         cache_gib = aux["kdtree"]["route_cache_nbytes"] / 2**30
@@ -593,10 +599,53 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
                 self.mesh.mesh.comm.allreduce(local_max, op=MPI.MAX), perf_counter() - t0))
         self._log_memory("after compute")
 
-    def compute_jacvec_product(self, input_vals, output_vals, d_inputs, d_outputs, mode):
-        """Matrix-free VJP. Only reverse mode is supported.
+    # ==================================================================
+    # forward (tangent) derivative
+    # ==================================================================
 
-        Each rank seeds only the
+    def prepare_forward(self):
+        """Compile the forward derivative of the warp now, outside csdl's
+        callbacks (see _build_warper on why compilation must not happen inside
+        one). Called by DG_windtunnel_model when it is set up for forward-mode
+        derivatives; idempotent. No collectives."""
+        if not self._jvp_compiled:
+            t0 = perf_counter()
+            self._warp_jvp(self._Xs0, self._Xv0, _NO_PITCH["pitch"], np.zeros_like(self._Xs0))
+            self._jvp_compiled = True
+            PETSc.Sys.Print("[IDWarp_jax] forward derivative compiled ({:.2f} s)".format(
+                perf_counter() - t0))
+
+    def jacvec_forward(self, bdry_motions, d_bdry_motions):
+        """The tangent of the mesh node motions, J v: the (N_local, dim) change
+        of this rank's node motions for a change `d_bdry_motions` of the
+        replicated (M_global, dim) wall motion, at the wall motion
+        `bdry_motions`. The linearization of compute: owned wall nodes take
+        their rows of the (projected) wall tangent, interior nodes the warp's
+        JVP, anchors stay zero. Rank-local: no collectives, since the wall
+        motions and their tangent are replicated."""
+        self.prepare_forward()
+        Xs = self._Xs0 + self._expand(self._project(np.asarray(bdry_motions, dtype=np.float64)))
+        d_wall = self._project(np.asarray(d_bdry_motions, dtype=np.float64))
+        d_Xv = self._warp_jvp(Xs, self._Xv0, _NO_PITCH["pitch"], self._expand(d_wall))
+        motions = self._assemble_motions(d_wall, d_Xv)
+        # idwarp-jax's deform_jvp runs op by op (not jitted): its per-batch intermediates
+        # otherwise stay in the heap, and the resident size grows with every column
+        # (+0.1-0.2 GiB per column and rank on OAT15A grid 2); hand them back to the OS
+        del d_Xv
+        gc.collect()
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except (OSError, AttributeError):
+            pass                                  # not glibc
+        return motions
+
+    def compute_jacvec_product(self, input_vals, output_vals, d_inputs, d_outputs, mode):
+        """Matrix-free derivative products.
+
+        mode 'fwd' (J v): d_inputs['bdry_motions'] -> d_outputs['mesh_node_motions'],
+        see jacvec_forward; rank-local.
+
+        mode 'rev' (J^T v): each rank seeds only the
         rows it owns -- its own wall nodes for the identity block, its own
         interior nodes for the IDW block -- so the per-rank gradients are
         disjoint contributions to one (M_global, dim) array and summing them is
@@ -604,6 +653,17 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         """
         t0 = perf_counter()
         self._log_memory("before compute_jacvec_product")
+
+        if mode == "fwd":
+            d_in = d_inputs.get("bdry_motions")
+            if d_in is None:
+                d_outputs["mesh_node_motions"] = np.zeros((self.N_local, self.dimensions))
+            else:
+                d_outputs["mesh_node_motions"] = self.jacvec_forward(input_vals["bdry_motions"], d_in)
+            PETSc.Sys.Print("[IDWarp_jax] forward: {:.2f} s".format(perf_counter() - t0))
+            self._log_memory("after compute_jacvec_product")
+            return
+
         Xs = self._Xs0 + self._expand(self._project(input_vals["bdry_motions"]))
 
         if mode == "rev":
@@ -640,7 +700,7 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
                     float(np.linalg.norm(grad_combined)), perf_counter() - t0))
 
         else:
-            raise ValueError("Reverse mode required")
+            raise ValueError("mode must be 'fwd' or 'rev', got {!r}".format(mode))
 
         self._log_memory("after compute_jacvec_product")
 
