@@ -483,7 +483,7 @@ if __name__ == '__main__':
     csdl_flow_model = DG_windtunnel_model(mesh_from_file, boundary_dict, shape,
                                           mesh_inner_bdry_function=wing_inner_bdry_function,
                                           poly_order=poly_o, gamma=1.4,
-                                          filename_suffix="wing_opt_rans_fuelburn_trrb_frozen_{}{}{}{}_L3mesh_p=0_M=0_77".format(
+                                          filename_suffix="wing_opt_rans_fuelburn_trrb_frozen_{}{}{}{}_L3mesh_p=0_M=0_77_backup".format(
                                               args.basis, args.rb_size,
                                               "_mdeim" if hyper_reduction is not None else "",
                                               "_romwarp" if args.mesh_warp == "rom" else "")
