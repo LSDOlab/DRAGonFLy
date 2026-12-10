@@ -355,7 +355,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         # e.g. {"ksp_hpddm_recycle_strategy": "B"}
         self.forward_block_options = None
         # A converged block solve is accepted only when every column's true residual
-        # ||b - A x|| is at most this factor times linear_residual_accept_limit: the
+        # ||b - A x|| is at most this factor times linear_residual_accept_limit (times
+        # ||b|| for right-hand sides of norm above one, see _tangent_residual_limits): the
         # block method's residual estimates can drift far from the true residuals (on
         # OAT15A with a subdomain-LU preconditioner, converged with a true residual of
         # 4.5e-4). The factor leaves room for the gap FGMRES's own estimate has (true
@@ -1040,11 +1041,21 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         setup_time = perf_counter() - pre_setup
         pre_solve = perf_counter()
         ksp.solve(rhs, sol)
+        solve_time = perf_counter() - pre_solve
         PETSc.Sys.Print("adj_ timing: preconditioner setup {:.2f} s, Krylov solve {:.2f} s".format(
-            setup_time, perf_counter() - pre_solve))
+            setup_time, solve_time))
         rnorm = ksp.getResidualNorm()
+        reason = ksp_converged_reason_name(ksp.getConvergedReason())
         PETSc.Sys.Print("adj_ solve: {} iterations, residual norm {} [{}]".format(
-            ksp.getIterationNumber(), rnorm, ksp_converged_reason_name(ksp.getConvergedReason())))
+            ksp.getIterationNumber(), rnorm, reason))
+        record = dict(eval_idx=self.eval_idx - 1, request=request, new_state=request == 0,
+                      iterations=int(ksp.getIterationNumber()), residual_norm=float(rnorm),
+                      converged_reason=reason, setup_time=setup_time, solve_time=solve_time,
+                      warm_start=bool(guess_used))
+        if request == 0:
+            record['mumps'] = mumps_factor_statistics(ksp.getPC(), self.mesh.mesh.comm)
+        if self.mesh.mesh.comm.Get_rank() == 0:
+            self.data_store.adjoint_solve_stats += [record]
         if rnorm > self.linear_residual_accept_limit:
             raise ValueError(
                 "apply_inverse_jacobian residual norm is too high: {:.6e} > "
@@ -1485,8 +1496,10 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
 
         Every column's true residual ||B_j - dR/du X_j|| is checked at the
         end, whichever way it was solved: it has to be finite and at most
-        forward_block_true_residual_factor x linear_residual_accept_limit,
-        else ValueError. (A column solve also raises when its own residual
+        forward_block_true_residual_factor x linear_residual_accept_limit
+        x max(1, ||B_j||), else ValueError. (The block method solves columns
+        of norm above one scaled to unit norm, so its tolerances hold relative
+        to their norm, see _block_tangent_solve.) (A column solve also raises when its own residual
         norm exceeds linear_residual_accept_limit.)
 
         Returns (X, iterations per column): for a block solve every column is
@@ -1565,6 +1578,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         bnorms = np.array([residuals[j][1] for j in nonzero])
         rel = np.divide(rnorms, bnorms, out=np.full_like(rnorms, np.inf), where=bnorms > 0)
         limit = self.forward_block_true_residual_factor * self.linear_residual_accept_limit
+        limits = self._tangent_residual_limits(bnorms)
         rss1, hwm = _process_memory_gib()
         rec.update(method=method, iterations=list(iterations),
                    true_residuals=rnorms.tolist(), relative_true_residuals=rel.tolist(),
@@ -1576,13 +1590,30 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         if len(nonzero):
             PETSc.Sys.Print("fwd_ tangent check: true residual norms max {:.3e} (limit {:.1e}), relative "
                             "max {:.1e}, {} columns".format(rnorms.max(), limit, rel.max(), len(nonzero)))
-        bad = [j for j, r in zip(nonzero, rnorms) if not (np.isfinite(r) and r <= limit)]
+        bad = [j for j, r, lim in zip(nonzero, rnorms, limits) if not (np.isfinite(r) and r <= lim)]
         if bad:
             raise ValueError(
                 "tangent solve: the true residual norm of column(s) {} is above forward_block_true_residual_factor"
-                " x linear_residual_accept_limit = {:.1e}: {}".format(
-                    bad, limit, ", ".join("{:.3e}".format(residuals[j][0]) for j in bad)))
+                " x linear_residual_accept_limit = {:.1e} (times the right-hand side's norm where that is above "
+                "one): {}".format(bad, limit, ", ".join("{:.3e}".format(residuals[j][0]) for j in bad)))
         return X, iterations
+
+    def _tangent_column_scales(self, B, columns):
+        """max(1, ||B_j||) for the given columns: the block solve divides the
+        columns by these. Collective."""
+        sq = np.ascontiguousarray(np.sum(np.asarray(B[:, columns], dtype=np.float64) ** 2, axis=0))
+        out = np.empty_like(sq)
+        self.mesh.mesh.comm.Allreduce(sq, out, op=MPI.SUM)
+        return np.maximum(1.0, np.sqrt(out))
+
+    def _tangent_residual_limits(self, bnorms):
+        """The largest accepted true residual norm of each tangent column:
+        forward_block_true_residual_factor x linear_residual_accept_limit,
+        times the right-hand side's norm where that is above one (the columns
+        the block solve scales), i.e. absolute for columns of norm up to one
+        and relative above."""
+        limit = self.forward_block_true_residual_factor * self.linear_residual_accept_limit
+        return limit * np.maximum(1.0, np.asarray(bnorms, dtype=np.float64))
 
     @staticmethod
     def _true_residual_norms(A, B, X, columns):
@@ -1637,22 +1668,29 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         hand side norms): X has B's shape with only these columns filled; ok
         whether the block method converged (HPDDM's convergence test on every
         column's residual estimate, with the column solver's tolerances) to a
-        finite result whose true residuals ||B_j - A X_j|| are all at most
-        forward_block_true_residual_factor x linear_residual_accept_limit --
-        the block method's estimates can drift far from them; improved whether
+        finite result whose true residuals ||B_j - A X_j|| are all within
+        _tangent_residual_limits -- the block method's estimates can drift far from them; improved whether
         every column's true residual is below its right-hand side's norm, i.e.
         X is a better start for column solves than zero. Collective."""
         A = ksp.getOperators()[0]
         comm = self.mesh.mesh.comm
         k = len(columns)
+        # Columns with a norm above one are scaled to unit norm (their initial
+        # guesses with them): HPDDM's deflation and convergence tests do not
+        # treat columns of very different norms (alpha's ~1e5 next to the
+        # shape columns' ~0.1) independently, which made the block method
+        # stall or need several times more iterations. The KSP's absolute
+        # tolerance then holds for the unscaled columns and relative to the
+        # norm for the scaled ones (see _tangent_residual_limits).
+        scale = self._tangent_column_scales(B, columns)
         sizes = (A.getSizes()[0], (None, k))
         Bm = PETSc.Mat().createDense(sizes, comm=comm)
         Bm.setUp()
-        Bm.getDenseArray()[:] = B[:, columns]
+        Bm.getDenseArray()[:] = B[:, columns] / scale
         Bm.assemble()
         Xm = Bm.duplicate()
         if X0 is not None:
-            Xm.getDenseArray()[:] = X0[:, columns]
+            Xm.getDenseArray()[:] = X0[:, columns] / scale
         Xm.assemble()
         ksp.setInitialGuessNonzero(X0 is not None)
         setup_time = self._set_up_tangent_ksp(ksp)
@@ -1665,13 +1703,12 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         converged = ksp.getConvergedReason()
 
         X = np.zeros_like(B, dtype=np.float64)
-        X[:, columns] = Xm.getDenseArray()
+        X[:, columns] = Xm.getDenseArray() * scale
         for v in (Bm, Xm):
             v.destroy()
         rnorms, bnorms = self._true_residual_norms(A, B, X, columns)
-        true_limit = self.forward_block_true_residual_factor * self.linear_residual_accept_limit
         ok = (converged > 0 and bool(np.isfinite(rnorms).all())
-              and rnorms.max() <= true_limit)
+              and bool(np.all(rnorms <= self._tangent_residual_limits(bnorms))))
         PETSc.Sys.Print("fwd_ block solve ({}, {} right-hand sides): {} block iterations, "
                         "max true residual norm {:.3e} [{}]; preconditioner setup {:.2f} s, "
                         "Krylov solve {:.2f} s".format(

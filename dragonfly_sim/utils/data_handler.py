@@ -71,6 +71,11 @@ class DataStore():
         # preconditioner setup and of the Krylov solves; block iterations per block;
         # every column's true residual; MUMPS factor entries and memory; resident sizes
         self.forward_sensitivity_stats = []
+        # Per full-order adjoint solve of a condensed Jacobian (DG_windtunnel_model._condensed_adjoint), a dict:
+        # eval_idx, request (output row of the design; 0 builds the operator and preconditioner), new_state,
+        # iterations, residual_norm, converged_reason, setup_time, solve_time, warm_start, and for request 0 the
+        # MUMPS factor statistics (mumps; None without MUMPS)
+        self.adjoint_solve_stats = []
 
         # Number of DoFs in simulation
         self.fe_dofs = 0

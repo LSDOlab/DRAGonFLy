@@ -1,39 +1,55 @@
 #!/usr/bin/env bash
-# Build a conda environment whose PETSc has HPDDM (block Krylov methods: KSPHPDDM bgmres/bgcrodr) from an existing
-# DRAGonFLy environment, for the block tangent solves of derivative_mode='forward' (DG_windtunnel_model). conda-forge's
-# PETSc is not configured with --download-hpddm (conda-forge policy), so without this the forward-mode tangent solves
-# run one right-hand side at a time.
+# Build a conda environment whose PETSc has HPDDM from an existing DRAGonFLy environment: the block Krylov methods
+# (KSPHPDDM bgmres/bgcrodr) for the block tangent solves of derivative_mode='forward' (DG_windtunnel_model), and the
+# multilevel Schwarz preconditioner PCHPDDM (GenEO / algebraic coarse spaces, which need SLEPc). conda-forge's PETSc is
+# not configured with --download-hpddm (conda-forge policy), so without this the forward-mode tangent solves run one
+# right-hand side at a time and PCHPDDM is missing.
 #
 #   bash install_hpddm_env.sh                       # clone 'dragonfly' into 'dragonfly-hpddm'
 #   SRC_ENV=dragonfly NEW_ENV=dragonfly-hpddm MAKE_NP=8 BUILD_DIR=$SCRATCH/petsc-hpddm bash install_hpddm_env.sh
 #
-# What it does (the source environment is never modified; the script checks its libpetsc before and after):
-#   1. clone SRC_ENV (an environment installed from environment.yml) into NEW_ENV;
+# What it does (the source environment is never modified: every file of its petsc, petsc4py, slepc and slepc4py
+# packages is checksummed before the build and verified after each install step and at the end):
+#   1. clone SRC_ENV (an environment installed from environment.yml) into NEW_ENV, and give NEW_ENV its own copies of
+#      the files of its petsc and slepc packages: conda hard-links the files of an environment to its package cache,
+#      shared with SRC_ENV, and an installer that writes into such a file would change SRC_ENV too;
 #   2. add conda-forge's C, C++ and Fortran compilers to NEW_ENV, at the GCC version of its libgcc (environment.yml
 #      installs no compilers; PETSc's MPI wrappers mpicxx/mpifort call them);
-#   3. download the source of the PETSc version installed in SRC_ENV and the HPDDM commit that version pins, and
-#      apply conda-forge's patches to it (from the conda package cache, when it still holds them);
+#   3. download the source of the PETSc version installed in SRC_ENV, the HPDDM commit that version pins and the
+#      SLEPc version of SRC_ENV's slepc package, and apply conda-forge's PETSc patches (from the conda package cache,
+#      when it still holds them);
 #   4. configure PETSc with exactly conda-forge's options (SRC_ENV's lib/petsc/conf/reconfigure-*.py, the prefix
 #      changed to NEW_ENV) plus --download-hpddm and LIBS=-lstdc++ (conda-forge links libpetsc with the C compiler
 #      and without the C++ runtime that HPDDM's C++ code needs), then build it;
 #   5. install it into NEW_ENV over conda's PETSc: staged with DESTDIR and copied with --remove-destination, since
 #      conda hard-links the files of an environment to its package cache and PETSc's installer would write through
 #      those links (changing every other environment that uses the same package);
-#   6. pin petsc in NEW_ENV (a conda update would bring back the build without HPDDM) and install this checkout of
-#      DRAGonFLy in NEW_ENV in editable mode (pip install -e . --no-deps);
-#   7. check: HPDDM and MUMPS available, a 2-rank block GMRES solve, dolfinx and dragonfly_sim import.
+#   6. build SLEPc against the new PETSc with conda-forge's SLEPc options plus --download-hpddm (the same HPDDM
+#      tarball): SLEPc's configure compiles libhpddm_petsc, the library PCHPDDM loads at run time (PETSc's own
+#      --download-slepc is not used: with a staged install it would build SLEPc into the prefix before PETSc is there)
+#      and install it into NEW_ENV over conda's SLEPc (same version, so slepc4py keeps working); then relink
+#      libhpddm_petsc against libslepc (SLEPc's configure links it before libslepc exists, expecting an application
+#      that has loaded libslepc globally; a Python process has not, and PCHPDDM's dlopen fails on EPS symbols);
+#   7. rebuild petsc4py from the PETSc source against the new PETSc (pip, with Cython from PyPI): conda-forge's
+#      petsc4py was compiled without HPDDM and carries stubs of the PCHPDDM functions ("requires HPDDM") that take
+#      precedence over the real ones;
+#   8. pin petsc, petsc4py and slepc in NEW_ENV (a conda update would bring back the builds without HPDDM) and install
+#      this checkout of DRAGonFLy in NEW_ENV in editable mode (pip install -e . --no-deps);
+#   9. check: HPDDM, PCHPDDM and MUMPS available, slepc4py, a 2-rank block GMRES solve with ASM, MUMPS LU and a
+#      two-level PCHPDDM, dolfinx and dragonfly_sim import.
 #
-# petsc4py, SLEPc and dolfinx are not rebuilt: the shared library keeps conda-forge's soname and ABI, and they find
-# NEW_ENV's copy by their RPATH. Use NEW_ENV's own mpirun (MPICH): `conda activate dragonfly-hpddm`, or
+# slepc4py and dolfinx are not rebuilt: the shared libraries keep conda-forge's sonames and ABI, and they find
+# NEW_ENV's copies by their RPATH. Use NEW_ENV's own mpirun (MPICH): `conda activate dragonfly-hpddm`, or
 # $CONDA_PREFIX/bin/mpirun in batch scripts.
 #
-# Needs: conda on PATH (or CONDA_EXE), internet access (conda-forge, pypi.org, github.com; on a cluster run it on a
-# login node), ~2.5 GB of disk in the conda environments directory and ~1.5 GB in BUILD_DIR (deleted at the end
-# unless KEEP_BUILD=1). The build takes 10-30 minutes with MAKE_NP=4.
+# Needs: conda on PATH (or CONDA_EXE), internet access (conda-forge, pypi.org, github.com, slepc.upv.es or
+# gitlab.com; on a cluster run it on a login node), ~2.5 GB of disk in the conda environments directory and ~2 GB in
+# BUILD_DIR (deleted at the end unless KEEP_BUILD=1). The build takes 15-40 minutes with MAKE_NP=4.
 #
 # Variables: SRC_ENV (dragonfly), NEW_ENV (dragonfly-hpddm), BUILD_DIR ($HOME/builds/petsc-hpddm-$NEW_ENV),
 # MAKE_NP (4), FORCE=1 (remove an existing NEW_ENV first), KEEP_BUILD=1 (keep BUILD_DIR), PETSC_URL (override the
-# PETSc source tarball URL), HPDDM_TARBALL (a local HPDDM tarball instead of the download).
+# PETSc source tarball URL), HPDDM_TARBALL (a local HPDDM tarball instead of the download), SLEPC_URL (override the
+# SLEPc source tarball URL).
 set -euo pipefail
 
 SRC_ENV=${SRC_ENV:-dragonfly}
@@ -87,14 +103,66 @@ PETSC_ARCH_NAME=$(basename "$RECONF" .py); PETSC_ARCH_NAME=${PETSC_ARCH_NAME#rec
 from petsc4py import PETSc
 import sys
 sys.exit(0 if PETSc.Sys.hasExternalPackage('mumps') else 'the PETSc of $SRC_ENV has no MUMPS')"
-SRC_LIBPETSC_SUM=$(sha256sum "$SRC"/lib/libpetsc.so.*.*.* | awk '{print $1}')
-echo "source environment: $SRC (PETSc $PETSC_VERSION, build $PETSC_BUILD, PETSC_ARCH $PETSC_ARCH_NAME)"
+PETSC4PY_BUILD=$(ls "$SRC"/conda-meta/petsc4py-[0-9]*.json 2>/dev/null | sed -n '1s/.*petsc4py-[0-9.]*-\(.*\)\.json$/\1/p')
+# the SLEPc package of the source environment (if any) and its configure options
+read -r SLEPC_VERSION SLEPC_BUILD < <("$SRC/bin/python" -I - "$SRC" <<'EOF'
+import glob, json, os, sys
+metas = glob.glob(os.path.join(sys.argv[1], "conda-meta", "slepc-[0-9]*.json"))
+if metas:
+    m = json.load(open(metas[0]))
+    print(m["version"], m["build"])
+else:
+    print("- -")
+EOF
+)
+SLEPC_OPTS=""
+if [ -f "$SRC/lib/slepc/conf/slepcvariables" ]; then
+  SLEPC_OPTS=$(sed -n 's/^SLEPC_CONFIGURE_OPTIONS *= *//p' "$SRC/lib/slepc/conf/slepcvariables" | sed "s#$SRC#@NEW@#g")
+fi
+echo "source environment: $SRC (PETSc $PETSC_VERSION, build $PETSC_BUILD, PETSC_ARCH $PETSC_ARCH_NAME; SLEPc" \
+     "$SLEPC_VERSION)"
+
+# files of conda packages in an environment: prefix, package names -> relative paths of their regular files
+package_files() {
+  "$SRC/bin/python" -I - "$@" <<'EOF'
+import glob, json, os, sys
+prefix = sys.argv[1]
+for name in sys.argv[2:]:
+    for meta in glob.glob(os.path.join(prefix, "conda-meta", name + "-[0-9]*.json")):
+        for rel in json.load(open(meta)).get("files", []):
+            p = os.path.join(prefix, rel)
+            if os.path.isfile(p) and not os.path.islink(p):
+                print(rel)
+EOF
+}
+# the source environment's files that this build could conceivably write through to: checksummed now, verified later
+mkdir -p "$BUILD_DIR"
+SRC_SUMS="$BUILD_DIR/source-env-files.sha256"
+(cd "$SRC" && package_files "$SRC" petsc petsc4py slepc slepc4py | tr '\n' '\0' | xargs -0 sha256sum) > "$SRC_SUMS"
+check_source_env() {
+  (cd "$SRC" && sha256sum --quiet --strict -c "$SRC_SUMS") \
+    || die "files of $SRC_ENV changed ($1): the package cache was written through (reinstall petsc/slepc in $SRC_ENV)"
+  echo "$SRC_ENV unchanged ($(wc -l < "$SRC_SUMS") package files verified, $1)"
+}
 
 # --- 1. clone ------------------------------------------------------------------------------------------------------
-say "1/7 cloning $SRC_ENV into $NEW_ENV"
+say "1/9 cloning $SRC_ENV into $NEW_ENV"
 "$CONDA" create -y -n "$NEW_ENV" --clone "$SRC_ENV"
 NEW=$(env_prefix "$NEW_ENV")
 [ -n "$NEW" ] || die "the clone $NEW_ENV was not created"
+# own copies of the petsc and slepc package files (hard links into the shared package cache otherwise)
+package_files "$NEW" petsc slepc | "$NEW/bin/python" -I -c '
+import os, shutil, sys
+prefix, n = sys.argv[1], 0
+for rel in sys.stdin.read().splitlines():
+    p = os.path.join(prefix, rel)
+    if os.stat(p).st_nlink > 1:
+        tmp = p + ".hpddm-unlink"
+        shutil.copy2(p, tmp)
+        os.replace(tmp, p)
+        n += 1
+print("{} hard-linked petsc/slepc files of the clone replaced by copies".format(n))' "$NEW"
+check_source_env "after cloning"
 
 # --- 2. compilers --------------------------------------------------------------------------------------------------
 GCC_VERSION=$("$NEW/bin/python" -I - "$NEW" <<'EOF'
@@ -103,13 +171,13 @@ m = json.load(open(glob.glob(os.path.join(sys.argv[1], "conda-meta", "libgcc-[0-
 print(".".join(m["version"].split(".")[:2]))
 EOF
 )
-say "2/7 installing the conda-forge compilers (GCC $GCC_VERSION, the environment's libgcc)"
+say "2/9 installing the conda-forge compilers (GCC $GCC_VERSION, the environment's libgcc)"
 "$CONDA" install -y -n "$NEW_ENV" -c conda-forge --freeze-installed \
   "gcc_linux-64=$GCC_VERSION" "gxx_linux-64=$GCC_VERSION" "gfortran_linux-64=$GCC_VERSION"
 for c in mpicc mpicxx mpifort; do [ -x "$NEW/bin/$c" ] || die "$c missing in $NEW"; done
 
 # --- 3. sources ----------------------------------------------------------------------------------------------------
-say "3/7 downloading PETSc $PETSC_VERSION and HPDDM into $BUILD_DIR"
+say "3/9 downloading PETSc $PETSC_VERSION, HPDDM and SLEPc into $BUILD_DIR"
 mkdir -p "$BUILD_DIR/downloads" "$BUILD_DIR/src"
 fetch() {   # url, file
   "$NEW/bin/python" -I -c "import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])" "$1" "$2"
@@ -135,6 +203,27 @@ if [ -z "${HPDDM_TARBALL:-}" ]; then
   [ -s "$HPDDM_TARBALL" ] || fetch "https://github.com/hpddm/hpddm/archive/$HPDDM_COMMIT.tar.gz" "$HPDDM_TARBALL"
 fi
 echo "HPDDM commit $HPDDM_COMMIT: $HPDDM_TARBALL"
+if [ "$SLEPC_VERSION" = "-" ]; then     # no conda slepc in SRC_ENV: the version this PETSc release pins
+  SLEPC_VERSION=$(sed -n "s/.*self.version *= *'\([0-9.]*\)'.*/\1/p" "$PETSC_SRC/config/BuildSystem/config/packages/SLEPc.py")
+  [ -n "$SLEPC_VERSION" ] || die "could not read the SLEPc version pinned by PETSc $PETSC_VERSION"
+  SLEPC_OPTS="--prefix=@NEW@"
+fi
+SLEPC_OPTS=${SLEPC_OPTS//@NEW@/$NEW}
+SLEPC_TGZ="$BUILD_DIR/downloads/slepc-$SLEPC_VERSION.tar.gz"
+if [ ! -s "$SLEPC_TGZ" ]; then
+  if [ -n "${SLEPC_URL:-}" ]; then
+    fetch "$SLEPC_URL" "$SLEPC_TGZ"
+  else
+    fetch "https://slepc.upv.es/download/distrib/slepc-$SLEPC_VERSION.tar.gz" "$SLEPC_TGZ" 2>/dev/null \
+      || fetch "https://gitlab.com/slepc/slepc/-/archive/v$SLEPC_VERSION/slepc-v$SLEPC_VERSION.tar.gz" "$SLEPC_TGZ"
+  fi
+fi
+rm -rf "$BUILD_DIR"/src/slepc-*
+tar -xzf "$SLEPC_TGZ" -C "$BUILD_DIR/src"
+SLEPC_DIRS=("$BUILD_DIR"/src/slepc-*)      # slepc-<version> or, from gitlab, slepc-v<version>
+SLEPC_SRC=${SLEPC_DIRS[0]}
+[ -f "$SLEPC_SRC/configure" ] || die "unexpected SLEPc tarball layout (no $SLEPC_SRC/configure)"
+echo "SLEPc $SLEPC_VERSION: $SLEPC_TGZ (configure options: $SLEPC_OPTS)"
 
 # conda-forge's patches of the package (packaging details; the build works without them)
 RECIPE="$PETSC_PKG_DIR/info/recipe"
@@ -147,8 +236,35 @@ else
   echo "WARNING: conda-forge's PETSc patches not found ($RECIPE; the package cache was cleaned?): building without"
 fi
 
+# PCHPDDM fix (PETSc 3.25.6): PCHPDDMMatApply_Private rebuilt its work block V[0] only when the column count of V[1]
+# changed, but KSPHPDDM can hand it a V[1] (the MatProduct container) that already has the new count, so V[0] kept
+# the column count of an earlier call -> "Matrix column sizes must match" in PCHPDDMDeflate_Private during block
+# GMRES. Rebuild V[0] whenever its column count differs.
+"$SRC/bin/python" -I - "$PETSC_SRC/src/ksp/pc/impls/hpddm/pchpddm.cxx" <<'PYEOF' || die "the PCHPDDM fix failed"
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = """  if (ctx->V[1]) PetscCall(MatGetSize(ctx->V[1], nullptr, &prev));
+  if (N != prev || !ctx->V[0]) {"""
+new = """  if (ctx->V[1]) PetscCall(MatGetSize(ctx->V[1], nullptr, &prev));
+  if (ctx->V[0] && N == prev) { /* local patch: V[0] may still have the column count of an earlier call when V[1] came from the MatProduct container */
+    PetscInt n0;
+
+    PetscCall(MatGetSize(ctx->V[0], nullptr, &n0));
+    if (n0 != N) prev = -1;
+  }
+  if (N != prev || !ctx->V[0]) {"""
+if "local patch: V[0]" in s:
+    print("PCHPDDM fix already applied")
+elif s.count(old) == 1:
+    open(p, "w").write(s.replace(old, new))
+    print("applied the PCHPDDM block-apply fix")
+else:
+    print("WARNING: PCHPDDM fix not applied (source differs: fixed upstream?)")
+PYEOF
+
 # --- 4. configure and build ----------------------------------------------------------------------------------------
-say "4/7 configuring and building PETSc $PETSC_VERSION with HPDDM (log: $BUILD_DIR/*.log)"
+say "4/9 configuring and building PETSc $PETSC_VERSION with HPDDM (log: $BUILD_DIR/*.log)"
 CONFIGURE="$BUILD_DIR/configure-hpddm.py"
 "$NEW/bin/python" -I - "$RECONF" "$SRC" "$NEW" "$HPDDM_TARBALL" "$CONFIGURE" <<'EOF'
 import ast, re, sys
@@ -191,7 +307,7 @@ grep -q "PETSC_HAVE_HPDDM" "$PETSC_SRC/$PETSC_ARCH_NAME/include/petscconf.h" \
   || { tail -30 "$BUILD_DIR/make.log"; die "make failed (see $BUILD_DIR/make.log)"; }
 
 # --- 5. install over conda's PETSc ---------------------------------------------------------------------------------
-say "5/7 installing into $NEW"
+say "5/9 installing into $NEW"
 STAGE="$BUILD_DIR/stage"
 rm -rf "$STAGE"
 (cd "$PETSC_SRC" && clean_env make install DESTDIR="$STAGE" > "$BUILD_DIR/install.log" 2>&1) \
@@ -204,16 +320,62 @@ rm -f "$SP/lib/petsc/conf/configure-hash"
 find "$SP/lib/petsc" -name '*.pyc' -delete
 # --remove-destination unlinks each target first: hard links into the package cache are left untouched
 cp -a --remove-destination "$SP/." "$NEW/"
-[ "$(sha256sum "$SRC"/lib/libpetsc.so.*.*.* | awk '{print $1}')" = "$SRC_LIBPETSC_SUM" ] \
-  || die "the libpetsc of $SRC_ENV changed: the package cache was written through (reinstall petsc in $SRC_ENV)"
+check_source_env "after installing PETSc"
 
-# --- 6. pin PETSc, install this DRAGonFLy checkout -----------------------------------------------------------------
-say "6/7 pinning petsc and installing DRAGonFLy from $REPO_DIR"
+# --- 6. SLEPc with PCHPDDM's library -------------------------------------------------------------------------------
+say "6/9 building SLEPc $SLEPC_VERSION against the new PETSc, with HPDDM's PETSc interface (PCHPDDM)"
+# against the installed PETSc in NEW_ENV (prefix install: PETSC_ARCH empty); SLEPc's configure compiles
+# libhpddm_petsc straight into NEW_ENV/lib, its make install writes SLEPc over conda's copy (unlinked in step 1)
+slepc_env() {
+  env -i HOME="$HOME" USER="${USER:-builder}" TMPDIR="${TMPDIR:-/tmp}" PATH="$NEW/bin:/usr/bin:/bin" \
+    OMP_NUM_THREADS=1 FI_PROVIDER=tcp PETSC_DIR="$NEW" PETSC_ARCH= SLEPC_DIR="$SLEPC_SRC" "$@"
+}
+# shellcheck disable=SC2086  # SLEPC_OPTS is a list of options
+(cd "$SLEPC_SRC" && slepc_env "$NEW/bin/python" ./configure $SLEPC_OPTS --download-hpddm="$HPDDM_TARBALL" \
+   > "$BUILD_DIR/slepc-configure.log" 2>&1) \
+  || { tail -30 "$BUILD_DIR/slepc-configure.log"; die "SLEPc configure failed (see $BUILD_DIR/slepc-configure.log)"; }
+(cd "$SLEPC_SRC" && slepc_env make MAKE_NP="$MAKE_NP" > "$BUILD_DIR/slepc-make.log" 2>&1) \
+  || { tail -30 "$BUILD_DIR/slepc-make.log"; die "SLEPc make failed (see $BUILD_DIR/slepc-make.log)"; }
+(cd "$SLEPC_SRC" && slepc_env make install > "$BUILD_DIR/slepc-install.log" 2>&1) \
+  || { tail -30 "$BUILD_DIR/slepc-install.log"; die "SLEPc make install failed (see $BUILD_DIR/slepc-install.log)"; }
+ls "$NEW"/lib/libhpddm_petsc.so* >/dev/null 2>&1 \
+  || die "libhpddm_petsc was not built (see $BUILD_DIR/slepc-configure.log): PCHPDDM would not load"
+grep -q "SLEPC_HAVE_HPDDM" "$NEW/include/slepcconf.h" || die "SLEPc was configured without HPDDM"
+# relink libhpddm_petsc with -lslepc: the link command of SLEPc's configure, from its log
+SLEPC_CONFLOG=$(ls "$SLEPC_SRC"/installed-*/lib/slepc/conf/configure.log 2>/dev/null | sed -n 1p)
+[ -n "$SLEPC_CONFLOG" ] || die "SLEPc's configure.log not found under $SLEPC_SRC"
+RELINK=$("$NEW/bin/python" -I - "$SLEPC_CONFLOG" <<'EOF'
+import sys
+cmd = None
+for line in open(sys.argv[1]):
+    if "interface/hpddm_petsc.o -o " in line and " -shared " in line:
+        cmd = line.strip().split(" && ln -sf ")[0]
+if cmd is None:
+    sys.exit("the link command of libhpddm_petsc is not in " + sys.argv[1])
+print(cmd + " -lslepc")
+EOF
+)
+slepc_env bash -c "$RELINK" > "$BUILD_DIR/hpddm-relink.log" 2>&1 \
+  || { cat "$BUILD_DIR/hpddm-relink.log"; die "relinking libhpddm_petsc against libslepc failed"; }
+check_source_env "after installing SLEPc"
+
+# --- 7. petsc4py against the new PETSc ----------------------------------------------------------------------------
+say "7/9 rebuilding petsc4py $PETSC_VERSION against the new PETSc (PCHPDDM without conda-forge's stubs)"
+# pip removes conda's petsc4py files (unlinking: the package cache is not written) and installs the new build
+slepc_env MAKEFLAGS="-j$MAKE_NP" "$NEW/bin/python" -m pip install --no-deps --force-reinstall --no-cache-dir \
+  "$PETSC_SRC/src/binding/petsc4py" > "$BUILD_DIR/petsc4py-build.log" 2>&1 \
+  || { tail -30 "$BUILD_DIR/petsc4py-build.log"; die "petsc4py build failed (see $BUILD_DIR/petsc4py-build.log)"; }
+check_source_env "after rebuilding petsc4py"
+
+# --- 8. pin PETSc, install this DRAGonFLy checkout -----------------------------------------------------------------
+say "8/9 pinning petsc, petsc4py and slepc and installing DRAGonFLy from $REPO_DIR"
 echo "petsc $PETSC_VERSION $PETSC_BUILD" >> "$NEW/conda-meta/pinned"
+[ -z "$PETSC4PY_BUILD" ] || echo "petsc4py $PETSC_VERSION $PETSC4PY_BUILD" >> "$NEW/conda-meta/pinned"
+[ "$SLEPC_BUILD" = "-" ] || echo "slepc $SLEPC_VERSION $SLEPC_BUILD" >> "$NEW/conda-meta/pinned"
 "$NEW/bin/python" -m pip install --no-deps -e "$REPO_DIR"
 
-# --- 7. checks -----------------------------------------------------------------------------------------------------
-say "7/7 checking the new environment"
+# --- 9. checks -----------------------------------------------------------------------------------------------------
+say "9/9 checking the new environment"
 CHECK="$BUILD_DIR/check_hpddm.py"
 cat > "$CHECK" <<'EOF'
 import sys
@@ -227,6 +389,11 @@ comm = PETSc.COMM_WORLD
 for name, ok in (("HPDDM", hpddm_available()), ("MUMPS", PETSc.Sys.hasExternalPackage("mumps"))):
     if not ok:
         sys.exit("{} is not available".format(name))
+from slepc4py import SLEPc  # noqa: E402  (slepc4py on the new libslepc)
+try:
+    PETSc.PC().create(PETSc.COMM_SELF).setType("hpddm")     # loads libhpddm_petsc
+except PETSc.Error as e:
+    sys.exit("PCHPDDM is not available ({}): libhpddm_petsc missing or not loadable".format(e))
 # a diagonally dominant 1D operator, 3 right-hand sides: block GMRES with ASM/ILU and with MUMPS LU
 n, k = 200, 3
 A = PETSc.Mat().createAIJ([n, n], nnz=3, comm=comm)
@@ -238,17 +405,26 @@ for i in range(lo, hi):
     if i < n - 1:
         A[i, i + 1] = -1.0
 A.assemble()
-for pc in ("asm", "lu"):
+# PCHPDDM, two levels: subdomain LU, a fully algebraic coarse space from local harmonic extensions (no Neumann
+# matrices needed), MUMPS on the coarse level
+HPDDM_OPTIONS = {"pc_hpddm_harmonic_overlap": 2, "pc_hpddm_levels_1_eps_nev": 4, "pc_hpddm_levels_1_sub_pc_type": "lu",
+                 "pc_hpddm_levels_1_sub_pc_factor_mat_solver_type": "mumps", "pc_hpddm_coarse_pc_type": "lu",
+                 "pc_hpddm_coarse_pc_factor_mat_solver_type": "mumps"}
+for pc in ("asm", "lu", "hpddm"):
     ksp = PETSc.KSP().create(comm)
     ksp.setOperators(A)
     ksp.setType("hpddm")
+    ksp.setOptionsPrefix("c{}_".format(pc))
     opts = PETSc.Options()
-    opts["ksp_hpddm_type"] = "bgmres"
-    opts["ksp_hpddm_variant"] = "right"     # as DRAGonFLy (right or flexible); left + ASM breaks down here
-    ksp.setFromOptions()
-    ksp.getPC().setType(pc)
+    opts["c{}_ksp_hpddm_type".format(pc)] = "bgmres"
+    opts["c{}_ksp_hpddm_variant".format(pc)] = "flexible"   # as DRAGonFLy's block tangent solves
+    opts["c{}_pc_type".format(pc)] = pc
     if pc == "lu":
-        ksp.getPC().setFactorSolverType("mumps")
+        opts["c{}_pc_factor_mat_solver_type".format(pc)] = "mumps"
+    if pc == "hpddm":
+        for key, value in HPDDM_OPTIONS.items():
+            opts["c{}_{}".format(pc, key)] = value
+    ksp.setFromOptions()
     ksp.setTolerances(rtol=1e-10, max_it=1000)
     ksp.setUp()
     B = PETSc.Mat().createDense([[hi - lo, n], [None, k]], comm=comm)
@@ -265,11 +441,15 @@ for pc in ("asm", "lu"):
             pc, ksp.getConvergedReason(), res))
     PETSc.Sys.Print("block GMRES with {}: {} block iterations, relative residual {:.1e}".format(
         pc, ksp.getIterationNumber(), res))
-PETSc.Sys.Print("OK: PETSc {} with HPDDM and MUMPS; dragonfly_sim from {}".format(
-    ".".join(map(str, PETSc.Sys.getVersion())), dragonfly_sim.__file__))
+    if pc == "hpddm":
+        levels = ksp.getPC().getHPDDMComplexities()
+        PETSc.Sys.Print("PCHPDDM complexities (grid, operator): {}".format(levels))
+PETSc.Sys.Print("OK: PETSc {} with HPDDM (KSPHPDDM, PCHPDDM) and MUMPS, SLEPc {}; dragonfly_sim from {}".format(
+    ".".join(map(str, PETSc.Sys.getVersion())), ".".join(map(str, SLEPc.Sys.getVersion())), dragonfly_sim.__file__))
 EOF
 env OMP_NUM_THREADS=1 FI_PROVIDER=tcp "$NEW/bin/mpirun" -n 2 "$NEW/bin/python" "$CHECK" \
   || die "the check of the new environment failed"
+check_source_env "at the end"
 
 if [ "$KEEP_BUILD" != 1 ]; then rm -rf "$BUILD_DIR"; fi
 say "done: conda activate $NEW_ENV  (use its mpirun: \$CONDA_PREFIX/bin/mpirun)"

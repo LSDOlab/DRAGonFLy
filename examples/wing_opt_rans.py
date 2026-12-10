@@ -78,6 +78,7 @@ import argparse
 import json
 import os
 import time
+from types import SimpleNamespace
 
 import numpy as np
 from mpi4py import MPI
@@ -130,25 +131,63 @@ MESH_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "
 
 
 
-def tangent_preconditioner(kind, blr_eps, ordering, extra):
-    """(preconditioner operator, PETSc options) of a tangent / adjoint preconditioner kind: 'compact' (ASM/ILU of
-    A_UU, the model's default), 'lu' (MUMPS LU of the full second-order Jacobian) or 'blr' (its block-low-rank LU,
-    accuracy blr_eps). ordering: 'metis' (sequential analysis, ICNTL(7) = 5, as in the OAT15A study) or 'parmetis'
-    (parallel analysis, ICNTL(28) = 2, ICNTL(29) = 2: the graph is not gathered on one rank). extra: further
-    options (KEY=VALUE strings), applied last."""
+def tangent_preconditioner(kind, blr_eps, ordering, extra, asm_overlap=None, mumps_options=(), factor_precision=None,
+                           hpddm_overlap=2, hpddm_nsv=10):
+    """(preconditioner operator, PETSc options) of a tangent / adjoint preconditioner kind:
+
+      'compact'  ASM/ILU of A_UU, the model's default;
+      'lu'       MUMPS LU of the full second-order Jacobian, one factor distributed over all ranks;
+      'blr'      its block-low-rank LU, accuracy blr_eps;
+      'asm-lu'   ASM on the full Jacobian, one subdomain per rank (overlap asm_overlap, default the model's), each
+                 factored by a sequential MUMPS LU -- memory and factorization time per rank bounded by the
+                 subdomain, no global factor, but more Krylov iterations (no coarse space);
+      'asm-blr'  as 'asm-lu' with BLR subdomain factors, accuracy blr_eps;
+      'hpddm'    PCHPDDM on the full Jacobian: one subdomain per rank with harmonic overlap hpddm_overlap, MUMPS LU of
+                 the subdomains, and a two-level coarse correction from hpddm_nsv right singular vectors per subdomain
+                 (-pc_hpddm_levels_1_svd_nsv: the algebraic coarse space for nonsymmetric operators; the eps_nev form
+                 is for SPD operators and breaks down on the RANS Jacobian), coarse problem by MUMPS LU. Needs a PETSc
+                 whose SLEPc built libhpddm_petsc (install_hpddm_env.sh);
+      'hpddm-blr'  as 'hpddm' with BLR subdomain factors, accuracy blr_eps.
+
+    ordering ('lu', 'blr'): 'metis' (sequential analysis, ICNTL(7) = 5, as in the OAT15A study) or 'parmetis'
+    (parallel analysis, ICNTL(28) = 2, ICNTL(29) = 2: the graph is not gathered on one rank); subdomain factors always
+    use METIS. mumps_options: MUMPS controls as KEY=VALUE without prefix (e.g. icntl_37=1, icntl_23=4000), applied to
+    the global or the subdomain factors. factor_precision 'single': MUMPS factors in single precision (PETSc's
+    -pc_precision; the Krylov method stays in double). extra: further PETSc options (KEY=VALUE), applied last."""
     options = {}
     if kind == "compact":
-        operator = "compact"
-    else:
-        operator = "full"
+        operator, prefix = "compact", None
+    elif kind in ("lu", "blr"):
+        operator, prefix = "full", ""
         options = {"pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}
         if ordering == "metis":
             options["mat_mumps_icntl_7"] = 5
         else:
             options.update(mat_mumps_icntl_28=2, mat_mumps_icntl_29=2)
-        if kind == "blr":
+    elif kind in ("asm-lu", "asm-blr"):
+        operator, prefix = "full", "sub_"
+        options = {"pc_type": "asm", "sub_pc_type": "lu", "sub_pc_factor_mat_solver_type": "mumps",
+                   "sub_mat_mumps_icntl_7": 5}
+        if asm_overlap is not None:
+            options["pc_asm_overlap"] = asm_overlap
+    elif kind in ("hpddm", "hpddm-blr"):
+        operator, prefix = "full", "pc_hpddm_levels_1_sub_"
+        options = {"pc_type": "hpddm", "pc_hpddm_harmonic_overlap": hpddm_overlap,
+                   "pc_hpddm_levels_1_svd_nsv": hpddm_nsv, "pc_hpddm_levels_1_sub_pc_type": "lu",
+                   "pc_hpddm_levels_1_sub_pc_factor_mat_solver_type": "mumps",
+                   "pc_hpddm_levels_1_sub_mat_mumps_icntl_7": 5, "pc_hpddm_coarse_pc_type": "lu",
+                   "pc_hpddm_coarse_pc_factor_mat_solver_type": "mumps"}
+    else:
+        raise ValueError("unknown preconditioner kind {!r}".format(kind))
+    if prefix is not None:
+        if kind.endswith("blr"):
             # BLR factorization and BLR forward/backward solves
-            options.update(mat_mumps_icntl_35=2, mat_mumps_cntl_7=blr_eps)
+            options.update({prefix + "mat_mumps_icntl_35": 2, prefix + "mat_mumps_cntl_7": blr_eps})
+        for kv in mumps_options or []:
+            key, _, value = kv.partition("=")
+            options[prefix + "mat_mumps_" + key.lstrip("-")] = value
+        if factor_precision:
+            options[prefix + "pc_precision"] = factor_precision
     for kv in extra or []:
         key, _, value = kv.partition("=")
         options[key.lstrip("-")] = value
@@ -265,24 +304,38 @@ def benchmark_designs(sim, n_designs, perturbation):
     return designs
 
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def add_problem_arguments(parser):
+    """The command-line arguments of the problem and of its derivative solvers (also used by
+    wing_derivative_study.py)."""
     parser.add_argument("--mesh", default=os.path.join(MESH_DIR, "wing_vol_L3.cgns"),
                         help="the volume mesh (default: meshes/wing_vol_L3.cgns of the repository)")
+    parser.add_argument("--span-sections", type=int, default=5,
+                        help="spanwise FFD sections, the stations of the thickness / camber / twist variables (root to "
+                             "tip; default 5: 4 planform + 8 per section + alpha = 45 design variables; 3 gives 29)")
     parser.add_argument("--warp-err-tol", type=float, default=5e-4,
                         help="kd-tree pruning tolerance of the IDW warp (IDWarp_jax err_tol; default 5e-4, as on the "
                              "hyperreduction_test branch)")
-    parser.add_argument("--maxiter", type=int, default=150, help="SLSQP iterations (default 150)")
-    parser.add_argument("--ftol", type=float, default=1e-6, help="SLSQP ftol (default 1e-6)")
     # derivatives
     parser.add_argument("--derivative-mode", choices=["forward", "reverse"], default="forward",
                         help="forward: stored sensitivities from block tangent solves (default); reverse: adjoint")
-    parser.add_argument("--tangent-pc", choices=["blr", "lu", "compact"], default="blr",
+    parser.add_argument("--tangent-pc", choices=["blr", "lu", "compact", "asm-lu", "asm-blr", "hpddm", "hpddm-blr"], default="blr",
                         help="tangent-solve preconditioner: MUMPS BLR LU (default) or exact LU of the full Jacobian, "
-                             "or ASM/ILU(2) of the compact A_UU")
+                             "ASM/ILU(2) of the compact A_UU, or ASM on the full Jacobian with MUMPS (BLR) subdomain "
+                             "LU (see tangent_preconditioner)")
     parser.add_argument("--blr-eps", type=float, default=1e-4, help="BLR accuracy (MUMPS CNTL(7); default 1e-4)")
     parser.add_argument("--mumps-ordering", choices=["metis", "parmetis"], default="metis",
-                        help="MUMPS analysis: sequential METIS (default) or parallel ParMETIS")
+                        help="MUMPS analysis of the global factor: sequential METIS (default) or parallel ParMETIS")
+    parser.add_argument("--asm-overlap", type=int, default=None,
+                        help="asm-lu / asm-blr: ASM overlap (default: the model's asm_overlap, 1)")
+    parser.add_argument("--hpddm-overlap", type=int, default=2,
+                        help="hpddm / hpddm-blr: harmonic overlap of the subdomains (PCHPDDM's -pc_hpddm_harmonic_overlap)")
+    parser.add_argument("--hpddm-nsv", type=int, default=10,
+                        help="hpddm / hpddm-blr: coarse-space vectors per subdomain (-pc_hpddm_levels_1_svd_nsv)")
+    parser.add_argument("--mumps-option", action="append", default=[], metavar="KEY=VALUE",
+                        help="MUMPS control of the (global or subdomain) factors, without prefix, e.g. icntl_37=1 "
+                             "(compress contribution blocks), icntl_49=1, icntl_14=40, icntl_23=<MB>; repeatable")
+    parser.add_argument("--factor-precision", choices=["double", "single"], default=None,
+                        help="precision of the MUMPS factors (single: about half the factor memory)")
     parser.add_argument("--tangent-ksp-option", action="append", default=[], metavar="KEY=VALUE",
                         help="further PETSc option of the tangent solver (no prefix), e.g. mat_mumps_icntl_14=60; "
                              "repeatable")
@@ -303,34 +356,59 @@ if __name__ == '__main__':
     parser.add_argument("--warp-derivative", choices=["jvp", "fd"], default="jvp",
                         help="mesh-warp derivative of the shape right-hand sides: idwarp-jax's JVP (default) or "
                              "central differences of the warp (less memory)")
-    parser.add_argument("--adjoint-pc", choices=["dgmres", "blr", "lu"], default="dgmres",
+    parser.add_argument("--adjoint-pc", choices=["dgmres", "blr", "lu", "asm-lu", "asm-blr", "hpddm", "hpddm-blr"], default="dgmres",
                         help="reverse mode: DGMRES(200) on ASM/ILU(2) of A_UU (default, the hyperreduction_test "
-                             "setup) or FGMRES with the MUMPS (BLR) LU of the full Jacobian")
-    # benchmark
-    parser.add_argument("--benchmark-designs", type=int, default=0,
-                        help="evaluate this many designs (initial + perturbed) instead of optimizing")
-    parser.add_argument("--perturbation", type=float, default=0.05,
-                        help="benchmark design perturbation as a fraction of each variable's bound range")
-    parser.add_argument("--compare-to", default=None,
-                        help="designs_*.npz of another --benchmark-designs run: compare the derivatives")
-    parser.add_argument("--out-dir", default="wing_opt_rans_benchmark", help="benchmark JSON / npz directory")
-    args = parser.parse_args()
-    comm = MPI.COMM_WORLD
+                             "setup) or FGMRES with the MUMPS (BLR) LU of the full Jacobian, global or per ASM subdomain")
+    return parser
 
-    if args.derivative_mode == "forward" and not args.columns and not hpddm_available():
-        raise SystemExit("this PETSc has no HPDDM, so the tangent solves would run one column at a time: activate an "
-                         "environment built by install_hpddm_env.sh, or pass --columns")
-    if args.warp_derivative == "fd":
-        use_fd_warp_derivative()
-    tag = "{}_{}{}_np{}_{}".format(
-        args.derivative_mode,
-        args.tangent_pc if args.derivative_mode == "forward" else args.adjoint_pc,
-        "{:.0e}".format(args.blr_eps) if "blr" in (args.tangent_pc, args.adjoint_pc) else "",
-        comm.size, time.strftime("%Y%m%d-%H%M%S"))
-    tag = comm.bcast(tag, root=0)
-    PETSc.Sys.Print("wing_opt_rans: {}; {}".format(tag, " ".join(
-        "{}={}".format(k, v) for k, v in sorted(vars(args).items()))))
 
+def configure_derivatives(flow_model, args):
+    """Set flow_model's tangent solver (forward mode: args.tangent_pc, blr_eps, mumps_ordering, tangent_ksp_option,
+    columns, block_*, true_residual_factor, no_warm_start) or adjoint solver (reverse mode: args.adjoint_pc, ...).
+    Can be called again between derivative evaluations to switch the solver: the next evaluation builds a new one."""
+    if args.derivative_mode == "forward":
+        operator, options = tangent_preconditioner(args.tangent_pc, args.blr_eps, args.mumps_ordering,
+                                                   args.tangent_ksp_option, args.asm_overlap, args.mumps_option,
+                                                   args.factor_precision, args.hpddm_overlap, args.hpddm_nsv)
+        flow_model.forward_preconditioner_operator = operator
+        flow_model.forward_ksp_options = options or None
+        flow_model.forward_block_krylov = not args.columns
+        flow_model.forward_block_type = "bgmres"
+        flow_model.forward_block_restart = args.block_restart
+        flow_model.forward_block_max_columns = args.block_max_columns
+        flow_model.forward_block_options = {"ksp_hpddm_orthogonalization": args.block_orthogonalization}
+        flow_model.forward_block_true_residual_factor = args.true_residual_factor
+        flow_model.forward_warm_start = not args.no_warm_start
+        PETSc.Sys.Print("Tangent solves: {}, preconditioner of the {} Jacobian, options {}; block restart {}, "
+                        "at most {} columns per block, true residual limit {:.1e}, warm start {}".format(
+                            "columns" if args.columns else "block GMRES (HPDDM bgmres)", operator, options,
+                            args.block_restart, args.block_max_columns or "all",
+                            args.true_residual_factor * flow_model.linear_residual_accept_limit,
+                            not args.no_warm_start))
+    elif args.adjoint_pc == "dgmres":
+        # DGMRES(200) with 30 deflated vectors instead of FGMRES(200) (examples/benchmark_adjoint_ksp.py)
+        flow_model.adjoint_preconditioner_operator = "compact"
+        flow_model.adjoint_ksp_options = {"ksp_type": "dgmres", "ksp_gmres_restart": 200, "ksp_dgmres_eigen": 30,
+                                          "ksp_dgmres_max_eigen": 60, "ksp_pc_side": "right",
+                                          "ksp_norm_type": "unpreconditioned"}
+    else:
+        operator, options = tangent_preconditioner(args.adjoint_pc, args.blr_eps, args.mumps_ordering,
+                                                   args.tangent_ksp_option, args.asm_overlap, args.mumps_option,
+                                                   args.factor_precision, args.hpddm_overlap, args.hpddm_nsv)
+        flow_model.adjoint_preconditioner_operator = operator
+        flow_model.adjoint_ksp_options = options
+        flow_model.adjoint_warm_start = True
+    if args.derivative_mode == "reverse":
+        PETSc.Sys.Print("Adjoint solves: {}, options {}".format(args.adjoint_pc, flow_model.adjoint_ksp_options))
+
+
+def build_problem(args, comm, tag):
+    """The fuel-burn problem of this script on args.mesh: the flow model (derivatives configured from args), the
+    postprocessor, the shape, the baseline solve and the CSDL graph with its simulator. Returns a SimpleNamespace with
+    sim, flow_model, coeff_model, shape, wing, mesh_info, baseline (moments and limits), constraints [(name, csdl
+    variable, limit, side: +1 lower bound, -1 upper bound, 0 equality)], fuel_burn and monitors {name: csdl
+    variable}: scalar and small quantities (forces, moments, planform, masses, constraint values) that the simulator
+    returns as additional outputs, so they are set after every compute_optimization_functions."""
     # The Simple Transonic Wing's L3 grid: 12 structured blocks in CGNS, read with PyVista and merged
     # into one hexahedral dolfinx mesh in memory (181,152 cells). The boundary conditions in the file
     # are not used; the wall is found geometrically. wing_vol_L2.cgns and wing_vol_L1.cgns are the
@@ -388,11 +466,14 @@ if __name__ == '__main__':
     attack_lower = np.radians(1.)
     attack_upper = np.radians(5.)
 
-    # FFD block: (chord, span, vertical). Three spanwise sections (root, mid-span, tip) are the
-    # stations of the section variables; the chordwise basis is a quartic Bezier (5 control points),
-    # which holds the thickness and camber modes below exactly.
+    # FFD block: (chord, span, vertical). The args.span_sections spanwise sections (default 5; root to
+    # tip) are the stations of the section variables, a quadratic B-spline across the span (3 sections:
+    # one quadratic Bezier); the chordwise basis is a quartic Bezier (5 control points), which holds
+    # the thickness and camber modes below exactly.
     ffd_bspline_deg = [4, 2, 1]
-    ffd_shape = [5, 5, 2]
+    ffd_shape = [5, getattr(args, "span_sections", 5), 2]
+    if ffd_shape[1] < 3:
+        raise ValueError("--span-sections must be at least 3 (quadratic spanwise B-spline)")
     ffd_block_corner_list = [[(-0.1, -1e-8, 0.32), (5.1, -1e-8, -0.3)], [(7.4, 14.1, 0.32), (9.1, 14.1, -0.3)]]
 
     # The shape design variables and their bounds (see shape_design.WingShape).
@@ -406,8 +487,8 @@ if __name__ == '__main__':
     # sections and blended between them (chord error < 1% for taper 0.2-0.5).
     #
     # Section variables are deltas from the baseline, with `modes` chordwise
-    # values at each of the ffd_shape[1] = 5 spanwise sections (root first,
-    # all modes of a section together: 5 x 4 thickness and 5 x 3 camber
+    # values at each of the ffd_shape[1] spanwise sections (root first,
+    # all modes of a section together, with 5 sections: 5 x 4 thickness and 5 x 3 camber
     # values). With xi the local chord fraction and B_m the Bernstein
     # polynomials of degree modes - 1:
     #   thickness: relative change of t/c, sum_m tau_m B_m(xi) (0.1 in every
@@ -477,37 +558,7 @@ if __name__ == '__main__':
     csdl_flow_model.set_adjoint_options(cell_centre_matrix=True, cache_jacobians=True, structured_gradient=True,
                                         cache_jacvec_operators=True)
 
-    if args.derivative_mode == "forward":
-        operator, options = tangent_preconditioner(args.tangent_pc, args.blr_eps, args.mumps_ordering,
-                                                   args.tangent_ksp_option)
-        csdl_flow_model.forward_preconditioner_operator = operator
-        csdl_flow_model.forward_ksp_options = options or None
-        csdl_flow_model.forward_block_krylov = not args.columns
-        csdl_flow_model.forward_block_type = "bgmres"
-        csdl_flow_model.forward_block_restart = args.block_restart
-        csdl_flow_model.forward_block_max_columns = args.block_max_columns
-        csdl_flow_model.forward_block_options = {"ksp_hpddm_orthogonalization": args.block_orthogonalization}
-        csdl_flow_model.forward_block_true_residual_factor = args.true_residual_factor
-        csdl_flow_model.forward_warm_start = not args.no_warm_start
-        PETSc.Sys.Print("Tangent solves: {}, preconditioner of the {} Jacobian, options {}; block restart {}, "
-                        "at most {} columns per block, true residual limit {:.1e}, warm start {}".format(
-                            "columns" if args.columns else "block GMRES (HPDDM bgmres)", operator, options,
-                            args.block_restart, args.block_max_columns or "all",
-                            args.true_residual_factor * csdl_flow_model.linear_residual_accept_limit,
-                            not args.no_warm_start))
-    elif args.adjoint_pc == "dgmres":
-        # DGMRES(200) with 30 deflated vectors instead of FGMRES(200) (examples/benchmark_adjoint_ksp.py)
-        csdl_flow_model.adjoint_ksp_options = {"ksp_type": "dgmres", "ksp_gmres_restart": 200, "ksp_dgmres_eigen": 30,
-                                               "ksp_dgmres_max_eigen": 60, "ksp_pc_side": "right",
-                                               "ksp_norm_type": "unpreconditioned"}
-    else:
-        operator, options = tangent_preconditioner(args.adjoint_pc, args.blr_eps, args.mumps_ordering,
-                                                   args.tangent_ksp_option)
-        csdl_flow_model.adjoint_preconditioner_operator = operator
-        csdl_flow_model.adjoint_ksp_options = options
-        csdl_flow_model.adjoint_warm_start = True
-    if args.derivative_mode == "reverse":
-        PETSc.Sys.Print("Adjoint solves: {}, options {}".format(args.adjoint_pc, csdl_flow_model.adjoint_ksp_options))
+    configure_derivatives(csdl_flow_model, args)
 
     # Moments of the wall force (see DG_postprocessor), both constrained below:
     #   root_bending: about the x direction (chordwise axis) through the origin, on the
@@ -711,7 +762,64 @@ if __name__ == '__main__':
 
     recorder.stop()
 
-    sim = csdl.experimental.JaxSimulator(recorder, gpu=False)
+    # what is worth logging at every design, computed with the objective and constraints (saved additional outputs)
+    monitors = {"L": L, "D": D, "c_l": c_l, "c_d": c_d, "M_root_bending": M_root_bending, "M_pitch": M_pitch,
+                "M_pitch_mac": M_pitch_mac, "fuel_burn": fuel_burn, "take_off_gross_mass": TOGM,
+                "landing_gross_mass": LGM, "cruise_start_mass": cruise_start_mass, "L_over_W_cruise": L_constraint,
+                "wing_loading": wing_loading, "fuel_volume_ratio": fuel_volume_ratio,
+                "spar_box_volume": V_spar_box, "tc_wing": tc_wing, "tc_sections": tc_sections,
+                "x_mac_quarter_chord": x_mac, "area": S_wings, "aspect_ratio": AR, "taper_ratio": taper_ratio,
+                "sweep": sweep, "span": planform["span"], "root_chord": planform["root_chord"]}
+    if getattr(outputs, "D_friction", None) is not None:
+        monitors["D_friction"] = outputs.D_friction
+    for var in monitors.values():
+        var.save()
+    sim = csdl.experimental.JaxSimulator(recorder, gpu=False, additional_outputs=list(monitors.values()))
+    constraints = (  # name, csdl variable, limit, side (+1 lower bound, -1 upper bound, 0 equality)
+        ("L / W_cruise", L_constraint, 1.0, 0.0),
+        ("wing loading [kg/m^2]", wing_loading, wing_loading_limit, -1.0),
+        ("fuel volume ratio", fuel_volume_ratio, 1.0, 1.0),
+        ("M_root_bending", M_root_bending, baseline_moments["root_bending"]["M"], -1.0),
+        ("M_pitch_mac", M_pitch_mac, M_pitch_mac_baseline, 1.0))
+    baseline = dict(moments=baseline_moments, M_pitch_mac=M_pitch_mac_baseline, L=baseline_forces["L"],
+                    D=baseline_forces["D"], root_quarter_chord=root_quarter_chord, attack=attack)
+    return SimpleNamespace(sim=sim, flow_model=csdl_flow_model, coeff_model=csdl_coeff_model, shape=shape,
+                           wing=wing, mesh_info=mesh_info, baseline=baseline, constraints=constraints,
+                           fuel_burn=fuel_burn, monitors=monitors)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_problem_arguments(parser)
+    parser.add_argument("--maxiter", type=int, default=150, help="SLSQP iterations (default 150)")
+    parser.add_argument("--ftol", type=float, default=1e-6, help="SLSQP ftol (default 1e-6)")
+    # benchmark
+    parser.add_argument("--benchmark-designs", type=int, default=0,
+                        help="evaluate this many designs (initial + perturbed) instead of optimizing")
+    parser.add_argument("--perturbation", type=float, default=0.05,
+                        help="benchmark design perturbation as a fraction of each variable's bound range")
+    parser.add_argument("--compare-to", default=None,
+                        help="designs_*.npz of another --benchmark-designs run: compare the derivatives")
+    parser.add_argument("--out-dir", default="wing_opt_rans_benchmark", help="benchmark JSON / npz directory")
+    args = parser.parse_args()
+    comm = MPI.COMM_WORLD
+
+    if args.derivative_mode == "forward" and not args.columns and not hpddm_available():
+        raise SystemExit("this PETSc has no HPDDM, so the tangent solves would run one column at a time: activate an "
+                         "environment built by install_hpddm_env.sh, or pass --columns")
+    if args.warp_derivative == "fd":
+        use_fd_warp_derivative()
+    tag = "{}_{}{}_np{}_{}".format(
+        args.derivative_mode,
+        args.tangent_pc if args.derivative_mode == "forward" else args.adjoint_pc,
+        "{:.0e}".format(args.blr_eps) if any("blr" in pc for pc in (args.tangent_pc, args.adjoint_pc)) else "",
+        comm.size, time.strftime("%Y%m%d-%H%M%S"))
+    tag = comm.bcast(tag, root=0)
+    PETSc.Sys.Print("wing_opt_rans: {}; {}".format(tag, " ".join(
+        "{}={}".format(k, v) for k, v in sorted(vars(args).items()))))
+
+    problem = build_problem(args, comm, tag)
+    sim, csdl_flow_model, mesh_info = problem.sim, problem.flow_model, problem.mesh_info
     log = EvaluationLog(sim, csdl_flow_model, comm)
     if comm.rank == 0:
         os.makedirs(args.out_dir, exist_ok=True)
@@ -776,19 +884,17 @@ if __name__ == '__main__':
             optimizer.print_results()
             # the final design's values, unscaled, and how far each constraint is inside its limit, relative to it
             # (negative: violated; for the lift equality, the relative mismatch)
-            constraints = (  # name, csdl variable, limit, side (+1 lower bound, -1 upper bound, 0 equality)
-                ("L / W_cruise", L_constraint, 1.0, 0.0),
-                ("wing loading [kg/m^2]", wing_loading, wing_loading_limit, -1.0),
-                ("fuel volume ratio", fuel_volume_ratio, 1.0, 1.0),
-                ("M_root_bending", M_root_bending, baseline_moments["root_bending"]["M"], -1.0),
-                ("M_pitch_mac", M_pitch_mac, M_pitch_mac_baseline, 1.0))
             margins = []
-            for name, var, limit, side in constraints:
+            for name, var, limit, side in problem.constraints:
                 value = float(np.ravel(sim[var])[0])
                 margin = (value - limit) / abs(limit)
                 margins.append("{} {:.8f} ({} {:+.3e})".format(name, value, "mismatch" if side == 0. else "margin",
                                                               margin if side == 0. else side * margin))
             PETSc.Sys.Print("Final design, full order: fuel burn {:.2f} kg, {}".format(
-                float(np.ravel(sim[fuel_burn])[0]), ", ".join(margins)))
+                float(np.ravel(sim[problem.fuel_burn])[0]), ", ".join(margins)))
     finally:
         write_results()
+
+
+if __name__ == '__main__':
+    main()
