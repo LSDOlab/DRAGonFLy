@@ -15,6 +15,7 @@ from mpi4py import MPI
 import csdl_alpha as csdl
 
 from dragonfly_sim.core.windtunnel_model import DG_windtunnel_model
+from dragonfly_sim.core.Euler_model import CompressibleEulerModel
 
 from cases import jittered_square
 
@@ -236,3 +237,38 @@ def test_muscl_euler_alpha_derivative(in_tmp_dir):
     w = wt.sim_model.fom_solution_writer
     if w.writer is not None:
         w.writer.close()
+
+
+@pytest.mark.unit_test
+def test_every_model_class_gets_poly_order_gamma_and_model_kwargs(in_tmp_dir):
+    """model_class(mesh, poly_order=, gamma=, **model_kwargs) for every model class: the
+    default Euler model used to drop model_kwargs, and the other classes poly_order. The
+    default poly_order is 0, the only degree in this release."""
+    from dragonfly_sim.core.MUSCL_Euler_model import MUSCLEulerModel
+    from dragonfly_sim.core.RANS_model import CompressibleRANSModel
+    from dragonfly_sim.utils.Euler_utils import llf_flux
+    msh = jittered_square(4)
+    wt = DG_windtunnel_model(msh, BC, mesh_inner_bdry_function=bottom_wall, gamma=1.3,
+                             model_kwargs={'flux_function': llf_flux})
+    assert wt.sim_model.flux_function is llf_flux
+    assert (wt.sim_model.poly_order, wt.sim_model.gamma) == (0, 1.3)
+    for model_class, model_kwargs in ((CompressibleEulerModel, None), (MUSCLEulerModel, None),
+                                      (CompressibleRANSModel, {'Re': 1e3})):
+        with pytest.raises(ValueError, match="0th-order"):
+            DG_windtunnel_model(msh, BC, mesh_inner_bdry_function=bottom_wall, poly_order=1,
+                                model_class=model_class, model_kwargs=model_kwargs)
+
+
+@pytest.mark.unit_test
+def test_quadrature_degree_sets_every_measure(in_tmp_dir):
+    """quadrature_degree, default 3*poly_order + 1, is that of the cell, interior-facet and
+    boundary measures."""
+    for quadrature_degree, expected in ((None, 1), (3, 3)):
+        wt = DG_windtunnel_model(jittered_square(4), BC, mesh_inner_bdry_function=bottom_wall,
+                                 quadrature_degree=quadrature_degree, filename_suffix="test_quadrature")
+        wt.set_up_sim()
+        forms = wt.mesh.form_manager
+        assert forms.cell_metadata == forms.boundary_metadata == {"quadrature_degree": expected}
+        w = wt.sim_model.fom_solution_writer
+        if w.writer is not None:
+            w.writer.close()

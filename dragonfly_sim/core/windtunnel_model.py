@@ -33,7 +33,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
 
     def __init__(self, mesh, boundary_dict, shape_parameterization=None, moments=None,
                  mesh_inner_bdry_function=None, wall_tags=None, symmetry_tags=None,
-                 poly_order=1, gamma=1.4,
+                 poly_order=0, gamma=1.4, quadrature_degree=None,
                  filename_suffix="test",
                  asm_overlap=None, ilu_levels=None,
                  model_class=CompressibleEulerModel, model_kwargs=None,
@@ -55,7 +55,9 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         2. `wall_tags`: the mesh's boundary facet tags (values or names, one or
            several) that are the wall, and `symmetry_tags` those that are
            symmetry planes (slip walls). Every other boundary is far field.
-           In 3D without tags, the symmetry plane is y = 0.
+           In 3D without tags, the symmetry plane is y = 0. With a shape
+           parameterization it must be y = 0 in 3D, and 2D meshes cannot have
+           one: the mesh warp keeps no other symmetry plane.
         3. The shape parameterization's FFD block corners
            (shape_parameterization.inner_boundary_function()), which bound the
            box the inner boundary facets are contained in.
@@ -79,10 +81,17 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         chord of a wing, ("pitch", (0.25, 0., 0.), "pitch"), and its root
         bending moment, ("root_bending", (0.25, 0., 0.), (1., 0., 0.)).
 
+        poly_order: the degree of the DG basis; 0, the only one in this release.
+        quadrature_degree: of every cell and facet integral; default
+        3*poly_order + 1.
+
         model_class / model_kwargs select the flow model: CompressibleEulerModel
-        (the default) or e.g. core.RANS_model.CompressibleRANSModel with
-        model_kwargs={'Re': 6e6}. The body's wall is the model's
-        define_wall_bc (slip for Euler, adiabatic no-slip for RANS).
+        (the default), MUSCLEulerModel, or e.g. core.RANS_model.CompressibleRANSModel
+        with model_kwargs={'Re': 6e6}. Every model class is built as
+        model_class(mesh, poly_order=poly_order, gamma=gamma, **model_kwargs), the
+        default too (e.g. model_kwargs={'flux_function': llf_flux}). The body's
+        wall is the model's define_wall_bc (slip for Euler, adiabatic no-slip for
+        RANS).
 
         reduced_order_model: a core.reduced_order_model.ReducedOrderModel to
         try before every flow solve (see _solve), or None for full-order
@@ -138,11 +147,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         self.mesh = Mesh(mesh, mesh_inner_bdry_function,
                          node_match_tol=self.mesh_node_match_tol,
                          wall_tags=wall_tags, symmetry_tags=symmetry_tags)
-        if model_class is CompressibleEulerModel:
-            _euler_kwargs = dict(poly_order=poly_order, gamma=gamma)
-            self.sim_model = CompressibleEulerModel(self.mesh, **_euler_kwargs)
-        else:
-            self.sim_model = model_class(self.mesh, gamma=gamma, **(model_kwargs or {}))
+        self.sim_model = model_class(self.mesh, poly_order=poly_order, gamma=gamma, **(model_kwargs or {}))
         # TODO: Perhaps split up CompressibleEulerModel into an Euler model class and a solver class that facilitates solver interactions; 
         #       the solver has become so complicated recently that spinning it off into its own class would likely help with code readability
 
@@ -239,6 +244,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
 
         # Discretization and physics-related parameters
         self.poly_order:int = poly_order
+        self.quadrature_degree:int = 3*poly_order + 1 if quadrature_degree is None else int(quadrature_degree)
         self.gamma:float = gamma
         self.boundary_condition_dict = boundary_dict
         self.moments = moments
@@ -251,6 +257,28 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         # global evaluation index of solve_residual_equations
         self.eval_idx = 0
 
+    def _check_symmetry_plane_for_warp(self, symmetry_facets):
+        """The mesh warp keeps only y = 0 a symmetry plane: idwarp_jax mirrors the wall about
+        it and pins the nodes within 1e-6 of it, and WallGeometry and WingShape take the
+        wall's open root there too. With a shape parameterization, a 3D symmetry plane must
+        therefore be y = 0, and a 2D mesh (warped in the x-z plane) cannot have a symmetry line."""
+        comm = self.mesh.mesh.comm
+        y = np.abs(self.mesh.bdry_midpoints[np.asarray(symmetry_facets, dtype=bool), 1])
+        if self.sim_model.dimensions == 2:
+            if comm.allreduce(int(y.size), MPI.SUM):
+                raise ValueError("A shape parameterization cannot be used with a symmetry line in 2D: "
+                                 "the mesh warp does not keep it straight. Leave out symmetry_tags, or "
+                                 "analyse the fixed mesh without a shape parameterization.")
+            return
+        n_off = comm.allreduce(int(np.count_nonzero(y > 1e-6)), MPI.SUM)
+        y_max = comm.allreduce(float(y.max()) if y.size else 0.0, MPI.MAX)
+        if n_off:
+            raise ValueError("With a shape parameterization, the symmetry plane must be y = 0 (the mesh "
+                             "warp mirrors about it, and WallGeometry and WingShape assume it), but {} "
+                             "symmetry facets are off it, up to |y| = {:.3g}. Without symmetry_tags, a 3D "
+                             "mesh is a half model in y >= 0 and every boundary facet at y <= 1e-6 is "
+                             "symmetry.".format(n_off, y_max))
+
     def set_up_sim(self):
         # pass the various tolerances and limits to the Euler sim model
         self.sim_model.residual_conv_limit = self.euler_residual_conv_limit
@@ -262,8 +290,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         # compute boundary facet boolean arrays
         inner_facets = self.mesh.inner_bdry_facet_mask
         
-        # Find the symmetry face facets (only relevant in 3D at the moment)
-        # NOTE: The symmetry plane is currently hardcoded at y=0
+        # The symmetry facets: the symmetry_tags facets, else in 3D the plane y = 0
         has_symmetry = self.mesh.symmetry_facet_mask is not None or self.sim_model.dimensions == 3
         if self.mesh.symmetry_facet_mask is not None:
             symmetry_facets = self.mesh.symmetry_facet_mask  # from the mesh's boundary tags
@@ -271,6 +298,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             symmetry_facets = self.mesh.bdry_midpoints[:, 1] <= 1e-6
         else:
             symmetry_facets = np.array([False]*inner_facets.shape[0])
+        if self.shape_parameterized:
+            self._check_symmetry_plane_for_warp(symmetry_facets)
 
         # Everything that is neither wall nor symmetry plane is far field. The
         # characteristic far-field state decides facet by facet whether the flow
@@ -292,7 +321,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         # Build the boundary facet tags and define the corresponding quadrature measure
         self.mesh.tag_boundary_facets(bdry_meshtags_and_ds_list)
         self.mesh.form_manager.build_boundary_measure(
-            measure_metadata={'quadrature_degree': 3*self.poly_order + 1})
+            measure_metadata={'quadrature_degree': self.quadrature_degree})
 
         self.mesh.configure_output(self.filename_suffix,
                                    deformation=self.shape_parameterized and self.write_mesh_deformation)
@@ -317,7 +346,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
 
         # define the integration measure for the mesh cells and non-boundary facets
         self.mesh.form_manager.build_cell_and_interior_facet_measures(
-            measure_metadata={'quadrature_degree': 3*self.poly_order + 1})
+            measure_metadata={'quadrature_degree': self.quadrature_degree})
 
         # Define the required Dolfinx objects for the simulation, including the initial conditions
         self.sim_model.define_elements_functionspaces()

@@ -27,10 +27,12 @@ from idwarp_jax import build_volume_pts_func
 from idwarp_jax.warp import compute_idwarp_reference_length
 
 import csdl_alpha as csdl
-# ordered_callbacks needs csdl_alpha with ordered custom-operation callbacks (branch
-# mpi_callback_issue); older versions ignore it, and MPI runs give wrong gradients.
-assert hasattr(csdl.CustomExplicitOperation, "ordered_callbacks"), \
-    "csdl_alpha is too old: custom-operation callbacks are not ordered under MPI"
+# ordered_callbacks (here and in DG_windtunnel_model) needs a csdl_alpha that runs custom-
+# operation callbacks in order, as its main branch (setup.py) does. Older versions ignore
+# the attribute, and MPI runs then give wrong gradients.
+if not hasattr(csdl.CustomExplicitOperation, "ordered_callbacks"):
+    raise ImportError("csdl_alpha is too old: its custom-operation callbacks are not ordered under MPI. "
+                      "Install it from its main branch (see setup.py).")
 
 # build_volume_pts_func applies a rigid pitch rotation to its output; pitch 0
 # makes it an exact identity (cos 0 = 1, sin 0 = 0).

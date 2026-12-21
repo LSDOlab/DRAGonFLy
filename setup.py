@@ -50,7 +50,8 @@ setup(
         # install them with conda (see environment.yml)
     ],
     extras_require={
-        'test': ['pytest', 'pytest-cov'],
+        # h5py writes the small CGNS grids of tests/test_mesh_io_utils.py
+        'test': ['pytest', 'pytest-cov', 'h5py'],
         'docs': [
             'sphinx',
             'myst-nb',

@@ -1,10 +1,13 @@
 """
 Mesh.apply_node_motions remembers the design vector it was built for: an equal
 design leaves the mesh (and its listeners and quality check) alone, a different
-one warps again from the baseline.
+one warps again from the baseline. Its validity check compares the sign of each
+cell's Jacobian determinant with the baseline mesh.
 """
 import numpy as np
 import pytest
+import ufl
+import dolfinx
 from mpi4py import MPI
 
 from dragonfly_sim.core.mesh_manager import Mesh
@@ -110,9 +113,36 @@ def test_failed_warp_leaves_no_key(mesh_obj):
 def test_validity_flag_survives_a_skipped_call(mesh_obj):
     mo = mesh_obj
     design = np.array([1.0])
-    # (the unit-square quads have a negative Jacobian determinant by
-    # orientation, so is_valid is False here whatever the motion)
-    valid = mo.apply_node_motions(_motions(mo, 0.01), design=design)
+    valid = mo.apply_node_motions(_mirror(mo), design=design)
     assert valid is False
-    assert mo.apply_node_motions(_motions(mo, 0.01), design=design) is False
+    assert mo.apply_node_motions(_mirror(mo), design=design) is False
     assert mo.n_quality_calls == 1
+
+
+def _mirror(mo):
+    """The node motions that mirror the unit square, x -> 1 - x: every cell is inverted."""
+    x = mo.baseline_nodes[:mo.n_owned_nodes, 0]
+    return np.column_stack([1.0 - 2.0 * x, np.zeros_like(x)])
+
+
+def _det_j_signs(msh):
+    """The signs of the cells' Jacobian determinants, over all ranks."""
+    V0 = dolfinx.fem.functionspace(msh, ("DG", 0))
+    det_j = dolfinx.fem.Function(V0)
+    det_j.interpolate(dolfinx.fem.Expression(ufl.JacobianDeterminant(msh), V0.element.interpolation_points))
+    return sorted(set().union(*msh.comm.allgather(set(np.sign(det_j.x.array).tolist()))))
+
+
+@pytest.mark.parametrize("mirrored", [False, True], ids=["det J < 0", "det J > 0"])
+def test_a_cell_is_inverted_when_its_det_j_changes_sign(mirrored):
+    """Validity compares the sign of each cell's det J with the baseline mesh. dolfinx numbers the
+    unit square's quadrilaterals with det J < 0, and these used to count as inverted as soon as
+    they moved; mirroring the square gives det J > 0."""
+    msh = jittered_square(6, MPI.COMM_WORLD)
+    if mirrored:
+        msh.geometry.x[:, 0] = 1.0 - msh.geometry.x[:, 0]
+    assert _det_j_signs(msh) == ([1.0] if mirrored else [-1.0])
+    mo = Mesh(msh, lambda pts: np.zeros(pts.shape[1], dtype=bool))
+    assert mo.apply_node_motions(_motions(mo, 0.01)) is True
+    assert mo.apply_node_motions(_mirror(mo)) is False
+    assert mo.apply_node_motions(np.zeros_like(_mirror(mo))) is True

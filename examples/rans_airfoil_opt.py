@@ -33,6 +33,13 @@ MESH_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "
 
 
 if __name__ == '__main__':
+    # --check-only: evaluate the model and its total derivatives once, instead of the finite-difference check
+    # (a quick smoke run; tools/refactor/PLAN.md). Without it the script runs as before.
+    import argparse
+    _parser = argparse.ArgumentParser()
+    _parser.add_argument("--check-only", action="store_true",
+                         help="one evaluation and its total derivatives, no finite-difference check")
+    cli = _parser.parse_args()
     mesh_file = sys.argv[1] if len(sys.argv) > 1 else os.path.join(MESH_DIR, "naca0012_cgrid_rans_coarse.xdmf")
     with dolfinx.io.XDMFFile(MPI.COMM_WORLD, mesh_file, "r") as xdmf:
         mesh_from_file = xdmf.read_mesh()
@@ -83,6 +90,11 @@ if __name__ == '__main__':
 
     recorder.stop()
     sim = csdl.experimental.JaxSimulator(recorder, gpu=False)
+    if cli.check_only:
+        sim.run()
+        sim.compute_totals()
+        PETSc.Sys.Print("--check-only: one evaluation and its total derivatives done")
+        raise SystemExit(0)
     PETSc.Sys.Print("starting check_totals...")
     # 1e-6, not airfoil_opt's 1e-5: the RANS forces bend sharply on the 1e-5
     # scale (forward and backward differences there differ by ~0.3%), so a

@@ -159,6 +159,45 @@ def test_windtunnel_without_any_wall_definition_names_the_options():
         DG_windtunnel_model(tagged_square(4), FREESTREAM, poly_order=0)
 
 
+class ShapeStub:
+    """A shape parameterization that only takes the wall: enough for set_up_sim."""
+    def setup(self, *args):
+        pass
+
+
+def tagged_cube(symmetry_y, n=2):
+    """Unit hex cube with facet tags: the bottom z = 0 the wall, the side y = symmetry_y the
+    symmetry plane "sym", the rest untagged (far field)."""
+    msh = dolfinx.mesh.create_unit_cube(MPI.COMM_WORLD, n, n, n, dolfinx.mesh.CellType.hexahedron)
+    msh.topology.create_entities(2)
+    wall = dolfinx.mesh.locate_entities_boundary(msh, 2, lambda x: x[2] < 1e-8)
+    sym = dolfinx.mesh.locate_entities_boundary(msh, 2, lambda x: np.abs(x[1] - symmetry_y) < 1e-8)
+    facets = np.concatenate([wall, sym])
+    values = np.concatenate([np.full(wall.size, BOTTOM, dtype=np.int32), np.full(sym.size, TOP, dtype=np.int32)])
+    order = np.argsort(facets)
+    tags = dolfinx.mesh.meshtags(msh, 2, facets[order], values[order])
+    return attach_facet_tags(msh, tags, {"wall": BOTTOM, "sym": TOP})
+
+
+@pytest.mark.parametrize("msh, message", [(lambda: tagged_square(4), "symmetry line in 2D"),
+                                          (lambda: tagged_cube(1.0), "symmetry plane must be y = 0")],
+                         ids=["2D", "3D off y = 0"])
+def test_mesh_warp_needs_the_symmetry_plane_at_y_0(in_tmp_dir, msh, message):  # noqa: F811
+    """With a shape parameterization, the mesh warp keeps only y = 0 a symmetry plane."""
+    wt = DG_windtunnel_model(msh(), FREESTREAM, ShapeStub(), wall_tags=BOTTOM, symmetry_tags="sym",
+                             filename_suffix="test_tags")
+    with pytest.raises(ValueError, match=message):
+        wt.set_up_sim()
+
+
+def test_mesh_warp_takes_the_symmetry_plane_y_0(in_tmp_dir):  # noqa: F811
+    wt = DG_windtunnel_model(tagged_cube(0.0), FREESTREAM, ShapeStub(), wall_tags=BOTTOM, symmetry_tags="sym",
+                             filename_suffix="test_tags")
+    wt.set_up_sim()
+    assert wt.mesh_warper is not None
+    assert wt.mesh.mesh.comm.allreduce(int(np.sum(wt.mesh.symmetry_facet_mask)), MPI.SUM) == 4
+
+
 # ----------------------------------------------------------------------
 # Reading the tags from files
 # ----------------------------------------------------------------------

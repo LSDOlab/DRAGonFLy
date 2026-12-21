@@ -34,6 +34,13 @@ MESH_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "
 
 
 if __name__ == '__main__':
+    # --check-only / --maxiter: a quick smoke run (tools/refactor/PLAN.md). Without them the script runs as before.
+    import argparse
+    _parser = argparse.ArgumentParser()
+    _parser.add_argument("--check-only", action="store_true",
+                         help="one evaluation and its total derivatives instead of the optimization")
+    _parser.add_argument("--maxiter", type=int, default=150, help="SLSQP iteration limit (default 150)")
+    cli = _parser.parse_args()
     # The Simple Transonic Wing's L3 grid: 12 structured blocks in CGNS, read with PyVista and merged
     # into one hexahedral dolfinx mesh in memory (181,152 cells). The boundary conditions in the file
     # are not used; the wall is found geometrically. wing_vol_L2.cgns and wing_vol_L1.cgns are the
@@ -231,6 +238,11 @@ if __name__ == '__main__':
     recorder.stop()
 
     sim = csdl.experimental.JaxSimulator(recorder, gpu=False)
+    if cli.check_only:
+        sim.run()
+        sim.compute_totals()
+        PETSc.Sys.Print("--check-only: one evaluation and its total derivatives done")
+        raise SystemExit(0)
 
     # PETSc.Sys.Print("starting sim run...")
     # sim.run()
@@ -247,7 +259,7 @@ if __name__ == '__main__':
 
     # modopt writes its outputs into a timestamped folder that every rank would
     # create at once (a FileExistsError race): only rank 0 writes them
-    optimizer = SLSQP(prob, solver_options={'ftol':1e-6, 'maxiter':150},
+    optimizer = SLSQP(prob, solver_options={'ftol':1e-6, 'maxiter':cli.maxiter},
                       turn_off_outputs=mesh_from_file.comm.Get_rank() != 0)
     # optimizer = PySLSQP(prob, solver_options={'acc':1e-8, 'maxiter':100})
 

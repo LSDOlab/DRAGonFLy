@@ -219,7 +219,7 @@ class DG_postprocessor(csdl.CustomExplicitOperation):
             return out
         d_duvec = ufl.derivative(form, self.sim_model.u_vec)
         d_duvec_vec = dolfinx.fem.petsc.assemble_vector(dolfinx.fem.form(d_duvec))
-        d_duvec_vec.assemble()
+        d_duvec_vec.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
 
         PETSc.Sys.Print("{} norm: {}".format(label, d_duvec_vec.norm()))
 

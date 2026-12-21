@@ -35,6 +35,8 @@ from dragonfly_sim.core.Euler_model import CompressibleEulerModel
 from dragonfly_sim.utils.Euler_utils import flux
 from dragonfly_sim.core.form_manager import CELL_TAG, INTERIOR_FACET_TAG
 
+from cases import jittered_square
+
 _MPI_CHILD_ENV = "FORM_MANAGER_TEST_MPI_CHILD"
 
 WALL_TAG = 2
@@ -56,14 +58,11 @@ def build_model(poly_order=0, n=8, comm=None):
     The jitter matters because on a perfectly uniform quad mesh every
     edge of every cell ties exactly, which puts MinCellEdgeLength on a kink
     of min(). Nothing here differentiates through it, but keeping the meshes
-    consistent across the suite avoids a surprise later.
+    consistent across the suite avoids a surprise later. cases.jittered_square
+    moves a node by a function of its position, so every rank moves its copy
+    of a shared node identically.
     """
-    comm = comm if comm is not None else MPI.COMM_WORLD
-    msh = dolfinx.mesh.create_unit_square(
-        comm, n, n, dolfinx.mesh.CellType.quadrilateral)
-    rng = np.random.default_rng(3)
-    msh.geometry.x[:, :2] += 0.01 * rng.standard_normal(
-        (msh.geometry.x.shape[0], 2))
+    msh = jittered_square(n, comm)
 
     mesh_obj = Mesh(msh, lambda pts: np.zeros(pts.shape[1], dtype=bool))
 
@@ -199,6 +198,18 @@ class TestMeasures:
         j_ref = global_sum(comm, np.abs(assemble_mat(
             ufl.derivative(reference, model.u_vec)).to_scipy().data).sum())
         assert j_tagged == j_ref
+
+
+def test_every_rank_has_the_same_mesh():
+    """A ghost node sits where its owner puts it. Per-rank random jitter moved each
+    rank's copy of a shared node differently, so the ranks assembled different meshes."""
+    msh = build_model().mesh_obj.mesh
+    index_map, gdim = msh.geometry.index_map(), msh.geometry.dim
+    n_local = index_map.size_local + index_map.num_ghosts
+    coords = dolfinx.la.vector(index_map, gdim)
+    coords.array[:] = msh.geometry.x[:n_local, :gdim].ravel()
+    coords.scatter_forward()               # the owners' coordinates into the ghost entries
+    np.testing.assert_array_equal(coords.array.reshape(-1, gdim), msh.geometry.x[:n_local, :gdim])
 
 
 @pytest.mark.skipif(shutil.which("mpirun") is None,

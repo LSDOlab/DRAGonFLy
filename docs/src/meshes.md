@@ -94,6 +94,10 @@ Only exterior facets are considered; tagged interior facets are ignored. Facets 
 and untagged exterior facets, are far field. With tags, the symmetry planes are exactly the `symmetry_tags` facets,
 in 2D or 3D, instead of the fixed $y = 0$ plane.
 
+Any symmetry plane works for a flow analysis on a fixed mesh. With a shape parameterization, the mesh warp keeps
+only $y = 0$ a symmetry plane (and `WallGeometry` and `WingShape` assume the wall's root there): in 3D the symmetry
+facets must lie on $y = 0$, and a 2D mesh cannot have a symmetry line. `set_up_sim()` raises an error otherwise.
+
 The same options exist in `examples/flow_analysis.py`: `--wall-tags 2`, and `--symmetry-tags` for a symmetry plane.
 
 ### Which one is used

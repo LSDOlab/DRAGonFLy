@@ -13,10 +13,11 @@ When asking for changes, describe precisely what needs to be fixed.
 ## Tests
 Tests live in `tests/`: files named `test_*.py` with functions named `test_*`, run by pytest. They must work on
 any number of MPI ranks: every collective is called by every rank, and assertions are reduced over the entities
-each rank owns.
+each rank owns. They must also run without any mesh files: `meshes/` is git-ignored and may be empty. Build meshes
+in-process, or write small files at test time.
 
 `tests/cases.py` has small inline cases (a jittered Euler channel, RANS on the unit square, a manufactured RANS
-solution) to build on. `tests/test_euler_regression.py` compares the default Euler forms with a reference
+solution) to build on. `tests/cgns_files.py` writes small structured CGNS grids for the CGNS reader tests. `tests/test_euler_regression.py` compares the default Euler forms with a reference
 generated before the RANS work; regenerate it (`tests/data/make_euler_reference.py`) only after a deliberate,
 reviewed change to the Euler discretization. `tests/manual/make_paraview_check.py` writes a VTX file set for
 checking `FileWriter` output by eye in ParaView; it is not part of the pytest run.

@@ -67,9 +67,11 @@ class CompressibleRANSModel:
         "muscl", "limiter", "limiter_eps", "jacobian_mode", "reconstruction", "wall_distance",
         "wall_tags", "mu_inf_const"))
 
-    def __init__(self, mesh, Re, turbulence_model=None, gamma=1.4, Pr=0.72, Pr_t=0.9,
+    def __init__(self, mesh, Re, turbulence_model=None, poly_order=0, gamma=1.4, Pr=0.72, Pr_t=0.9,
                  viscosity_law="sutherland", T_inf_dim=300.0, sutherland_S_dim=110.4,
                  muscl=True, limiter=None, limiter_eps=1e-2, jacobian_mode="compact_pc"):
+        # poly_order: 0, the only degree (the Euler host rejects others); taken so that
+        # every model class is built the same way (DG_windtunnel_model)
         tm = SpalartAllmarasNeg() if turbulence_model is None else turbulence_model
         if viscosity_law not in ("sutherland", "constant"):
             raise ValueError("viscosity_law must be 'sutherland' or 'constant'")
@@ -88,7 +90,7 @@ class CompressibleRANSModel:
         self.wall_tags = []
         self.mu_inf_const = None
 
-        self.flow = flow = CompressibleEulerModel(mesh, poly_order=0, gamma=gamma,
+        self.flow = flow = CompressibleEulerModel(mesh, poly_order=poly_order, gamma=gamma,
                                                   flux_function=hll_flux, extra_variables=tm.names)
         # solver defaults (see the module docstring)
         flow.use_ptc = True

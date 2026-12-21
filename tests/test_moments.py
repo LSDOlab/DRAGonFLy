@@ -8,6 +8,7 @@ differences, and the values against independent hand-written forms and
 identities of the moment.
 """
 import os
+import re
 
 import numpy as np
 import pytest
@@ -186,6 +187,54 @@ def test_state_and_mesh_derivatives_match_finite_differences(in_tmp_dir):
     wt = make_windtunnel()
     u, _, _ = wt.solve_forward()
     check_state_and_mesh_derivatives(wt, u)
+
+
+@pytest.mark.verification
+def test_state_derivative_adds_the_ghost_contributions(in_tmp_dir):
+    """The state derivative of a functional, assembled on any number of ranks. An interior
+    facet on a partition boundary puts its share into the ghost entry of the neighbouring cell,
+    which must be added to the owner's entry. (A wall integral never does: dolfinx assembles
+    each exterior facet on the rank that owns its cell. So the functional also integrates over
+    the interior facets.) L and D are checked as well."""
+    wt = make_windtunnel()
+    u, _, _ = wt.solve_forward()
+    post, model = wt.postprocessor, wt.sim_model
+    comm = post.mesh_obj.mesh.comm
+    rho = model.u_vec[0]
+    interior = ufl.avg(rho) ** 2 * ufl.dS(domain=post.mesh_obj.mesh)
+
+    def interior_value(state):
+        model.set_u_vec(state)
+        return global_sum(post, interior)
+
+    cases = [("interior", lambda: post._assemble_state_derivative(interior, "dJ_du"), interior_value),
+             ("L", lambda: post.compute_L_deriv(u), lambda state: post.compute_cl(state)[0]),
+             ("D", lambda: post.compute_D_deriv(u), lambda state: post.compute_cd(state)[0])]
+    rng = np.random.default_rng(5)
+    du = rng.standard_normal(u.size) * np.abs(u)
+    eps = 1e-6
+    for name, gradient, value in cases:
+        model.set_u_vec(u)
+        an = comm.allreduce(float(gradient()[:u.size] @ du), MPI.SUM)
+        fd = (value(u + eps*du) - value(u - eps*du)) / (2*eps)
+        assert abs(fd - an) < 1e-7 * abs(an), (name, fd, an)
+
+
+@pytest.mark.verification
+def test_user_guide_postprocessor_snippet_runs(in_tmp_dir):
+    """docs/src/user_guide.md, section 4: the postprocessor built from the model of section 3."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "docs", "src",
+                           "user_guide.md")) as f:
+        snippet = re.search(r"## 4\. Postprocessor\n```python\n(.*?)```", f.read(), re.S).group(1)
+    model = make_windtunnel()
+    namespace = {"model": model, "np": np}
+    exec(snippet, namespace)
+    post = namespace["post"]
+    assert [spec.name for spec in post.moment_specs] == ["pitch"]
+    u, _, _ = model.solve_forward()
+    own = model.postprocessor
+    assert post.compute_moment(u, post.moment_specs[0]) == pytest.approx(
+        own.compute_moment(u, spec_of(own, "pitch")), rel=1e-14)
 
 
 # ----------------------------------------------------------------------

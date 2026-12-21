@@ -1,11 +1,7 @@
 """
-utils/mesh_io_utils: merging structured blocks into 2D quad and 3D hex meshes,
-and the CGNS -> dolfinx path on ONERA's OAT15A grid 1 and the Simple Transonic
-Wing's L3 volume grid (each skipped when the git-ignored meshes/ folder does
-not hold it).
+utils/mesh_io_utils: merging structured blocks into 2D quad and 3D hex meshes, and the CGNS -> dolfinx path on
+a small two-block O-grid around an ellipse that tests/cgns_files.py writes at test time (no mesh files needed).
 """
-import os
-
 import numpy as np
 import pytest
 import ufl
@@ -18,14 +14,27 @@ from dragonfly_sim.utils.mesh_io_utils import (merge_structured_blocks, read_cgn
                                                load_dolfinx_mesh, _signed_areas, _quad_edges,
                                                _center_jacobians, _hex_faces)
 
-MESH_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "meshes")
-OAT15A_GRID1 = os.path.join(MESH_DIR, "ONERA-ONERA-OAT15A-Rizzi", "grid1", "OAT15A_Rizzi_1.cgns")
-needs_grid1 = pytest.mark.skipif(not os.path.isfile(OAT15A_GRID1), reason="OAT15A grid 1 not in meshes/")
-WING_L3 = os.path.join(MESH_DIR, "wing_vol_L3.cgns")
-needs_wing_l3 = pytest.mark.skipif(not os.path.isfile(WING_L3), reason="wing_vol_L3.cgns not in meshes/")
-
+from cgns_files import write_ellipse_o_grid
 
 pytestmark = [pytest.mark.unit_test]
+
+# The O-grid of the CGNS tests: two blocks of 8 x 4 cells around a loop of 16 wall nodes (an ellipse with
+# semi-axes 115 and 10, so the chord is 230), split at the two ends of the chord
+N_LOOP, N_RADIAL, CHORD = 16, 5, 230.0
+
+
+@pytest.fixture
+def o_grid_files(tmp_path):
+    """The planar (one cell thick) and the volume (two cells thick) CGNS file of the O-grid, written by rank 0
+    into a directory every rank sees."""
+    comm = MPI.COMM_WORLD
+    root = comm.bcast(str(tmp_path) if comm.rank == 0 else None, root=0)
+    paths = {"planar": root + "/o_grid_planar.cgns", "volume": root + "/o_grid_volume.cgns"}
+    if comm.rank == 0:
+        write_ellipse_o_grid(paths["planar"], planar=True, n_loop=N_LOOP, n_radial=N_RADIAL)
+        write_ellipse_o_grid(paths["volume"], planar=False, n_loop=N_LOOP, n_radial=N_RADIAL)
+    comm.Barrier()
+    return paths
 
 
 def two_blocks():
@@ -58,29 +67,31 @@ def test_merge_structured_blocks():
     assert np.isclose(area, 2.0)
 
 
-@needs_grid1
-def test_read_oat15a_grid1():
-    data = read_cgns_planar(OAT15A_GRID1)
-    assert len(data["quads"]) == 15872                    # the grids' ReadMe
-    assert data["n_raw_points"] - len(data["points"]) == 2 * 97 + 2 * 33   # 1-to-1 interfaces
-    assert len(data["wall_edges"]) == 96 + 16             # airfoil + blunt trailing edge base
-    assert data["chord"] == 230.0
+def test_read_planar_cgns(o_grid_files):
+    data = read_cgns_planar(o_grid_files["planar"])
+    assert len(data["quads"]) == 2 * (N_LOOP // 2) * (N_RADIAL - 1)
+    # the two blocks' cut lines (one radial node line each) are merged
+    assert data["n_raw_points"] - len(data["points"]) == 2 * N_RADIAL
+    assert len(data["wall_edges"]) == len(data["farfield_edges"]) == N_LOOP
+    assert data["chord"] == CHORD
+    # scaled by the chord, the leading edge at x = 0: the ellipse's thickness is 20 / 230
     wall = data["points"][np.unique(data["wall_edges"])]
     assert wall[:, 0].min() == 0.0 and wall[:, 0].max() == 1.0
-    assert np.abs(wall[:, 1]).max() < 0.1
+    assert np.isclose(np.abs(wall[:, 1]).max(), 10.0 / CHORD)
+    unscaled = read_cgns_planar(o_grid_files["planar"], scale_to_chord=False)
+    assert np.isclose(unscaled["points"][np.unique(unscaled["wall_edges"]), 0].max(), CHORD / 2)
 
 
-@needs_grid1
-def test_load_oat15a_grid1_distributed():
+def test_load_planar_cgns_distributed(o_grid_files):
     comm = MPI.COMM_WORLD
-    msh, info = load_dolfinx_mesh(OAT15A_GRID1, comm)
-    assert msh.topology.index_map(2).size_global == info["n_cells"] == 15872
+    msh, info = load_dolfinx_mesh(o_grid_files["planar"], comm)
+    assert msh.topology.index_map(2).size_global == info["n_cells"] == 2 * (N_LOOP // 2) * (N_RADIAL - 1)
     msh.topology.create_connectivity(1, 2)
     n_ext = comm.allreduce(len(dolfinx.mesh.exterior_facet_indices(msh.topology)), MPI.SUM)
-    assert n_ext == info["n_wall_edges"] + info["n_farfield_edges"]
-    # the same mesh on any number of ranks: total area and wall length
+    assert n_ext == info["n_wall_edges"] + info["n_farfield_edges"] == 2 * N_LOOP
+    # the same mesh on any number of ranks: the total area
     area = comm.allreduce(dolfinx.fem.assemble_scalar(dolfinx.fem.form(1.0 * ufl.dx(msh))), MPI.SUM)
-    serial = read_cgns_planar(OAT15A_GRID1)
+    serial = read_cgns_planar(o_grid_files["planar"])
     assert np.isclose(area, _signed_areas(serial["points"], serial["quads"]).sum(), rtol=1e-12)
 
 
@@ -106,35 +117,31 @@ def test_merge_structured_volume_blocks():
     assert np.isclose(volume, 2.0)
 
 
-@needs_wing_l3
-def test_read_wing_l3():
-    data = read_cgns_volume(WING_L3)
-    assert data["n_blocks"] == 12
-    assert len(data["hexes"]) == 181152 and len(data["points"]) == 187425
-    xdmf_h5 = os.path.join(MESH_DIR, "wing_vol_L3_xdmf.h5")
-    if os.path.isfile(xdmf_h5):
-        # the same mesh as the XDMF conversion: nodes, and cells as node sets
-        import h5py
-        with h5py.File(xdmf_h5, "r") as f:
-            points, hexes = f["data0"][:], f["data1"][:]
-        order, order_x = (np.lexsort(p.T[::-1]) for p in (data["points"], points))
-        np.testing.assert_array_equal(data["points"][order], points[order_x])
-        to_x = np.empty(len(order), dtype=np.int64)
-        to_x[order] = order_x
-        mine, theirs = np.sort(to_x[data["hexes"]], axis=1), np.sort(hexes, axis=1)
-        np.testing.assert_array_equal(mine[np.lexsort(mine.T[::-1])], theirs[np.lexsort(theirs.T[::-1])])
+def test_read_volume_cgns(o_grid_files):
+    data = read_cgns_volume(o_grid_files["volume"])
+    n_cells = 2 * (N_LOOP // 2) * (N_RADIAL - 1) * 2
+    assert data["n_blocks"] == 2 and len(data["hexes"]) == n_cells
+    # the cut faces (one radial node line per span plane and cut) are merged
+    assert data["n_raw_points"] - len(data["points"]) == 2 * N_RADIAL * 3
+    # wall and far field (two cells in span), and the two span ends
+    assert len(data["boundary_faces"]) == 2 * N_LOOP * 2 + 2 * (n_cells // 2)
 
 
-@needs_wing_l3
-def test_load_wing_l3_distributed():
+def test_load_volume_cgns_distributed(o_grid_files):
     comm = MPI.COMM_WORLD
-    msh, info = load_dolfinx_mesh(WING_L3, comm, tdim=3)
-    assert msh.topology.index_map(3).size_global == info["n_cells"] == 181152
+    msh, info = load_dolfinx_mesh(o_grid_files["volume"], comm, tdim=3)
+    assert msh.topology.index_map(3).size_global == info["n_cells"] == 2 * (N_LOOP // 2) * (N_RADIAL - 1) * 2
     msh.topology.create_connectivity(2, 3)
     n_ext = comm.allreduce(len(dolfinx.mesh.exterior_facet_indices(msh.topology)), MPI.SUM)
     assert n_ext == info["n_boundary_faces"]
+    # the same mesh on any number of ranks: the total volume
     volume = comm.allreduce(dolfinx.fem.assemble_scalar(dolfinx.fem.form(1.0 * ufl.dx(msh))), MPI.SUM)
-    assert volume > 0
+    serial = read_cgns_volume(o_grid_files["volume"])
+    element = basix.ufl.element("Lagrange", "hexahedron", 1, shape=(3,))
+    serial_mesh = dolfinx.mesh.create_mesh(MPI.COMM_SELF, serial["hexes"].astype(np.int64), element,
+                                           serial["points"])
+    serial_volume = dolfinx.fem.assemble_scalar(dolfinx.fem.form(1.0 * ufl.dx(serial_mesh)))
+    assert volume > 0 and np.isclose(volume, serial_volume, rtol=1e-12)
 
 
 def test_unsupported_extension():

@@ -24,6 +24,13 @@ MESH_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "
 
 
 if __name__ == '__main__':
+    # --check-only: evaluate the model and its total derivatives once, instead of the finite-difference check
+    # (a quick smoke run; tools/refactor/PLAN.md). Without it the script runs as before.
+    import argparse
+    _parser = argparse.ArgumentParser()
+    _parser.add_argument("--check-only", action="store_true",
+                         help="one evaluation and its total derivatives, no finite-difference check")
+    cli = _parser.parse_args()
     # The Simple Transonic Wing's L3 grid: 12 structured blocks in CGNS, read with PyVista and merged
     # into one hexahedral dolfinx mesh in memory (181,152 cells). The boundary conditions in the file
     # are not used; the wall is found geometrically. wing_vol_L2.cgns and wing_vol_L1.cgns are the
@@ -196,6 +203,11 @@ if __name__ == '__main__':
     recorder.stop()
 
     sim = csdl.experimental.JaxSimulator(recorder, gpu=False)
+    if cli.check_only:
+        sim.run()
+        sim.compute_totals()
+        PETSc.Sys.Print("--check-only: one evaluation and its total derivatives done")
+        raise SystemExit(0)
 
     # PETSc.Sys.Print("starting sim run...")
     # sim.run()

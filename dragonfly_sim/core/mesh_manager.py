@@ -376,8 +376,9 @@ class Mesh():
         ``node_motions`` is (n_owned_nodes, gdim) in geometry-node order.
         Starting from the baseline makes the result depend on this call only,
         so repeated calls do not accumulate. Ghost nodes are updated from
-        their owners. Sets ``is_valid`` (no inverted or zero-volume cell) and
-        returns it. Collective.
+        their owners. Sets ``is_valid`` (no inverted or zero-volume cell: no
+        cell's Jacobian determinant has changed sign from the baseline mesh or
+        vanished) and returns it. Collective.
 
         ``design`` is the (replicated) design-parameter vector that
         ``node_motions`` was computed from. The mesh stays deformed after this
@@ -417,7 +418,8 @@ class Mesh():
     # ==================================================================
 
     def _setup_quality(self):
-        """DG0 fields for the quality metrics apply_node_motions reports."""
+        """DG0 fields for the quality metrics apply_node_motions reports, and the sign of
+        every cell's Jacobian determinant on the baseline mesh."""
         if self._quality is not None:
             return self._quality
         msh = self.mesh
@@ -436,11 +438,21 @@ class Mesh():
                             ufl.MaxCellEdgeLength(msh) / ufl.MinCellEdgeLength(msh))):
             q[name + "_expr"] = dolfinx.fem.Expression(expr, pts)
             q[name] = dolfinx.fem.Function(V0)
+        # A cell is inverted when its det J changes sign from the baseline mesh. That sign need
+        # not be positive: dolfinx numbers its unit square's quadrilaterals with det J < 0. The
+        # signs are taken on the baseline nodes, whatever the nodes are now.
+        x = msh.geometry.x
+        current = x.copy()
+        x[:] = self.baseline_nodes
+        q["jac"].interpolate(q["jac_expr"])
+        q["baseline_jac_sign"] = np.sign(q["jac"].x.array)
+        x[:] = current
         self._quality = q
         return q
 
     def _update_quality(self):
-        """Evaluate, print and (if configured) write the quality metrics; set is_valid."""
+        """Evaluate, print and (if configured) write the quality metrics; set is_valid (no cell's
+        det J has changed sign from the baseline mesh or vanished)."""
         q = self._setup_quality()
         comm = self.mesh.comm
         with q["vol"].x.petsc_vec.localForm() as loc:
@@ -462,6 +474,9 @@ class Mesh():
         max_vol = global_stat("vol", np.max, MPI.MAX, -np.inf)
         min_jac = global_stat("jac", np.min, MPI.MIN, np.inf)
         max_jac = global_stat("jac", np.max, MPI.MAX, -np.inf)
+        # det J in the baseline mesh's orientation: positive in every cell that is not inverted
+        oriented_jac = q["jac"].x.array * q["baseline_jac_sign"]
+        min_oriented_jac = comm.allreduce(float(oriented_jac.min()) if oriented_jac.size else np.inf, op=MPI.MIN)
         min_edge = global_stat("min_edge", np.min, MPI.MIN, np.inf)
         max_edge = global_stat("max_edge", np.max, MPI.MAX, -np.inf)
         max_cell_ar = global_stat("cell_aspect_ratio", np.max, MPI.MAX, -np.inf)
@@ -475,12 +490,13 @@ class Mesh():
         PETSc.Sys.Print("Max cell volume: {:.6e}".format(max_vol))
         PETSc.Sys.Print("Min Jacobian determinant: {:.6e}".format(min_jac))
         PETSc.Sys.Print("Max Jacobian determinant: {:.6e}".format(max_jac))
+        PETSc.Sys.Print("Min Jacobian determinant in the baseline orientation: {:.6e}".format(min_oriented_jac))
         PETSc.Sys.Print("Min edge length: {:.6e}".format(min_edge))
         PETSc.Sys.Print("Max edge length: {:.6e}".format(max_edge))
         PETSc.Sys.Print("Max per-cell aspect ratio: {:.6e}".format(max_cell_ar))
         PETSc.Sys.Print("Mean per-cell aspect ratio: {:.6e}".format(mean_cell_ar))
         PETSc.Sys.Print("Max Global Aspect Ratio proxy (max_edge/min_edge over whole mesh): {:.6e}".format(aspect_ratio))
-        self.is_valid = bool(min_jac > 0)
+        self.is_valid = bool(min_oriented_jac > 0)
         if not self.is_valid:
             PETSc.Sys.Print("WARNING: Mesh has inverted or zero-volume cells!")
         PETSc.Sys.Print("----------------------------")

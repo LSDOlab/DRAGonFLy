@@ -51,9 +51,9 @@ model = DG_windtunnel_model(mesh, boundary_dict, shape, moments=[("pitch", (0.25
                             poly_order=0, filename_suffix="my_case", asm_overlap=1, ilu_levels=1)
 model.set_up_sim()
 ```
-`poly_order=0` is required in this release. The shape parameterization holds the FFD block and the design
-variables with their bounds (see [Shape parameterization](shape_parameterization.md)); the model does not depend
-on which variables they are. `set_up_sim()` tags the boundaries, builds the weak form and the mesh warper
+`poly_order` is the degree of the DG basis; 0, its default, is the only one in this release. The shape
+parameterization holds the FFD block and the design variables with their bounds (see
+[Shape parameterization](shape_parameterization.md)); the model does not depend on which variables they are. `set_up_sim()` tags the boundaries, builds the weak form and the mesh warper
 (`model.mesh_warper`), and sets up the shape parameterization's FFD block (`model.ffd`).
 
 Solver settings are attributes; change them before `set_up_sim()`:
@@ -69,7 +69,8 @@ Constructor options select the flow model:
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `model_class`, `model_kwargs` | `CompressibleEulerModel`, `{}` | e.g. `CompressibleRANSModel`, `{'Re': 6e6}` for SA-neg RANS (see [RANS, time integration and far fields](flow_models.md)); the body becomes an adiabatic no-slip wall |
+| `model_class`, `model_kwargs` | `CompressibleEulerModel`, `{}` | the model is `model_class(mesh, poly_order=poly_order, gamma=gamma, **model_kwargs)`. E.g. `CompressibleRANSModel`, `{'Re': 6e6}` for SA-neg RANS (see [RANS, time integration and far fields](flow_models.md)), where the body becomes an adiabatic no-slip wall; or the default model with `{'flux_function': llf_flux}` |
+| `quadrature_degree` | `3*poly_order + 1` | quadrature degree of every cell and facet integral |
 | `mesh_inner_bdry_function`, `wall_tags`, `symmetry_tags` | `None` | how the wall and symmetry planes are found (see Mesh above) |
 | `reduced_order_model` | `None` | a `ReducedOrderModel` to try before every flow solve (see [Reduced-order modeling](reduced_order_modeling.md)) |
 
@@ -80,10 +81,12 @@ stream on the coarse NACA0012 C-grid at $M = 0.7$); raise it to a few hundred.
 ```python
 from dragonfly_sim.core.postprocessor import DG_postprocessor
 
-post = DG_postprocessor(model.mesh, model.sim_model, model.WALL_TAG, np.array([0.25, 0.]), p_inf_dim=101325.)
+post = DG_postprocessor(model.mesh, model.sim_model, model.WALL_TAG,
+                        moments=[("pitch", (0.25, 0.), "pitch")], p_inf_dim=101325.)
 ```
-The aerodynamic centre argument may be left out (quarter chord). `ref_area_dim` and `ref_chord_dim` override the reference area and chord of the coefficients. `p_inf_dim` and
-`L_ref_dim` only scale the dimensional forces printed to the console.
+`moments` lists the moments to compute, as for the flow model (see [Moments](#moments)); leave it out for the
+forces alone. `ref_area_dim` and `ref_chord_dim` override the reference area and chord of the coefficients.
+`p_inf_dim` and `L_ref_dim` only scale the dimensional forces printed to the console.
 
 ## 5. Design variables and model graph
 Build the CSDL graph between `recorder.start()` and `recorder.stop()`:

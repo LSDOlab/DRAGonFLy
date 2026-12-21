@@ -23,18 +23,25 @@ def allgather_numpy(comm, local_arr, global_size):
     -------
     np.ndarray, float64, shape (global_size,)
         The gathered array, identical on every rank.
+
+    Raises
+    ------
+    ValueError
+        On every rank, if the local lengths do not add up to ``global_size``.
     """
     from mpi4py import MPI
     send = np.ascontiguousarray(local_arr, dtype=np.float64)
+    sendcounts = (np.array([len(send)]) if comm.Get_size() == 1
+                  else np.array(comm.allgather(len(send)), dtype=np.int32))
+    if int(sendcounts.sum()) != global_size:
+        raise ValueError("allgather_numpy: the local arrays have {} entries in all, but global_size "
+                         "is {}".format(int(sendcounts.sum()), global_size))
 
     # Serial fast-path: skip MPI overhead entirely
     if comm.Get_size() == 1:
-        recv = np.empty(global_size, dtype=np.float64)
-        recv[:len(send)] = send
-        return recv
+        return send.copy()
 
     recv       = np.zeros(global_size, dtype=np.float64)
-    sendcounts = np.array(comm.allgather(len(send)), dtype=np.int32)
     displs     = np.concatenate([[0], np.cumsum(sendcounts[:-1])]).astype(np.int32)
     comm.Allgatherv(
         sendbuf=send,
