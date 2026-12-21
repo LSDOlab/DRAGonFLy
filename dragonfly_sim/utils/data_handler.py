@@ -41,6 +41,25 @@ class DataStore():
         # Wall times of the full-order model
         self.FOM_walltime = []
 
+        # Full-order solves solved a second time after a warm-started solve did not converge
+        # (DG_windtunnel_model's fom_restart): (eval_idx, 'warm' or 'cold', |R| after the second solve,
+        # whether it converged)
+        self.fom_restarts = []
+
+        # Wall times of the parts of the derivative evaluations (DG_windtunnel_model._record_derivative_time):
+        # (eval_idx, phase, seconds), one entry per call. Phases:
+        #   'linear_solve'      a tangent (forward mode, all columns of a design) or adjoint solve, its
+        #                       preconditioner setup included
+        #   'pc_setup'          the preconditioner setup within it (a part of 'linear_solve', not in addition)
+        #   'idwarp_jvp'        forward mode: the mesh-warp forward derivatives of the shape right-hand sides
+        #   'idwarp_vjp'        the mesh-warp reverse products (IDWarp_jax.compute_jacvec_product), both modes
+        #   'wall_jacobian'     forward mode: dW/dp of the shape parameterization
+        #   'rhs_dRdx'          forward mode: dR/dx operator and its products with the mesh tangents
+        #   'rhs_dRdalpha'      forward mode: the alpha right-hand side
+        #   'apply_inverse_jacobian', 'residual_jacvec'   the windtunnel's two derivative callbacks in total
+        #                       (they contain the phases above, except idwarp_vjp)
+        self.derivative_times = []
+
         # POD reduced-order model (core/reduced_order_model.py), per ROM solve:
         # wall time, eta, (eval_idx, c_d, c_l, c_m_1, ...) like
         # FOM_force_coefficients, whether eta met the acceptance threshold,

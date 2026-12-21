@@ -15,8 +15,8 @@ optimization's 5 (45 design variables). The design points are drawn from its bou
                 mesh evaluates the same points, so separate runs (Slurm array tasks, one per method) are comparable;
                 --points-file reuses the exact points of an earlier run (its points.npz).
 
-At every point the flow is solved once (compute_optimization_functions, warm-started from the previous point's
-state) and the derivatives (compute_optimization_derivatives) are evaluated once per --methods entry, all at that
+At every point the flow is solved once (compute_optimization_functions, warm-started from the last converged
+point's state, its initial CFL capped by --ptc-warm-cfl-max, and solved once more per --fom-restart if it fails) and the derivatives (compute_optimization_derivatives) are evaluated once per --methods entry, all at that
 flow state. Methods (all of one run share the derivative mode, which the graph depends on):
 
   f_blr<eps>   forward mode: block GMRES (HPDDM) on the tangent right-hand sides (one per design variable),
@@ -27,6 +27,8 @@ flow state. Methods (all of one run share the derivative mode, which the graph d
                (install_hpddm_env.sh). f_asm-lu, f_hpddm-lu: exact subdomain factors
   f_lu         forward mode, exact MUMPS LU preconditioner
   f_compact    forward mode, ASM/ILU(2) of the compact (first-order) Jacobian A_UU
+  f_dgmres     forward mode with the reverse mode's default adjoint solver: DGMRES(200) on ASM/ILU(2) of A_UU, one
+               right-hand side at a time on one KSP (its deflation space carries over from column to column)
   f_columns-<pc>  as f_<pc>, one right-hand side at a time instead of block GMRES
   a_dgmres     reverse mode: DGMRES(200) on ASM/ILU(2) of A_UU (the optimization's default adjoint), one adjoint
                per objective / constraint row (6)
@@ -48,7 +50,10 @@ Output, in --out-dir/<run name>/ (rank 0), written as the run goes (a run that i
                   validity, objective / constraint values, monitors -- forces, moments, masses, planform, ...,
                   memory) and per derivative evaluation (type "derivatives": point, method, wall time, success or
                   error, the solver record of every tangent / adjoint solve of the evaluation (iterations, setup and
-                  solve times, right-hand-side time, true residuals, MUMPS factor size and memory), memory)
+                  solve times, right-hand-side time, true residuals, MUMPS factor size and memory), memory, and
+                  phase_times: the evaluation's wall time split into linear_solve (pc_setup a part of it),
+                  idwarp_jvp / idwarp_vjp (mesh-warp derivatives), wall_jacobian, rhs_dRdx, rhs_dRdalpha and other;
+                  see phase_totals)
   point_NNN.npz   x, f, c, the monitors and, per method, df_<method> (1, n_dv) and dc_<method> (n_c, n_dv)
 
 --time-budget-hours H: the run stops before a point (flow + all methods) or a method that would not finish within H
@@ -97,13 +102,13 @@ def parse_method(name):
     m = METHOD_RE.match(name)
     if m is None:
         raise SystemExit("unknown method {!r}: f_blr<eps>, f_lu, f_asm-blr<eps>, f_asm-lu, f_compact, "
-                         "f_hpddm-blr<eps>, f_hpddm-lu, f_columns-<pc>, a_dgmres, a_blr<eps>, a_lu, a_asm-blr<eps>, a_asm-lu, "
+                         "f_hpddm-blr<eps>, f_hpddm-lu, f_columns-<pc>, f_dgmres, a_dgmres, a_blr<eps>, a_lu, a_asm-blr<eps>, a_asm-lu, "
                          "a_hpddm-blr<eps>, a_hpddm-lu".format(name))
     mode = "forward" if m["mode"] == "f" else "reverse"
     pc = (m["asm"] or "") + ("blr" if m["eps"] else m["pc"])
     if pc == "hpddm-lu":
         pc = "hpddm"
-    if (pc in ("asm-compact", "asm-dgmres", "hpddm-compact", "hpddm-dgmres") or (mode == "forward" and pc == "dgmres")
+    if (pc in ("asm-compact", "asm-dgmres", "hpddm-compact", "hpddm-dgmres")
             or (mode == "reverse" and (pc == "compact" or m["columns"]))):
         raise SystemExit("method {!r}: {} is not a {} method".format(name, (m["columns"] or "") + pc, mode))
     return dict(name=name, derivative_mode=mode, pc=pc, blr_eps=float(m["eps"]) if m["eps"] else None,
@@ -123,6 +128,22 @@ def method_args(args, method):
         a.blr_eps = method["blr_eps"]
     a.no_warm_start = not args.warm_start
     return a
+
+
+def phase_totals(entries, walltime):
+    """{phase: seconds} of one derivative evaluation from data_store.derivative_times entries (eval_idx, phase,
+    seconds), summed per phase, plus 'other': the evaluation's wall time minus linear_solve, idwarp_jvp,
+    idwarp_vjp, wall_jacobian, rhs_dRdx and rhs_dRdalpha (the operator assembly, csdl, the postprocessor and
+    FFD derivatives, ...). pc_setup is a part of linear_solve."""
+    totals = {}
+    for _, phase, seconds in entries:
+        totals[phase] = totals.get(phase, 0.0) + seconds
+    parts = ("linear_solve", "idwarp_jvp", "idwarp_vjp", "wall_jacobian", "rhs_dRdx", "rhs_dRdalpha")
+    out = {p: totals.get(p, 0.0) for p in parts}
+    out["pc_setup"] = totals.get("pc_setup", 0.0)
+    out["other"] = walltime - sum(out[p] for p in parts)
+    out.update({p: t for p, t in totals.items() if p not in out})     # apply_inverse_jacobian, residual_jacvec
+    return out
 
 
 def reset_peak_memory():
@@ -304,7 +325,10 @@ def main():
     def logged_solve_system(*a, **kw):
         r = solve_system(*a, **kw)
         ti = getattr(flow_model.sim_model, "time_integrator", None)
-        flow_log.update(steps=getattr(ti, "last_steady_steps", None), residual_norm=float(r.norm()))
+        steps = getattr(ti, "last_steady_steps", None)
+        if steps is not None and flow_log.get("steps") is not None:     # a restarted solve: both solves' steps
+            steps += flow_log["steps"]
+        flow_log.update(steps=steps, residual_norm=float(r.norm()))
         return r
     flow_model.sim_model.solve_system = logged_solve_system
 
@@ -391,6 +415,7 @@ def main():
         sim.update_design_variables(x)
         flow_log.clear()
         n_fom = len(store.FOM_walltime)
+        n_restarts = flow_model.fom_restarts
         reset_peak_memory()
         t0 = time.perf_counter()
         error = None
@@ -407,7 +432,7 @@ def main():
         ok = error is None and converged and valid
         flow = dict(type="flow", point=k, ok=ok, error=error, walltime=walltime, converged=converged,
                     mesh_valid=valid, ptc_steps=flow_log.get("steps"), residual_norm=flow_log.get("residual_norm"),
-                    rss_gib=rss, peak_rss_gib_sum=peak_sum, peak_rss_gib_max_rank=peak_max,
+                    fom_restarted=flow_model.fom_restarts > n_restarts, rss_gib=rss, peak_rss_gib_sum=peak_sum, peak_rss_gib_max_rank=peak_max,
                     x={v["name"]: x[v["l_ind"]:v["u_ind"]] for v in dv_table})
         if comm.rank == 0 and len(store.FOM_walltime) > n_fom:     # (the data store is kept on rank 0)
             flow.update(fom_walltime=store.FOM_walltime[-1][1],
@@ -421,8 +446,9 @@ def main():
                           **{"monitor_" + n: v for n, v in monitors.items()})
         study.record(flow)
         study.save_point(k, arrays)
-        PETSc.Sys.Print("[study] point {} flow: ok {}, {:.1f} s, PTC steps {}, peak {:.2f} GiB{}".format(
-            k, ok, walltime, flow["ptc_steps"], peak_sum, "" if error is None else ", error " + error))
+        PETSc.Sys.Print("[study] point {} flow: ok {}, {:.1f} s, PTC steps {}{}, peak {:.2f} GiB{}".format(
+            k, ok, walltime, flow["ptc_steps"], " (restarted)" if flow["fom_restarted"] else "", peak_sum,
+            "" if error is None else ", error " + error))
         if not ok:
             continue
 
@@ -440,6 +466,7 @@ def main():
             n_fwd = len(store.forward_sensitivity_stats)
             n_adj = len(store.adjoint_solve_stats)
             n_req = len(store.adjoint_solves)
+            n_times = len(store.derivative_times)
             reset_peak_memory()
             t0 = time.perf_counter()
             error, derivatives = None, None
@@ -461,7 +488,8 @@ def main():
             if comm.rank == 0:
                 rec.update(tangent=store.forward_sensitivity_stats[n_fwd:],
                            adjoint=store.adjoint_solve_stats[n_adj:],
-                           requests=[dict(kind=kind, walltime=w) for _, kind, w in store.adjoint_solves[n_req:]])
+                           requests=[dict(kind=kind, walltime=w) for _, kind, w in store.adjoint_solves[n_req:]],
+                           phase_times=phase_totals(store.derivative_times[n_times:], walltime))
             first_derivatives = False
             if derivatives is not None:
                 study.save_point(k, {"df_" + method["name"]: np.asarray(derivatives["df"], dtype=np.float64),
@@ -469,6 +497,9 @@ def main():
             study.record(rec)
             PETSc.Sys.Print("[study] point {} {}: ok {}, {:.1f} s, peak {:.2f} GiB{}".format(
                 k, method["name"], error is None, walltime, peak_sum, "" if error is None else ", error " + error))
+            if comm.rank == 0:
+                print("[study] point {} {} times: {}".format(k, method["name"], ", ".join(
+                    "{} {:.1f} s".format(n, t) for n, t in rec["phase_times"].items())), flush=True)
         if out_of_time:
             break
 

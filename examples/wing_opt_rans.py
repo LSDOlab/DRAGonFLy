@@ -21,9 +21,10 @@ the angle of attack, at cruise at 10,400 m (rho 0.3926 kg/m^3, T 220.55 K, p 248
 
 The flow model is CompressibleRANSModel (p = 0, Green-Gauss gradients condensed out of Newton, MUSCL, pseudo-transient
 continuation from the free stream); the drag includes the wall friction; the wing wall is adiabatic no-slip, the
-y = 0 symmetry plane slip. Not carried over from the hyperreduction_test branch, whose DRAGonFLy has them and this
-one does not: the IDW weight cache, the capped CFL of warm-started PTC solves and the restart of a failed one
-(fom_restart), and the phase profiling -- solver settings, not part of the problem.
+y = 0 symmetry plane slip. Warm-started PTC solves are handled as on the hyperreduction_test branch: their initial CFL
+is capped (--ptc-warm-cfl-max), a failed one is solved once more (--fom-restart), and only converged solutions become
+the next warm start. Not carried over from that branch: the IDW weight cache and the phase profiling -- solver
+settings, not part of the problem.
 
 Derivatives (--derivative-mode forward, the default): DG_windtunnel_model(derivative_mode='forward') computes the
 sensitivities S = du/dq of the flow state to all n_q = 44 shape parameters and alpha once per design -- n_q tangent
@@ -318,10 +319,13 @@ def add_problem_arguments(parser):
     # derivatives
     parser.add_argument("--derivative-mode", choices=["forward", "reverse"], default="forward",
                         help="forward: stored sensitivities from block tangent solves (default); reverse: adjoint")
-    parser.add_argument("--tangent-pc", choices=["blr", "lu", "compact", "asm-lu", "asm-blr", "hpddm", "hpddm-blr"], default="blr",
+    parser.add_argument("--tangent-pc", choices=["blr", "lu", "compact", "dgmres", "asm-lu", "asm-blr", "hpddm", "hpddm-blr"],
+                        default="blr",
                         help="tangent-solve preconditioner: MUMPS BLR LU (default) or exact LU of the full Jacobian, "
                              "ASM/ILU(2) of the compact A_UU, or ASM on the full Jacobian with MUMPS (BLR) subdomain "
-                             "LU (see tangent_preconditioner)")
+                             "LU (see tangent_preconditioner); dgmres: the reverse mode's default adjoint solver, "
+                             "DGMRES(200) on ASM/ILU(2) of A_UU, one column at a time on one KSP (its deflation "
+                             "space carries over from column to column; implies --columns)")
     parser.add_argument("--blr-eps", type=float, default=1e-4, help="BLR accuracy (MUMPS CNTL(7); default 1e-4)")
     parser.add_argument("--mumps-ordering", choices=["metis", "parmetis"], default="metis",
                         help="MUMPS analysis of the global factor: sequential METIS (default) or parallel ParMETIS")
@@ -359,7 +363,39 @@ def add_problem_arguments(parser):
     parser.add_argument("--adjoint-pc", choices=["dgmres", "blr", "lu", "asm-lu", "asm-blr", "hpddm", "hpddm-blr"], default="dgmres",
                         help="reverse mode: DGMRES(200) on ASM/ILU(2) of A_UU (default, the hyperreduction_test "
                              "setup) or FGMRES with the MUMPS (BLR) LU of the full Jacobian, global or per ASM subdomain")
+    # warm-started full-order solves (as on the hyperreduction_test branch)
+    parser.add_argument("--ptc-warm-cfl-max", type=float, default=1e4,
+                        help="largest initial CFL of a warm-started full-order PTC solve (model.ptc_warm_start_cfl_max; "
+                             "default 1e4; <= 0: no cap). A converged solve ends at CFL 1e8-1e10, where a pseudo step "
+                             "is a plain Newton step; the test3 FOM run's warm start at CFL 2e9 stalled at the wing tip")
+    parser.add_argument("--fom-restart", choices=["warm", "cold", "off"], default="warm",
+                        help="when a warm-started full-order solve does not converge, solve once more: 'warm' from the "
+                             "same warm start with the CFL starting at --fom-restart-cfl0 (default), 'cold' from the "
+                             "free stream, 'off' not at all (DG_windtunnel_model fom_restart)")
+    parser.add_argument("--fom-restart-cfl0", type=float, default=10.0,
+                        help="initial CFL of the 'warm' retry (default 10)")
+    parser.add_argument("--fom-restart-max-steps", type=int, default=400,
+                        help="PTC step budget of the retry (default 400, a cold solve's budget)")
     return parser
+
+
+# DGMRES(200) with 30 deflated vectors instead of FGMRES(200) (examples/benchmark_adjoint_ksp.py), on ASM/ILU(2)
+# of A_UU: the reverse mode's default adjoint solver, and forward mode's --tangent-pc dgmres
+DGMRES_KSP_OPTIONS = {"ksp_type": "dgmres", "ksp_gmres_restart": 200, "ksp_dgmres_eigen": 30,
+                      "ksp_dgmres_max_eigen": 60, "ksp_pc_side": "right", "ksp_norm_type": "unpreconditioned"}
+
+
+def configure_fom_restart(flow_model, args):
+    """Warm-started full-order solves (as on the hyperreduction_test branch): their initial CFL capped
+    (--ptc-warm-cfl-max) and one more solve when they fail (--fom-restart); only converged solutions become the next
+    warm start (DG_windtunnel_model._keeps_warm_start). Call after set_up_sim()."""
+    flow_model.sim_model.ptc_warm_start_cfl_max = args.ptc_warm_cfl_max if args.ptc_warm_cfl_max > 0 else None
+    flow_model.fom_restart = None if args.fom_restart == "off" else args.fom_restart
+    flow_model.fom_restart_cfl0 = args.fom_restart_cfl0
+    flow_model.fom_restart_max_steps = args.fom_restart_max_steps
+    PETSc.Sys.Print("Full-order PTC: warm-start CFL cap {}, restart after a failed warm-started solve: {} (CFL0 {:g}, "
+                    "{} steps)".format(flow_model.sim_model.ptc_warm_start_cfl_max, args.fom_restart,
+                                       args.fom_restart_cfl0, args.fom_restart_max_steps))
 
 
 def configure_derivatives(flow_model, args):
@@ -367,12 +403,22 @@ def configure_derivatives(flow_model, args):
     columns, block_*, true_residual_factor, no_warm_start) or adjoint solver (reverse mode: args.adjoint_pc, ...).
     Can be called again between derivative evaluations to switch the solver: the next evaluation builds a new one."""
     if args.derivative_mode == "forward":
-        operator, options = tangent_preconditioner(args.tangent_pc, args.blr_eps, args.mumps_ordering,
-                                                   args.tangent_ksp_option, args.asm_overlap, args.mumps_option,
-                                                   args.factor_precision, args.hpddm_overlap, args.hpddm_nsv)
+        columns = args.columns
+        if args.tangent_pc == "dgmres":
+            # one column at a time: DGMRES is not a block method (a ksp_type other than hpddm also turns the
+            # block solve off in the model, _block_tangent_unavailable_reason)
+            operator, options = "compact", dict(DGMRES_KSP_OPTIONS)
+            for kv in args.tangent_ksp_option or []:
+                key, _, value = kv.partition("=")
+                options[key.lstrip("-")] = value
+            columns = True
+        else:
+            operator, options = tangent_preconditioner(args.tangent_pc, args.blr_eps, args.mumps_ordering,
+                                                       args.tangent_ksp_option, args.asm_overlap, args.mumps_option,
+                                                       args.factor_precision, args.hpddm_overlap, args.hpddm_nsv)
         flow_model.forward_preconditioner_operator = operator
         flow_model.forward_ksp_options = options or None
-        flow_model.forward_block_krylov = not args.columns
+        flow_model.forward_block_krylov = not columns
         flow_model.forward_block_type = "bgmres"
         flow_model.forward_block_restart = args.block_restart
         flow_model.forward_block_max_columns = args.block_max_columns
@@ -381,16 +427,13 @@ def configure_derivatives(flow_model, args):
         flow_model.forward_warm_start = not args.no_warm_start
         PETSc.Sys.Print("Tangent solves: {}, preconditioner of the {} Jacobian, options {}; block restart {}, "
                         "at most {} columns per block, true residual limit {:.1e}, warm start {}".format(
-                            "columns" if args.columns else "block GMRES (HPDDM bgmres)", operator, options,
+                            "columns" if columns else "block GMRES (HPDDM bgmres)", operator, options,
                             args.block_restart, args.block_max_columns or "all",
                             args.true_residual_factor * flow_model.linear_residual_accept_limit,
                             not args.no_warm_start))
     elif args.adjoint_pc == "dgmres":
-        # DGMRES(200) with 30 deflated vectors instead of FGMRES(200) (examples/benchmark_adjoint_ksp.py)
         flow_model.adjoint_preconditioner_operator = "compact"
-        flow_model.adjoint_ksp_options = {"ksp_type": "dgmres", "ksp_gmres_restart": 200, "ksp_dgmres_eigen": 30,
-                                          "ksp_dgmres_max_eigen": 60, "ksp_pc_side": "right",
-                                          "ksp_norm_type": "unpreconditioned"}
+        flow_model.adjoint_ksp_options = dict(DGMRES_KSP_OPTIONS)
     else:
         operator, options = tangent_preconditioner(args.adjoint_pc, args.blr_eps, args.mumps_ordering,
                                                    args.tangent_ksp_option, args.asm_overlap, args.mumps_option,
@@ -553,6 +596,7 @@ def build_problem(args, comm, tag):
     # One solution frame per design (CSDL evaluates each design twice)
     csdl_flow_model.write_once_per_design = True
     csdl_flow_model.set_up_sim()
+    configure_fom_restart(csdl_flow_model, args)
     # The derived-field Jacobians, the dR/dx operator and the cell-centre matrix built once per design
     # (examples/benchmark_adjoint_options.py); the forward mode's right-hand sides use the same dR/dx operator.
     csdl_flow_model.set_adjoint_options(cell_centre_matrix=True, cache_jacobians=True, structured_gradient=True,

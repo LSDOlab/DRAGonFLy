@@ -98,7 +98,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                  filename_suffix="test",
                  asm_overlap=None, ilu_levels=None,
                  model_class=CompressibleEulerModel, model_kwargs=None,
-                 reduced_order_model=None, derivative_mode='reverse', mesh_warp_err_tol=None):
+                 reduced_order_model=None, derivative_mode='reverse', mesh_warp_err_tol=None,
+                 fom_restart='warm', fom_restart_cfl0=10.0, fom_restart_max_steps=None):
         """
         boundary_dict: the free-stream state {'rho', 'p', 'M', 'alpha'} (density,
         pressure, Mach number, angle of attack in rad). The whole outer boundary
@@ -172,9 +173,31 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         Forward mode does not yet support a reduced_order_model.
         mesh_warp_err_tol: the kd-tree pruning tolerance of the IDW mesh warp
         (IDWarp_jax err_tol); None keeps IDWarp_jax's default.
+        fom_restart: what to do when a full-order solve that started from the
+        previous solution (the warm start) does not converge; it is solved once
+        more:
+          'warm' (default): from the same warm start, with the PTC CFL starting
+              at fom_restart_cfl0 (default 10) instead of the previous solve's
+              final CFL, so that the first steps are damped pseudo-time steps
+              rather than plain Newton steps (needs model.use_ptc; a Newton
+              solve is not retried);
+          'cold': from the free stream, the CFL starting at the flow model's
+              cfl0;
+          None: not retried.
+        A design that fails the second time too is reported unconverged. Only
+        converged solutions become the next solve's warm start
+        (_keeps_warm_start).
+        fom_restart_max_steps: the step budget of the second solve (None: the
+        flow model's max_newton_iterations).
         """
         super().__init__()
         self.mesh_warp_err_tol = None if mesh_warp_err_tol is None else float(mesh_warp_err_tol)
+        if fom_restart not in ('warm', 'cold', None):
+            raise ValueError("fom_restart must be 'warm', 'cold' or None, not {!r}".format(fom_restart))
+        self.fom_restart = fom_restart
+        self.fom_restart_cfl0 = float(fom_restart_cfl0)
+        self.fom_restart_max_steps = None if fom_restart_max_steps is None else int(fom_restart_max_steps)
+        self.fom_restarts = 0               # how many full-order solves were solved a second time
 
         if derivative_mode not in ('reverse', 'forward'):
             raise ValueError("derivative_mode must be 'reverse' or 'forward', got {!r}".format(
@@ -474,6 +497,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                                           **({} if self.mesh_warp_err_tol is None
                                              else {"err_tol": self.mesh_warp_err_tol}))
 
+            self.mesh_warper.derivative_timer = self._record_derivative_time
             PETSc.Sys.Print("Initialized mesh warping object")
 
             # The shape parameterization gets the wall nodes (replicated, in the
@@ -639,9 +663,17 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         solution, converged = self._solve(
             self._parameter_vector(None, self.sim_model.farfield_conditions['alpha']))
         self.sim_model.last_solve_converged = converged
-        if np.isfinite(np.linalg.norm(solution)):
+        if self._keeps_warm_start(solution, converged):
             self.previous_solution = solution
         return solution, converged, self.postprocessor.forces_and_coefficients(solution)
+
+    def _keeps_warm_start(self, solution, converged):
+        """Whether a solution becomes the warm start of the next solve: when it converged and is finite (the
+        first one when finite). A solve that failed at a hard design ends in a state the next design's
+        solve may not recover from (e.g. a pressure at the positivity floor), even at a design that converged
+        before. Collective."""
+        finite = np.isfinite(np.linalg.norm(solution))
+        return bool(finite and (converged or self.previous_solution is None))
 
     def solve_residual_equations(self, input_vals, output_vals):
         # Define inputs
@@ -683,12 +715,12 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         PETSc.Sys.Print("setting u_vec output...")
         output_vals['u_vec'] = solution_output
 
-        # Warm start: keep the accepted solution unless it has blown up
-        if np.isfinite(np.linalg.norm(solution_output)):
+        # Warm start: keep the accepted solution if it converged (_keeps_warm_start)
+        if self._keeps_warm_start(solution_output, solution_converged):
             PETSc.Sys.Print("Updating warm start solution")
             self.previous_solution = solution_output
         else:
-            PETSc.Sys.Print("Not updating warm start solution, using previous value")
+            PETSc.Sys.Print("Not updating warm start solution (the solve did not converge), using the previous one")
 
         design = np.concatenate([[alpha], np.ravel(shape_parameters)
                                  if shape_parameters is not None else []])
@@ -819,6 +851,49 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         return "".join(", c_m_{}: {}".format(spec.name, c)
                        for spec, c in zip(self.postprocessor.moment_specs, coefficients))
 
+    def _restart_needed(self, initial_condition):
+        """A warm-started solve (from a previous solution, not the free stream) that did not converge,
+        with a restart mode that applies to this flow model."""
+        if self.fom_restart is None or initial_condition is None or self.sim_model.solver_converged:
+            return False
+        if self.fom_restart == 'warm' and not getattr(self.sim_model, 'use_ptc', False):
+            PETSc.Sys.Print("WARNING: the warm-started FOM solve did not converge; not retried (fom_restart='warm' "
+                            "needs a PTC solve)")
+            return False
+        return True
+
+    def _fom_restart(self, initial_condition, residual_norm):
+        """Solve once more (fom_restart): 'warm' from the same warm start with the CFL starting at
+        fom_restart_cfl0, 'cold' from the free stream; within fom_restart_max_steps. Returns |R|."""
+        sim = self.sim_model
+        mode = self.fom_restart
+        self.fom_restarts += 1
+        PETSc.Sys.Print("WARNING: the warm-started FOM solve did not converge (|R| = {:.6e}); retrying {} "
+                        "(restart {})".format(residual_norm, "from the same warm start at CFL {:g}".format(
+                            self.fom_restart_cfl0) if mode == 'warm' else "from the free stream",
+                            self.fom_restarts))
+        sim.interpolate_solution_vector(initial_condition if mode == 'warm' else None)
+        sim.u_vec.x.scatter_forward()
+        saved = (sim.max_newton_iterations, getattr(sim, 'ptc_settings', None), getattr(sim, 'ptc_warm_start', None))
+        if self.fom_restart_max_steps is not None:
+            sim.max_newton_iterations = self.fom_restart_max_steps
+        if mode == 'warm':
+            # start at fom_restart_cfl0, not at the previous solve's final CFL
+            sim.ptc_settings = {**(saved[1] or {}), 'cfl0': self.fom_restart_cfl0}
+            sim.ptc_warm_start = False
+        try:
+            residual_norm = sim.solve_system().norm()
+        finally:
+            sim.max_newton_iterations = saved[0]
+            if mode == 'warm':
+                sim.ptc_settings, sim.ptc_warm_start = saved[1], saved[2]
+        converged = bool(sim.solver_converged)
+        if self.mesh.mesh.comm.Get_rank() == 0:
+            self.data_store.fom_restarts.append((self.eval_idx, mode, float(residual_norm), converged))
+        PETSc.Sys.Print("FOM restart ({}) {} (|R| = {:.6e})".format(
+            mode, "converged" if converged else "did NOT converge either", residual_norm))
+        return residual_norm
+
     def _run_fom_solve(self):
         # Run the FOM model and output its solution
 
@@ -837,6 +912,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         else:
             self.sim_model.set_up_solver()
             residual_norm = self.sim_model.solve_system().norm()
+            if self._restart_needed(initial_condition):
+                residual_norm = self._fom_restart(initial_condition, residual_norm)
         fom_converged = self.sim_model.solver_converged
         eta = self.sim_model.relative_residual_norm(residual_norm)
         solution_fom = self.sim_model.u_vec.x.petsc_vec.getArray().copy()
@@ -962,7 +1039,9 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             set_petsc_vec_array(self._d_output_petsc, d_outputs['u_vec'])
 
             # solve the transposed linear system and output the solution
+            pre_solve = perf_counter()
             self._adj_solver.solveTranspose(self._d_output_petsc, self._d_residual_petsc)
+            self._record_derivative_time("linear_solve", perf_counter() - pre_solve)
 
             rnorm = self._adj_solver.getResidualNorm()
             PETSc.Sys.Print("adj_ solve: {} iterations, residual norm {} [{}]".format(
@@ -990,6 +1069,12 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         else:
             raise ValueError("mode must be 'fwd' or 'rev', got {!r}".format(mode))
 
+    def _record_derivative_time(self, phase, seconds):
+        """One entry (eval_idx, phase, seconds) of data_store.derivative_times (rank 0; see DataStore for the
+        phases)."""
+        if self.mesh.mesh.comm.Get_rank() == 0:
+            self.data_store.derivative_times.append((self.eval_idx - 1, phase, float(seconds)))
+
     def _log_adjoint(self, kind, start_time):
         # which adjoint ('rom' or 'fom') the derivative of the last evaluation
         # used, and its wall time; 'stored_fwd' is a request answered from the
@@ -998,6 +1083,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         walltime = perf_counter() - start_time
         if self.mesh.mesh.comm.Get_rank() == 0:
             self.data_store.adjoint_solves += [(self.eval_idx - 1, kind, walltime)]
+        self._record_derivative_time("apply_inverse_jacobian", walltime)
         PETSc.Sys.Print("apply_inverse_jacobian total time ({} adjoint): {}".format(kind, walltime))
 
     def _condensed_adjoint(self, d_outputs, d_residuals, state_key):
@@ -1044,6 +1130,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         solve_time = perf_counter() - pre_solve
         PETSc.Sys.Print("adj_ timing: preconditioner setup {:.2f} s, Krylov solve {:.2f} s".format(
             setup_time, solve_time))
+        self._record_derivative_time("linear_solve", setup_time + solve_time)
+        self._record_derivative_time("pc_setup", setup_time)
         rnorm = ksp.getResidualNorm()
         reason = ksp_converged_reason_name(ksp.getConvergedReason())
         PETSc.Sys.Print("adj_ solve: {} iterations, residual norm {} [{}]".format(
@@ -1267,6 +1355,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         total_compute_jacvec_product_time = post_compute_jacvec_product_time - pre_compute_jacvec_product_time
 
         PETSc.Sys.Print("compute_jacvec_product total time: {}".format(total_compute_jacvec_product_time))
+        self._record_derivative_time("residual_jacvec", total_compute_jacvec_product_time)
 
     # ---- partial derivatives of the residual -------------------------------
     def _linearize(self, input_vals, u_vec=None):
@@ -1807,6 +1896,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         pre_time = perf_counter()
         mesh_node_motions = input_vals['mesh_node_motions'] if 'mesh_node_motions' in input_vals else None
         alpha = input_vals['alpha'][0]
+        phase = dict(wall_jacobian=0.0, idwarp_jvp=0.0, rhs_dRdx=0.0, rhs_dRdalpha=0.0)
 
         columns, layout = [], []
         if mesh_node_motions is not None:
@@ -1814,23 +1904,38 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                 raise RuntimeError("derivative_mode='forward' with a shape parameterization needs the "
                                    "mesh node motions of deform_mesh()")
             shape_parameters = np.asarray(input_vals['shape_parameters'], dtype=np.float64)
+            t0 = perf_counter()
             W, dW_dp = self._wall_jacobian_fn(shape_parameters)
+            phase['wall_jacobian'] += perf_counter() - t0
+            t0 = perf_counter()
             dr_dxmesh, destroy = self._dR_dx_operator(u_vec, alpha, mesh_node_motions)
+            phase['rhs_dRdx'] += perf_counter() - t0
             for j in range(dW_dp.shape[1]):
+                t0 = perf_counter()
                 dX = self.mesh_warper.jacvec_forward(W, dW_dp[:, j].reshape(W.shape))
+                t1 = perf_counter()
                 columns.append(-self._dR_dx_apply(dr_dxmesh, dX))
+                phase['idwarp_jvp'] += t1 - t0
+                phase['rhs_dRdx'] += perf_counter() - t1
+            t0 = perf_counter()
             if destroy:
                 destroy_chained_operator(dr_dxmesh)
+            phase['rhs_dRdx'] += perf_counter() - t0
             layout.append(('shape_parameters', slice(0, dW_dp.shape[1]), shape_parameters.shape))
         n_p = len(columns)
+        t0 = perf_counter()
         columns.append(-self._dR_dalpha_local(u_vec, alpha, mesh_node_motions))
+        phase['rhs_dRdalpha'] += perf_counter() - t0
         layout.append(('alpha', slice(n_p, n_p + 1), (1,)))
         B = np.column_stack(columns)
         rhs_time = perf_counter() - pre_time
 
         warm = self._forward_warm
         X0 = warm if (self.forward_warm_start and warm is not None and warm.shape == B.shape) else None
+        t0 = perf_counter()
         S, iterations = self._tangent_solve(B, state_key, X0)
+        phase['linear_solve'] = perf_counter() - t0
+        phase['pc_setup'] = float((self._tangent_record or {}).get('setup_time', 0.0))
 
         cache = self._forward_cache
         cache['S'], cache['layout'] = S, layout
@@ -1843,16 +1948,23 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         walltime = perf_counter() - pre_time
         method = self._last_tangent_method
         record = dict(self._tangent_record or {}, eval_idx=self.eval_idx - 1, rhs_time=rhs_time,
-                      walltime=walltime, warm_start=X0 is not None)
+                      walltime=walltime, warm_start=X0 is not None, phase_times=dict(phase))
+        for name, seconds in phase.items():
+            if name != 'wall_jacobian' or mesh_node_motions is not None:
+                self._record_derivative_time(name, seconds)
         if self.mesh.mesh.comm.Get_rank() == 0:
             self.data_store.forward_sensitivity_solves += [
                 (self.eval_idx - 1, B.shape[1], iterations, walltime)]
             self.data_store.forward_sensitivity_methods += [method]
             self.data_store.forward_sensitivity_stats += [record]
         PETSc.Sys.Print("forward sensitivities: {} right-hand sides ({}, {}), Krylov iterations {} "
-                        "(total {}), {:.2f} s ({:.2f} s right-hand sides)".format(
+                        "(total {}), {:.2f} s ({:.2f} s right-hand sides: IDWarp JVP {:.2f} s, dR/dx {:.2f} s, "
+                        "wall Jacobian {:.2f} s, dR/dalpha {:.2f} s; linear solve {:.2f} s, of it preconditioner "
+                        "setup {:.2f} s)".format(
                             B.shape[1], method, "warm start" if X0 is not None else "zero initial guess",
-                            iterations, sum(iterations), walltime, rhs_time))
+                            iterations, sum(iterations), walltime, rhs_time, phase['idwarp_jvp'],
+                            phase['rhs_dRdx'], phase['wall_jacobian'], phase['rhs_dRdalpha'],
+                            phase['linear_solve'], phase['pc_setup']))
         return S, layout
 
     def _stored_sensitivity_products(self, input_vals, u_vec, d_inputs, g):

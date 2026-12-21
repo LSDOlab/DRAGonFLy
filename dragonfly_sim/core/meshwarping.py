@@ -175,6 +175,9 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         **idwarp_kwargs,
     ):
         super().__init__()
+        # derivative_timer(phase, seconds), if set (DG_windtunnel_model sets it): told the wall time of every
+        # derivative product, phase 'idwarp_jvp' or 'idwarp_vjp'
+        self.derivative_timer = None
 
         self.mesh = mesh_obj
         comm = self.mesh.mesh.comm
@@ -661,6 +664,8 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
             else:
                 d_outputs["mesh_node_motions"] = self.jacvec_forward(input_vals["bdry_motions"], d_in)
             PETSc.Sys.Print("[IDWarp_jax] forward: {:.2f} s".format(perf_counter() - t0))
+            if self.derivative_timer is not None:
+                self.derivative_timer("idwarp_jvp", perf_counter() - t0)
             self._log_memory("after compute_jacvec_product")
             return
 
@@ -698,6 +703,8 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
             PETSc.Sys.Print(
                 "[IDWarp_jax] reverse: |grad| = {:.6e}, {:.2f} s".format(
                     float(np.linalg.norm(grad_combined)), perf_counter() - t0))
+            if self.derivative_timer is not None:
+                self.derivative_timer("idwarp_vjp", perf_counter() - t0)
 
         else:
             raise ValueError("mode must be 'fwd' or 'rev', got {!r}".format(mode))
