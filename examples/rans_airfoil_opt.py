@@ -9,12 +9,11 @@ through the reconstructed gradient, the cell centres and the wall distance,
 so check_totals compares exact analytic totals against finite differences.
 
 Needs a wall-resolved mesh (first cell ~1e-5 chords), e.g. the coarse
-9,480-cell C-grid in meshes/naca0012_cgrid_rans_coarse.xdmf:
+9,480-cell C-grid in meshes/naca0012_cgrid_rans_coarse.xdmf (the default):
 
-    OMP_NUM_THREADS=1 mpirun -n 4 python rans_airfoil_opt.py
+    OMP_NUM_THREADS=1 mpirun -n 4 python rans_airfoil_opt.py [mesh.xdmf]
 """
 import os
-import sys
 
 import numpy as np
 from mpi4py import MPI
@@ -33,14 +32,16 @@ MESH_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "
 
 
 if __name__ == '__main__':
-    # --check-only: evaluate the model and its total derivatives once, instead of the finite-difference check
-    # (a quick smoke run; tools/refactor/PLAN.md). Without it the script runs as before.
+    # --check-only: one evaluation and its total derivatives, instead of the finite-difference check
+    # (a quick smoke run)
     import argparse
     _parser = argparse.ArgumentParser()
+    _parser.add_argument("mesh", nargs="?", default=os.path.join(MESH_DIR, "naca0012_cgrid_rans_coarse.xdmf"),
+                         help="mesh file (default: meshes/naca0012_cgrid_rans_coarse.xdmf)")
     _parser.add_argument("--check-only", action="store_true",
                          help="one evaluation and its total derivatives, no finite-difference check")
     cli = _parser.parse_args()
-    mesh_file = sys.argv[1] if len(sys.argv) > 1 else os.path.join(MESH_DIR, "naca0012_cgrid_rans_coarse.xdmf")
+    mesh_file = cli.mesh
     with dolfinx.io.XDMFFile(MPI.COMM_WORLD, mesh_file, "r") as xdmf:
         mesh_from_file = xdmf.read_mesh()
 

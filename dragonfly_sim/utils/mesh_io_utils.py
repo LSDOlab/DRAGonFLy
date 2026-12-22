@@ -308,7 +308,7 @@ def attach_facet_tags(mesh, facet_tags, tag_names=None):
     return mesh
 
 
-def _cgns_facet_tags(mesh, edge_sets, comm):
+def _cgns_facet_tags(mesh, edge_sets):
     """
     MeshTags of the facets of a planar CGNS mesh from node index pairs, one
     array per tag value ({value: (n, 2) array on rank 0, empty elsewhere}); the
@@ -376,7 +376,7 @@ def cgns_to_dolfinx_mesh(cgns_path, comm=MPI.COMM_WORLD, tdim=2, **kwargs):
         edge_sets = {1: data["wall_edges"] if comm.rank == 0 else empty,
                      2: data["farfield_edges"] if comm.rank == 0 else empty}
         names = {kwargs.get("wall_family", "Wall"): 1, kwargs.get("farfield_family", "Farfield"): 2}
-        attach_facet_tags(mesh, _cgns_facet_tags(mesh, edge_sets, comm), names)
+        attach_facet_tags(mesh, _cgns_facet_tags(mesh, edge_sets), names)
     else:
         attach_facet_tags(mesh, None)
     return mesh, info

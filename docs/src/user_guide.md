@@ -202,7 +202,8 @@ Written to the working directory, named with `filename_suffix`:
 `model.data_store` collects per-evaluation results (with a reduced-order model also its wall times, $\eta$,
 coefficients, acceptance, whether the LSPG solver converged, errors against the full-order solve, and the snapshot singular values: the `ROM_*` and
 `rom_*` entries);
-`model.data_store.write_store_to_numpy_file(save_folder, save_filename)` saves them to an existing folder.
+`model.data_store.write_store_to_numpy_file(save_folder, save_filename)` saves them (`save_folder` defaults to
+`Result_dicts` and is created if it does not exist).
 
 To write other fields, use `dragonfly_sim.utils.filewriter.FileWriter(filename, comm, function_space,
 mesh_deformation=False, time_dependent=False)` and call `interpolate_and_write(f, write_counter=...)`, or

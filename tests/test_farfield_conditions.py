@@ -4,11 +4,8 @@ The free-stream input and the far field built from it: the flat
 attack changing by large amounts (there is no inflow/outflow division to keep
 valid, so nothing limits it).
 """
-import os
-
 import numpy as np
 import pytest
-from mpi4py import MPI
 
 from dragonfly_sim.core.mesh_manager import Mesh
 from dragonfly_sim.core.Euler_model import CompressibleEulerModel

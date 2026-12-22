@@ -7,10 +7,9 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 import csdl_alpha as csdl
-import lsdo_function_spaces as lfs
 
 from dragonfly_sim.core.shape_parameterization import (WallFFD, SectionalShape, WallGeometry,
-                                                       ffd_corners_from_corner_list, validate_cp_coord_opt_idxs)
+                                                       validate_cp_coord_opt_idxs)
 from dragonfly_sim.utils.ffd_dv_utils import (ShapeDVSet, build_cp_motion_dv, build_sectional_dv,
                                               spanwise_linear_bounds)
 

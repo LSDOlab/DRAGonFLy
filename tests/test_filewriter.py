@@ -135,7 +135,6 @@ def test_gathered_output_mesh_holds_every_cell_and_node_exactly_once(make_writer
 
 def test_per_rank_output_mesh_holds_the_owned_cells_and_no_ghosts(make_writer):
     """Ghost cells would be written by two ranks and overlap."""
-    comm = MPI.COMM_WORLD
     msh = quad_mesh()
     tdim = msh.topology.dim
     V = dolfinx.fem.functionspace(msh, ("DG", 1, (4,)))
@@ -151,7 +150,6 @@ def test_per_rank_output_mesh_holds_the_owned_cells_and_no_ghosts(make_writer):
 def test_written_values_are_the_nodal_values_at_the_output_dof_coordinates(space, path, make_writer):
     """Lagrange interpolation is nodal, so every output dof must hold the
     field at its own coordinates -- whichever rank the parent dof lived on."""
-    comm = MPI.COMM_WORLD
     msh = quad_mesh()
     V = dolfinx.fem.functionspace(msh, SPACES[space][0])
     bs = V.dofmap.bs
@@ -202,7 +200,6 @@ def test_vtx_blocks_add_up_to_a_serial_write(space, make_writer):
 
 
 def test_dof_mapping_check_rejects_a_scrambled_mapping(make_writer):
-    comm = MPI.COMM_WORLD
     V = dolfinx.fem.functionspace(quad_mesh(), ("DG", 1, (4,)))
     w = make_writer("dg1", V)
     w.target_rows = w.target_rows[::-1].copy()
@@ -214,7 +211,6 @@ def test_dof_mapping_check_rejects_a_scrambled_mapping(make_writer):
 def test_mesh_deformation_true_follows_the_parent_mesh_and_false_keeps_the_baseline(element, make_writer):
     """Both writers live on the same space, so a deforming writer must not
     move the geometry of the baseline writer's (shared, cached) output mesh."""
-    comm = MPI.COMM_WORLD
     msh = quad_mesh()
     V = dolfinx.fem.functionspace(msh, element)
     expr, _ = field(ufl.SpatialCoordinate(msh), V.dofmap.bs)
@@ -235,7 +231,6 @@ def test_mesh_deformation_true_follows_the_parent_mesh_and_false_keeps_the_basel
 
 
 def test_time_dependent_frames_are_labelled_by_increasing_time(make_writer):
-    comm = MPI.COMM_WORLD
     V = dolfinx.fem.functionspace(quad_mesh(), ("DG", 1, (4,)))
     expr, _ = field(ufl.SpatialCoordinate(V.mesh), 4)
     w = make_writer("timed", V, time_dependent=True)
@@ -251,7 +246,6 @@ def test_time_dependent_frames_are_labelled_by_increasing_time(make_writer):
 
 
 def test_counter_labelled_writer_rejects_time_and_keeps_a_pinned_counter(make_writer):
-    comm = MPI.COMM_WORLD
     V = dolfinx.fem.functionspace(quad_mesh(), ("DG", 0, (4,)))
     expr, _ = field(ufl.SpatialCoordinate(V.mesh), 4)
     w = make_writer("counted", V)

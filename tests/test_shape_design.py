@@ -11,7 +11,6 @@ import csdl_alpha as csdl
 from dragonfly_sim.core.shape_design import (FFDShapeParameterization, WingShape,
                                              ControlPointMotions, SectionalVariables)
 from dragonfly_sim.core.shape_parameterization import WallFFD, SectionalShape
-from dragonfly_sim.utils.ffd_dv_utils import ShapeDVSet, build_cp_motion_dv, build_sectional_dv
 from test_shape_parameterization import half_wing, ellipse, WING_CORNERS
 
 COMM = MPI.COMM_SELF
@@ -160,8 +159,8 @@ def test_thickness_and_camber_on_a_rectangular_wing():
     sectional modes are exact: the thickness scales by 1 + tau and the camber
     line moves by kappa * c * 4 xi (1 - xi)."""
     X, tris = half_wing(span=14., t_over_c=0.12)
-    shape, wing = wing_shape(X, tris, planform={}, sections={'thickness': 0.2, 'camber': 0.05},
-                             corners=None)
+    shape, _ = wing_shape(X, tris, planform={}, sections={'thickness': 0.2, 'camber': 0.05},
+                          corners=None)
     geo = shape.geometry
     handle = geo.add_thickness_stations([0.2, 0.5, 0.8], span_stations=[1., 7., 13.])
     set_values(shape, dict(thickness=np.full(5, 0.15), camber=np.full(5, 0.02)))
@@ -229,7 +228,7 @@ def test_section_mode_bounds_broadcast():
 @pytest.mark.verification
 def test_wing_derivatives_match_central_differences():
     X, tris = swept_wing(n_span=8)
-    shape, wing = wing_shape(X, tris, sections={'thickness': 0.2, 'camber': 0.05})
+    shape, _ = wing_shape(X, tris, sections={'thickness': 0.2, 'camber': 0.05})
     point = dict(sweep=np.radians(29.), aspect_ratio=9.6, root_chord=4.9, taper_ratio=0.33,
                  thickness=np.array([0.02, -0.03, 0.05, 0.01, -0.04]),
                  camber=np.array([0.01, 0.005, -0.01, 0.02, 0.0]))
@@ -265,8 +264,8 @@ def test_wing_span_and_mode_derivatives_match_central_differences():
     planform = {'sweep': PLANFORM_BOUNDS['sweep'], 'aspect_ratio': PLANFORM_BOUNDS['aspect_ratio'],
                 'span': (24., 32.), 'taper_ratio': PLANFORM_BOUNDS['taper_ratio']}
     sections = {'thickness': {'bounds': 0.2, 'modes': 2}, 'camber': {'bounds': 0.05, 'modes': 2}}
-    shape, wing = wing_shape(X, tris, planform=planform, sections=sections, ffd_shape=(4, 3, 2),
-                             degree=(3, 2, 1))
+    shape, _ = wing_shape(X, tris, planform=planform, sections=sections, ffd_shape=(4, 3, 2),
+                          degree=(3, 2, 1))
     rng = np.random.default_rng(7)
     point = dict(sweep=np.radians(29.), aspect_ratio=9.6, span=29.5, taper_ratio=0.33,
                  thickness=0.05 * rng.uniform(-1, 1, 6), camber=0.01 * rng.uniform(-1, 1, 6))

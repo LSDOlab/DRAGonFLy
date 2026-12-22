@@ -101,7 +101,6 @@ class Mesh():
         tdim = self.mesh.topology.dim
         self.cell_volume = (abs(ufl.JacobianDeterminant(self.mesh))
                             * ufl.classes.ReferenceCellVolume(self.mesh))
-        self.h_vol = self.cell_volume ** (1.0 / tdim)
         # Shortest edge, for the local pseudo-time step of PTC
         # (core/time_integration.py); never part of the residual.
         self.h_min = ufl.MinCellEdgeLength(self.mesh)
@@ -349,7 +348,7 @@ class Mesh():
     def reset_nodes(self, notify=True):
         """Put every local node, ghosts included, back at its baseline position.
 
-        The callbacks no longer call this: the mesh stays deformed until
+        The CSDL callbacks do not call this: the mesh stays deformed until
         apply_node_motions is given a different design.
         """
         gdim = self.mesh.geometry.dim

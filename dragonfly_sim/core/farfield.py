@@ -12,7 +12,6 @@ from mpi4py import MPI
 import ufl
 import basix
 import dolfinx
-import dolfinx.fem.petsc
 
 from dragonfly_sim.utils.Euler_utils import pressure
 
@@ -233,7 +232,6 @@ class TransverseFarfield:
         self._entities = np.array(entities, dtype=np.int32).reshape(-1, 2)
         self._ops, self._cell_dofs = ops, cell_dofs
         self._facets_per_cell = [len(l) for l in per_cell.values()]
-        self.n_facets = mesh.comm.allreduce(len(self._entities), MPI.SUM)
 
     def attach(self, integrator):
         """Register with a TimeIntegrator: bind the solution history and

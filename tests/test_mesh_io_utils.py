@@ -58,7 +58,7 @@ def test_merge_structured_blocks():
     areas = _signed_areas(points, quads)
     assert np.all(areas > 0) and np.isclose(areas.sum(), 2.0)
     # conforming: the only one-cell edges are the perimeter of [0, 2] x [0, 1]
-    edges, counts = np.unique(_quad_edges(quads), axis=0, return_counts=True)
+    _, counts = np.unique(_quad_edges(quads), axis=0, return_counts=True)
     assert counts.max() == 2 and np.sum(counts == 1) == 2 * (3 + 3) + 2 * 2
     # dolfinx takes the ordering as is (a twisted cell would not give area 2)
     element = basix.ufl.element("Lagrange", "quadrilateral", 1, shape=(2,))
@@ -107,7 +107,7 @@ def test_merge_structured_volume_blocks():
     assert len(points) == 36 + 36 - 9 and len(hexes) == 12 + 12
     jac = _center_jacobians(points, hexes)
     assert np.all(jac > 0)
-    faces, counts = np.unique(_hex_faces(hexes), axis=0, return_counts=True)
+    _, counts = np.unique(_hex_faces(hexes), axis=0, return_counts=True)
     # [0, 2] x [0, 1]^2 in 6 x 2 x 2 cells: 2 x 20 interior faces per block plus
     # the 2 x 2 interface; the boundary is conforming too
     assert counts.max() == 2 and np.sum(counts == 2) == 44 and np.sum(counts == 1) == 56

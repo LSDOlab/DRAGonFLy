@@ -283,7 +283,7 @@ def test_cgns_style_edge_tags_land_on_the_right_facets():
     msh = dolfinx.mesh.create_mesh(comm, cells if root else np.empty((0, 4), dtype=np.int64), element,
                                    x if root else np.empty((0, 2)), partitioner=partitioner)
     msh.topology.create_entities(1)
-    tags = _cgns_facet_tags(msh, {1: wall if root else empty, 2: far if root else empty}, comm)
+    tags = _cgns_facet_tags(msh, {1: wall if root else empty, 2: far if root else empty})
     attach_facet_tags(msh, tags, {"Wall": 1, "Farfield": 2})
     mesh = Mesh(msh, wall_tags="Wall")
     assert comm.allreduce(int(np.sum(mesh.inner_bdry_facet_mask)), MPI.SUM) >= n

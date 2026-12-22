@@ -109,7 +109,7 @@ def ffd_corners_from_corner_list(ffd_block_corner_list, margin=1e-4):
     most (spanwise for a wing); each surface spans the remaining axes. Each
     surface is widened by margin*extent along the axes it spans. The resulting
     block is tapered/swept, and ``lfs.create_b_spline_from_corners`` fills it
-    with the same trilinear lattice the pre-lsdo_geo construction produced.
+    with a trilinear lattice of control points.
     """
     if len(ffd_block_corner_list) != 2:
         raise ValueError("Expected exactly 2 surface corner pairs, got {}"
@@ -197,10 +197,8 @@ class WallFFD:
 
         if ffd_block_corner_list is None:
             corners = ffd_corners_from_bounding_box(self.baseline_wall_coords, margin)
-            self.ffd_block_mode = 'automatic'
         else:
             corners = ffd_corners_from_corner_list(ffd_block_corner_list, margin)
-            self.ffd_block_mode = 'manual'
         self.corners = corners
 
         b_spline = lfs.create_b_spline_from_corners(

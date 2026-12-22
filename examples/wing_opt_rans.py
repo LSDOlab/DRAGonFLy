@@ -24,7 +24,7 @@ from petsc4py import PETSc
 import csdl_alpha as csdl
 
 from modopt import CSDLAlphaProblem
-from modopt import COBYLA, SLSQP, PySLSQP
+from modopt import SLSQP
 
 from dragonfly_sim.utils.mesh_manager_utils import wing_inner_bdry_function
 from dragonfly_sim.utils.mesh_io_utils import load_dolfinx_mesh
@@ -42,7 +42,7 @@ MESH_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "
 
 
 if __name__ == '__main__':
-    # --check-only / --maxiter: a quick smoke run (tools/refactor/PLAN.md). Without them the script runs as before.
+    # --check-only: one evaluation and its total derivatives instead of the optimization (a quick smoke run)
     import argparse
     _parser = argparse.ArgumentParser()
     _parser.add_argument("--check-only", action="store_true",
@@ -172,8 +172,8 @@ if __name__ == '__main__':
     # are reused by the adjoint solves of all its outputs (see DG_windtunnel_model).
     csdl_flow_model.linear_solver_atol = 1e-9
     csdl_flow_model.linear_residual_accept_limit = 1e-8
-    # Adjoint speed-ups, measured in examples/benchmark_adjoint_options.py and benchmark_adjoint_ksp.py
-    # (the derivative evaluation takes 498 s instead of 674 s on 6 ranks, with identical derivatives):
+    # Adjoint speed-ups, measured on this wing (the derivative evaluation takes 498 s instead of 674 s on
+    # 6 ranks, with identical derivatives):
     # the derived-field Jacobians, the dR/dx operator and the cell-centre matrix are built once per
     # design, and the adjoint's Krylov method is DGMRES(200) with 30 deflated vectors instead of FGMRES(200).
     # They are applied after set_up_sim(), below.
@@ -319,13 +319,11 @@ if __name__ == '__main__':
     PETSc.Sys.Print("Defining optimization problem...")
 
     prob = CSDLAlphaProblem(problem_name='shape_opt',simulator=sim)
-    # optimizer = COBYLA(prob, solver_options={'maxiter':400, 'catol':1e-6, 'rhobeg': 0.025}, turn_off_outputs=True)
 
     # modopt writes its outputs into a timestamped folder that every rank would
     # create at once (a FileExistsError race): only rank 0 writes them
     optimizer = SLSQP(prob, solver_options={'ftol':1e-6, 'maxiter':cli.maxiter},
                       turn_off_outputs=mesh_from_file.comm.Get_rank() != 0)
-    # optimizer = PySLSQP(prob, solver_options={'acc':1e-8, 'maxiter':100})
 
     PETSc.Sys.Print("Solving optimization problem...")
 

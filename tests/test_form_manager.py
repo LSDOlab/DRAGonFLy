@@ -184,7 +184,7 @@ class TestMeasures:
         model = build_model()
         comm = model.mesh_obj.mesh.comm
 
-        tagged = model.forms.build_residual(U_coeff=None)
+        tagged = model.forms.build_residual()
         reference = untagged_residual(model)
 
         r_tagged = global_sum(comm, np.linalg.norm(

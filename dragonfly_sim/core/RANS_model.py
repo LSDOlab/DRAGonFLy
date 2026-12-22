@@ -28,7 +28,7 @@ exactly, and is a derived field for adjoints and shape derivatives, as are
 the cell centres and the wall distance.
 
 Nondimensionalization: rho_inf = p_inf = 1, chord 1, U_inf = M sqrt(gamma),
-mu_inf = rho_inf U_inf / Re (Re held fixed under set_mach).
+mu_inf = rho_inf U_inf / Re.
 
 Boundary conditions (kind: extra-variable values)
 -------------------------------------------------
@@ -53,8 +53,8 @@ from dragonfly_sim.core.Euler_model import CompressibleEulerModel
 from dragonfly_sim.core.reconstruction import GreenGaussReconstruction
 from dragonfly_sim.core.turbulence_models import SpalartAllmarasNeg
 from dragonfly_sim.core.wall_distance import WallDistance
-from dragonfly_sim.utils.Euler_utils import hll_flux, pressure
-from dragonfly_sim.utils.NS_utils import (mean_flow, extra_components, concat_state, viscous_flux,
+from dragonfly_sim.utils.Euler_utils import hll_flux
+from dragonfly_sim.utils.NS_utils import (extra_components, concat_state, viscous_flux,
                                           viscous_stress, primitive_gradients, sutherland_viscosity)
 
 
@@ -140,12 +140,6 @@ class CompressibleRANSModel:
         ff = self.flow.farfield_conditions
         self.mu_inf_const = dolfinx.fem.Constant(
             self.flow.mesh_obj.mesh, ff['rho'] * ff['M'] * ff['c'] / self.Re)
-
-    def set_mach(self, M):
-        # Re is held fixed, so mu_inf follows U_inf
-        self.flow.set_mach(M)
-        ff = self.flow.farfield_conditions
-        self.mu_inf_const.value = ff['rho'] * ff['M'] * ff['c'] / self.Re
 
     def set_up_solver(self):
         flow = self.flow
@@ -293,8 +287,3 @@ class CompressibleRANSModel:
         grad_u, _, _, _ = primitive_gradients(U_s, G_s, self.flow.gamma, self.flow.n_mean)
         t = ufl.dot(viscous_stress(grad_u, self.laminar_viscosity(U_s)), n)
         return (t - ufl.dot(t, n) * n) / q_inf
-
-    def eddy_viscosity_ratio(self):
-        """mu_t / mu of the current state, as a UFL expression."""
-        U = self.flow.u_vec
-        return self.eddy_viscosity(U) / self.laminar_viscosity(U)

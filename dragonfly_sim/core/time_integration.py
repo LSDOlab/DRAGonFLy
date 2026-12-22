@@ -11,7 +11,8 @@ time_scale_terms, e.g. viscous 2 nu / h^2) is the cell's inverse local time
 step at CFL 1, evaluated at U_old. Both terms are lumped DG0 mass terms and
 both live only in TimeTerm.augment(), so they never enter model.F.
 
-Modes (all one step loop, TimeIntegrator._newton_step):
+Modes (steady PTC: TimeIntegrator.solve_steady; unsteady and dual time:
+TimeIntegrator.advance, through _newton_solve or _dual_time_solve):
 
   steady PTC   physical term off (inv_dt = 0); one Newton step per pseudo
                step, U_old <- U before each, the CFL law (CFLController)
@@ -371,7 +372,6 @@ class TimeIntegrator:
         m, term = self.model, self.term
         if not term.physical:
             raise RuntimeError("unsteady steps need the physical time term (enable_time_stepping)")
-        solver = m.solver
         dt = step_control.first(self.dt_prev)
         for attempt in range(step_control.max_retries + 1):
             k = 1 if (self.dt_prev is None or order == 1) else 2

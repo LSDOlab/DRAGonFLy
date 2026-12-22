@@ -524,7 +524,7 @@ class WingShape(ShapeLayer):
 
     def _setup_sections(self, ffd):
         C = ffd.baseline_coefficients
-        n0, n1, n2 = ffd.shape
+        n0, n1, _ = ffd.shape
         deg0 = ffd.degree[0]
         b = self.baseline
         y = C[0, :, 0, 1]

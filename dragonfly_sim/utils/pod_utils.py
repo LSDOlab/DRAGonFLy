@@ -82,12 +82,6 @@ def petsc_small_mat_to_numpy(mat):
     return mat.getDenseArray().copy()
 
 
-def replicated_transpose_product(comm, V, x_local):
-    """V^T x as a numpy array on every rank, for a distributed MATDENSE V
-    and this rank's owned entries x_local of a vector in V's row layout."""
-    return comm.allreduce(V.getDenseArray().T @ x_local, op=MPI.SUM)
-
-
 def tsqr(comm, X_local):
     """
     Thin QR, X = Q R, of a tall matrix X (N x k) distributed by rows,

@@ -1,7 +1,5 @@
 import ufl
 
-# TODO: Return the velocity components all in one tuple, so that only the length of that tuple changes
-
 def primitives(U):
     dim = U.ufl_shape[0] - 2
     rho = U[0]
@@ -40,9 +38,6 @@ def flux(U, gamma):
     rows.append((E + p) * u)
 
     return ufl.as_tensor(rows)
-    # F = ufl.as_vector([rho*u[0], rho*u[0]*u[0] + p, rho*u[0]*u[1], (E+p)*u[0]])
-    # G = ufl.as_vector([rho*u[1], rho*u[0]*u[1], rho*u[1]*u[1] + p, (E+p)*u[1]])
-    # return ufl.as_vector([F, G]).T
 
 def normal_flux(U, n_normal, gamma):
     flux_U = flux(U, gamma)
@@ -50,7 +45,7 @@ def normal_flux(U, n_normal, gamma):
 
 
 def slip_wall_state(U, n):
-    rho, u, E = primitives(U)
+    rho, u, _ = primitives(U)
 
     u_normal = ufl.dot(u, n)
 
@@ -155,10 +150,9 @@ def hll_flux(U_p, U_m, n, gamma):
     of a transonic solution. That matters twice over here, since this
     model's Jacobian also feeds the adjoint used for shape optimization.
 
-    Verified numerically against an explicit three-branch reference in
-    test_algorithms/test_hll_flux.py -- branchless vs branched agree to
-    ~1e-16 with states swept across sub-, trans- and supersonic so that
-    every branch is exercised, in both 2D and 3D.
+    The branchless and the three-branch forms agree to ~1e-16 on states
+    swept across sub-, trans- and supersonic flow (every branch), in 2D
+    and 3D.
 
     Why HLL rather than Roe, and a caveat about dissipation
     -------------------------------------------------------
@@ -184,16 +178,9 @@ def hll_flux(U_p, U_m, n, gamma):
         Roe + entropy fix  0.81x    0.67x    0.67x
         Van Leer FVS       0.52x    0.54x    0.61x
 
-    The exact ratios depend on how the trace pairs are sampled -- the
-    test's own sampling reports HLL at 0.89x/0.81x/0.80x, for instance --
-    so it is the *ordering* that is the invariant here, and that is what
-    test_hll_flux.py asserts rather than the individual numbers.
-
-    The consequence to watch for: with HLL the sensor-driven volume
-    viscosity in this model is doing relatively more of the shock
-    capturing than it was under LLF, and those constants were tuned
-    against LLF. If oscillations appear near a shock after switching,
-    the viscosity constants are the thing to revisit, not this flux.
+    The exact ratios depend on how the trace pairs are sampled (another
+    sampling gives HLL 0.89x/0.81x/0.80x); the *ordering* is the
+    invariant.
 
     Wave-speed estimates: Davis. The Einfeldt (HLLE) variant, which
     additionally folds in the Roe-average speeds, measured within 3% of
@@ -284,9 +271,8 @@ def hllc_flux(U_p, U_m, n, gamma):
     both sides by construction. So unlike a generic branch, this one
     introduces no jump in the assembled Jacobian -- which matters
     because that Jacobian also feeds the adjoint used for shape
-    optimization. Verified by bisecting states onto S* = 0
-    (|F*_L - F*_R| ~ 5e-15) in test_algorithms/test_hllc_flux.py, along
-    with exact agreement against an explicit four-branch reference.
+    optimization. On states bisected onto S* = 0, |F*_L - F*_R| ~ 5e-15,
+    and the flux agrees exactly with an explicit four-branch reference.
 
     Cost relative to hll_flux
     -------------------------

@@ -2,6 +2,7 @@ import numpy as np
 from mpi4py import MPI
 from petsc4py import PETSc
 import dolfinx
+import dolfinx.fem.petsc
 
 import datetime
 import resource
@@ -23,9 +24,6 @@ from dragonfly_sim.utils.solver_utils import ksp_converged_reason_name
 from dragonfly_sim.core.postprocessor import DG_postprocessor
 
 
-# TODO: Look into using entropy variables instead of conservative variables;
-#       these would potentially allow us to do simulations from low Mach all
-#       the way to supersonic
 class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
     # The solve/adjoint callbacks contain MPI collectives (PETSc, mpi4py) and deform
     # the shared mesh, so they must never overlap -- also on a single process.
@@ -107,14 +105,9 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         """
         super().__init__()
 
-        self.asm_overlap = asm_overlap
-        self.ilu_levels = ilu_levels
-
         # --- Linear-solve convergence criteria ----------------------------
-        # We use one set of convergence criteria for all linear solves.
-        # This does not cover the Newton solver for the Euler model itself,
-        # but all other things (adjoint, Helmholtz, elasticity-based 
-        # mesh warping, etc.) when used.
+        # One set of convergence criteria for the adjoint solves (not for the
+        # flow model's own Newton solver).
         self.linear_solver_rtol = 1e-20
         self.linear_solver_atol = 1e-11
         self.linear_solver_max_it = 1000
@@ -158,8 +151,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
 
         # Set by solve_residual_equations, once, as the LAST write to this
         # name for the evaluation: whether the solve that produced the
-        # accepted u_vec actually converged. 
-        # Mainly used for testing purposes.
+        # accepted u_vec actually converged. The postprocessor returns the
+        # penalty outputs when it did not.
         self.sim_model.last_solve_converged = False
 
         # Mesh warping only with a shape parameterization (see __init__)
@@ -201,14 +194,11 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         # linearized.
         self._adjoint_cache = None
 
-        # Options of the adjoint of a model with a condensed Jacobian (default off;
-        # set_adjoint_options sets them together with those of the reconstruction):
-        #   adjoint_matrix_free   the adjoint operator A_UU^T x + B^T (A_UG^T x), without
-        #                         forming A or the product A_UG B
+        # Option of the adjoint of a model with a condensed Jacobian (default off;
+        # set_adjoint_options sets it together with those of the reconstruction):
         #   cache_jacvec_operators  the dR/dx operator and dR/dalpha of the
         #                         compute_jacvec_product calls of all outputs of one
         #                         design are built once (freed with the adjoint cache)
-        self.adjoint_matrix_free = False
         self.cache_jacvec_operators = False
         # PETSc options (names without the "adj_" prefix) overriding the adjoint KSP's settings of the
         # model, e.g. {"ksp_type": "hpddm", "ksp_hpddm_type": "gcrodr", "ksp_hpddm_recycle": 20}; the KSP
@@ -372,8 +362,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         self.sim_model.compute_weakform()
 
         # Define the file names and objects for solution writes to external files for Paraview
-        self.sim_model.define_sol_export_files(self.sim_model.functionspaces["V"],
-                                               file_name_addendum=self.filename_suffix,
+        self.sim_model.define_sol_export_files(file_name_addendum=self.filename_suffix,
                                                mesh_deformation=self.shape_parameterized)
 
         # We instantiate a separate DG_postprocessor object here so we can print 
@@ -463,7 +452,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
 
     def solve_forward(self, alpha=None, snapshot=True):
         """
-        One flow solve on the current (undeformed) mesh, without CSDL: set
+        One flow solve on the current mesh, without CSDL: set
         alpha (radians; default: the boundary dictionary's), solve, print the
         coefficients. Warm-starts from the previous solve. Call set_up_sim()
         first. Returns (u_vec array, converged, forces), forces being
@@ -500,8 +489,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
 
         PETSc.Sys.Print("angle of attack: {} deg".format(np.degrees(alpha)))
         PETSc.Sys.Print("shape parameters: {}".format(shape_parameters))
-        PETSc.Sys.Print("solve_residual_equations, stepping into mesh.apply_node_motions")
         if mesh_node_motions is not None:
+            PETSc.Sys.Print("solve_residual_equations, stepping into mesh.apply_node_motions")
             PETSc.Sys.Print("mesh_node_motions 2-norm: {}".format(np.linalg.norm(mesh_node_motions)))
 
             # Apply the mesh node motions to the mesh
@@ -543,7 +532,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             PETSc.Sys.Print("Same design as the last written frame: not writing eval_idx {}".format(
                 self.eval_idx))
         else:
-            PETSc.Sys.Print("Writing aligned output frame at eval_idx {} (FOM solution)".format(
+            PETSc.Sys.Print("Writing aligned output frame at eval_idx {} (the accepted solution)".format(
                 self.eval_idx))
             # we write the deformation and the solution outputs to the same time step indices
             if mesh_node_motions is not None:
@@ -742,7 +731,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
     def apply_inverse_jacobian(self, input_vals, outputs, d_outputs, d_residuals, mode):
         pre_apply_inverse_jacobian_time = perf_counter()
         # Here we solve the adjoint equation when calculating derivatives for optimization
-        print("starting apply_inverse_jacobian in DG_windtunnel_model...")
+        PETSc.Sys.Print("starting apply_inverse_jacobian in DG_windtunnel_model...")
 
         mesh_node_motions = input_vals['mesh_node_motions'] if 'mesh_node_motions' in input_vals else None
         shape_parameters = input_vals['shape_parameters'] if 'shape_parameters' in input_vals else None
@@ -812,10 +801,9 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         residual_norm = self._residual_vec_petsc.norm()
         PETSc.Sys.Print("forward eval residual norm: {}".format(residual_norm))
 
-        # (no assembly here any more: assemble_dRdu_mat above already
-        # returns the matrix assembled. It hands back the same cached
-        # Mat object every call, so the KSP's operator reference below
-        # stays valid.)
+        # assemble_dRdu_mat above returns the matrix assembled, and the same
+        # cached Mat object every call, so the KSP's operator reference below
+        # stays valid
         if not hasattr(self, '_adj_solver'):
             self._adj_solver = PETSc.KSP().create(self.mesh.mesh.comm)
             self._adj_solver.setOperators(self._drdu_mat)
@@ -914,8 +902,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             ksp = self.sim_model.linearized_solver(
                 transpose=True, prefix="adj_", rtol=self.linear_solver_rtol,
                 atol=self.linear_solver_atol, max_it=self.linear_solver_max_it,
-                release_operands=True, matrix_free=self.adjoint_matrix_free,
-                ksp_options=self.adjoint_ksp_options)
+                release_operands=True, ksp_options=self.adjoint_ksp_options)
             self._adjoint_cache = {'key': state_key, 'ksp': ksp}
         ksp = self._adjoint_cache['ksp']
         A = ksp.getOperators()[0]
@@ -1004,7 +991,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         cache, self._adjoint_cache = self._adjoint_cache, None
         freed = cache is not None
         if freed:
-            self.sim_model.destroy_adjoint_operator(cache['ksp'])
+            cache['ksp'].destroy()
             del cache
         if self._dRdx_cache is not None:
             destroy_chained_operator(self._dRdx_cache['op'])
@@ -1019,7 +1006,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             self.sim_model._return_freed_memory()
 
     def set_adjoint_options(self, cell_centre_matrix=False, cache_jacobians=False, structured_gradient=False,
-                            matrix_free=False, cache_jacvec_operators=False):
+                            cache_jacvec_operators=False):
         """
         Switch the speed-ups of the adjoint of a model with a condensed Jacobian
         (all exact reformulations; each off by default). Frees every cache.
@@ -1028,7 +1015,6 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                                    while the state, alpha and the mesh are unchanged
           structured_gradient      apply dG/dU as W (x) I plus a boundary part instead of an
                                    assembled matrix
-          matrix_free              the adjoint operator without forming A or A_UG B
           cache_jacvec_operators   build the dR/dx operator and dR/dalpha once per design
         """
         self._release_adjoint_cache()
@@ -1037,13 +1023,12 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             rec.fast_cell_centre_jacobian = bool(cell_centre_matrix)
             rec.cache_jacobians = bool(cache_jacobians)
             rec.structured_state_jacobian = bool(structured_gradient)
-        self.adjoint_matrix_free = bool(matrix_free)
         self.cache_jacvec_operators = bool(cache_jacvec_operators)
 
     def compute_jacvec_product(self, input_vals, outputs, d_inputs, d_outputs, d_residuals, mode):
         # Here we compute the product of the adjoint solution with d_residual
         pre_compute_jacvec_product_time = perf_counter()
-        print("starting compute_jacvec_product in DG_windtunnel_model...")
+        PETSc.Sys.Print("starting compute_jacvec_product in DG_windtunnel_model...")
 
         mesh_node_motions = input_vals['mesh_node_motions'] if 'mesh_node_motions' in input_vals else None
         shape_parameters = input_vals['shape_parameters'] if 'shape_parameters' in input_vals else None

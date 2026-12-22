@@ -133,10 +133,6 @@ class DerivedFieldChainRule:
         return self._compiled((key, "field", id(field)),
                               lambda: _nonempty(ufl.derivative(form, field.function, arg)))
 
-    def update(self):
-        for f in self.fields:
-            f.update()
-
     # ----------------------------------------------------------------
     # Residual (rank 1)
     # ----------------------------------------------------------------

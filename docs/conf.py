@@ -43,12 +43,6 @@ extensions = [
 # The site is published on GitHub Pages
 html_baseurl = 'https://lsdolab.github.io/DRAGonFLy/'
 
-# import sphinx as aa
-# print(aa.__version__)
-
-# from pip import _internal
-# _internal.main(['list'])
-
 # sphinxcontrib.bibtex options
 bibtex_bibfiles = ['src/references.bib']
 
@@ -69,9 +63,6 @@ autoapi_member_order = 'groupwise'
 autoapi_python_class_content = 'class' # 'both' or '__init'
 
 root_doc = 'index'
-
-# the `collections` config value holds a function (py2md), which Sphinx cannot pickle; harmless
-suppress_warnings = ['config.cache']
 
 # Add any paths that contain templates here, relative to this directory.
 templates_path = ['_templates']
@@ -111,57 +102,6 @@ html_theme_options = {
 # html_static_path = ['_static']
 
 
-import glob
-import os
-# Function used by collections for converting .py files from examples
-# to .md and writing those into `_temp/target/` directory before Sphinx builds
-def py2md(config):
-    # the copied examples live in the `copy_examples` target; root_dir needs a trailing slash (i.e. /root/dir/)
-    examples_dir = os.path.join(config['confdir'], collections_target, 'examples') + os.sep
-    for ex in glob.iglob(examples_dir + '**/ex_*.py', recursive=True):
-        with open(ex) as f:
-            code = f.read()
-            no_line_breaks = ' '.join(code.splitlines())
-            single_start = 1e20 if code.find("'''") == -1 else code.find("'''")
-            double_start = 1e20 if code.find('"""') == -1 else code.find('"""')
-
-            if single_start < double_start:      
-                title, desc = split_first_string_between_quotes(no_line_breaks, "'")
-            elif double_start < single_start:
-                title, desc = split_first_string_between_quotes(no_line_breaks, '"')
-            else:
-                raise SyntaxError('Docstring for title and description is not declared correctly')
-
-        with open(ex[:-3]+'.md', 'w') as g:
-            g.write('# ' + title + '\n')
-            g.write(desc + '\n\n')
-            g.write('```python\n')
-            g.write(code)
-            g.write('\n```')
-
-    return
-
-import re
-
-def split_first_string_between_quotes(code_string, quotes):
-    if quotes == "'":
-      check = re.search("'''(.+?)'''", code_string)
-    elif quotes == '"':
-      check = re.search('"""(.+?)"""', code_string)
-    
-    if check:
-      docstring = check.group(1)
-      out_strings = docstring.split(':', 1)
-      if len(out_strings)==2:
-        title, desc = out_strings[0].strip(), out_strings[1].strip()
-      else:
-        title, desc = out_strings[0].strip(), ''
-
-      return title, desc
-    
-    else:
-        raise SyntaxError('Docstring for title and description is not declared correctly')
-
 collections = {
     
    'copy_examples': {
@@ -171,20 +111,6 @@ collections = {
       'ignore': [],
       'clean': True,            # default: True. If False, no cleanup is done before collections get executed.
       'final_clean': True,      # default: True. If True, a final cleanup is done at the end of a Sphinx build.
-   },
-
-    # convert_examples collection converts all .py files to .md files recursively inside `_temp/examples`
-    # directory and also extracts the docstrings from the .py files to generate title and descriptions
-    # for those examples. It uses the `function` driver from the public sphinx-collections package:
-    # `py2md` writes the .md files itself, so the driver must not write a result file (`write_result: False`).
-    # The `target` is therefore a placeholder file that is never created.
-   'convert_examples': {
-      'driver': 'function',
-      'source': py2md,              # custom function written above in `conf.py`
-      'target': 'convert_examples.done',
-      'write_result': False,
-      'clean': True,
-      'final_clean': True,
    },
 }
 

@@ -37,7 +37,6 @@ def quantities():
                                  "dRdx_norm", "dRdx_action"])
 def test_assembly_matches_reference(quantities, key):
     q, ref = quantities
-    serial = MPI.COMM_WORLD.size == 1
     np.testing.assert_almost_equal(q[key], ref[key], decimal=12)
 
 

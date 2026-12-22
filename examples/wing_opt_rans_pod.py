@@ -1,8 +1,9 @@
 """
 Drag minimization of the Simple Transonic Wing with the SA-neg RANS model: the
-RANS counterpart of wing_opt_euler.py, with the same planform (sweep, aspect
-ratio, span, taper) and section (thickness and camber modes at three spanwise
-stations) design variables plus the angle of attack, at M 0.75.
+RANS counterpart of wing_opt_euler.py, with the same kinds of planform (sweep,
+aspect ratio, span, taper) and section (thickness and camber modes, here at
+five spanwise stations) design variables, with wider bounds, plus the angle of
+attack, at M 0.75.
 
 The flow model is CompressibleRANSModel (p = 0, Green-Gauss gradients
 condensed out of Newton, MUSCL, pseudo-transient continuation from the free
@@ -13,7 +14,7 @@ adiabatic no-slip, the y = 0 symmetry plane slip. The L3 grid is wall-resolved (
 wall-merged XDMF variant coarsens exactly those layers, so it is not meant
 for RANS.
 
-The same problem as wing_opt_rans.py, with the flow solves accelerated by the POD reduced-order model
+Like wing_opt_rans.py, but with the flow solves accelerated by the POD reduced-order model
 (core/reduced_order_model.py) and the output-sensitivity weights on its snapshot distance. Every full-order
 solve adds a snapshot at its design (shape variables, then alpha). Once there are two, each evaluation builds a
 local_weighted basis at the new design and solves the reduced least-squares problem; the result is accepted when
@@ -37,7 +38,7 @@ from petsc4py import PETSc
 import csdl_alpha as csdl
 
 from modopt import CSDLAlphaProblem
-from modopt import COBYLA, SLSQP, PySLSQP
+from modopt import SLSQP
 
 from dragonfly_sim.utils.mesh_manager_utils import wing_inner_bdry_function
 from dragonfly_sim.utils.mesh_io_utils import load_dolfinx_mesh
@@ -57,7 +58,7 @@ MESH_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "
 
 
 if __name__ == '__main__':
-    # --check-only / --maxiter: a quick smoke run (tools/refactor/PLAN.md). Without them the script runs as before.
+    # --check-only: one evaluation and its total derivatives instead of the optimization (a quick smoke run)
     import argparse
     _parser = argparse.ArgumentParser()
     _parser.add_argument("--check-only", action="store_true",
@@ -111,7 +112,7 @@ if __name__ == '__main__':
     attack_lower = np.radians(1.)
     attack_upper = np.radians(3.)
 
-    # FFD block: (chord, span, vertical). Three spanwise sections (root, mid-span, tip) are the
+    # FFD block: (chord, span, vertical). Five spanwise sections (root to tip) are the
     # stations of the section variables; the chordwise basis is a quartic Bezier (5 control points),
     # which holds the thickness and camber modes below exactly.
     ffd_bspline_deg = [4, 4, 1]
@@ -125,12 +126,12 @@ if __name__ == '__main__':
     # (their bounds must bracket it); leave one out to keep it fixed. AR, span
     # and root chord are tied by s = AR * c_r * (1 + taper) / 4: with span, AR
     # and taper as variables the root chord follows (the derived one; see
-    # WingShape's `derived`). A taper change is exact at the three FFD
+    # WingShape's `derived`). A taper change is exact at the five FFD
     # sections and blended between them (chord error < 1% for taper 0.2-0.5).
     #
     # Section variables are deltas from the baseline, with `modes` chordwise
-    # values at each of the ffd_shape[1] = 3 spanwise sections (root first,
-    # all modes of a section together: 3 x 4 thickness and 3 x 3 camber
+    # values at each of the ffd_shape[1] = 5 spanwise sections (root first,
+    # all modes of a section together: 5 x 4 thickness and 5 x 3 camber
     # values). With xi the local chord fraction and B_m the Bernstein
     # polynomials of degree modes - 1:
     #   thickness: relative change of t/c, sum_m tau_m B_m(xi) (0.1 in every
@@ -197,8 +198,8 @@ if __name__ == '__main__':
     # are reused by the adjoint solves of all its outputs (see DG_windtunnel_model).
     csdl_flow_model.linear_solver_atol = 1e-9
     csdl_flow_model.linear_residual_accept_limit = 1e-8
-    # Adjoint speed-ups, measured in examples/benchmark_adjoint_options.py and benchmark_adjoint_ksp.py
-    # (the derivative evaluation takes 498 s instead of 674 s on 6 ranks, with identical derivatives):
+    # Adjoint speed-ups, measured on this wing (the derivative evaluation takes 498 s instead of 674 s on
+    # 6 ranks, with identical derivatives):
     # the derived-field Jacobians, the dR/dx operator and the cell-centre matrix are built once per
     # design, and the adjoint's Krylov method is DGMRES(200) with 30 deflated vectors instead of FGMRES(200).
     # They are applied after set_up_sim(), below.
@@ -355,13 +356,11 @@ if __name__ == '__main__':
     PETSc.Sys.Print("Defining optimization problem...")
 
     prob = CSDLAlphaProblem(problem_name='shape_opt',simulator=sim)
-    # optimizer = COBYLA(prob, solver_options={'maxiter':400, 'catol':1e-6, 'rhobeg': 0.025}, turn_off_outputs=True)
 
     # modopt writes its outputs into a timestamped folder that every rank would
     # create at once (a FileExistsError race): only rank 0 writes them
     optimizer = SLSQP(prob, solver_options={'ftol':1e-6, 'maxiter':cli.maxiter},
                       turn_off_outputs=mesh_from_file.comm.Get_rank() != 0)
-    # optimizer = PySLSQP(prob, solver_options={'acc':1e-8, 'maxiter':100})
 
     PETSc.Sys.Print("Solving optimization problem...")
 

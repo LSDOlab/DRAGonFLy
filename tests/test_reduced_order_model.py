@@ -13,13 +13,11 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 from petsc4py import PETSc
-import ufl
 import dolfinx
 
 from dragonfly_sim.core.windtunnel_model import DG_windtunnel_model
 from dragonfly_sim.core.reduced_order_model import ReducedOrderModel, LSPGSolver
 from dragonfly_sim.core.RANS_model import CompressibleRANSModel
-from dragonfly_sim.core.pod import PODBasis
 
 from cases import jittered_square
 
@@ -34,8 +32,7 @@ def _close_writers(wt):
     working directory changed, cannot find its relative path and ADIOS2
     aborts the process."""
     m, mesh = wt.sim_model, wt.mesh
-    writers = [getattr(m, "fom_solution_writer", None), getattr(m, "fom_pressure_writer", None),
-               getattr(mesh, "_deformation_writer", None)]
+    writers = [getattr(m, "fom_solution_writer", None), getattr(mesh, "_deformation_writer", None)]
     writers += list((getattr(mesh, "_quality_writers", None) or {}).values())
     for w in writers:
         if w is not None and w.writer is not None:
@@ -217,7 +214,7 @@ def test_scaled_L2_keeps_the_turbulence_variable_under_truncation(in_tmp_dir):
         n_cells = x.getLocalSize() // m.n_state
         rng = np.random.default_rng(5 + comm.rank)
         snapshots = []
-        for k, amp in enumerate((1.0, 1.0, 1e-3)):
+        for amp in (1.0, 1.0, 1e-3):
             d = np.zeros((n_cells, m.n_state))
             d[:, :4] = amp * 1e-2 * scales[:4] * rng.standard_normal((n_cells, 4))
             snapshots.append(d.ravel())

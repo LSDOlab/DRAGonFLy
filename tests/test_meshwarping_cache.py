@@ -2,11 +2,8 @@
 IDWarp_jax.compute returns the last forward warp when the wall displacement is
 within 1e-12 of the one it was computed for (CSDL re-runs the model for each derivative evaluation of a design).
 """
-import os
-
 import numpy as np
 import pytest
-from mpi4py import MPI
 
 import csdl_alpha as csdl
 

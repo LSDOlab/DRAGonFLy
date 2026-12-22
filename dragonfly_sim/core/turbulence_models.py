@@ -15,8 +15,8 @@ expressions of the state U (mean flow in U[:n_mean], scalars after it):
     limiter_scales(fs)                             a magnitude per scalar, for the MUSCL
                                                    limiter's smoothing parameter
 
-`fs` is a dict with the free stream: rho, p, c, M, speed (M c) and mu (a
-dolfinx Constant: mu_inf follows set_mach). Convection needs nothing from
+`fs` is a dict with the free stream: rho, p, c, M, speed (M c) and mu
+(mu_inf, a dolfinx Constant). Convection needs nothing from
 the closure: every scalar is carried with the mean flow, rho*phi*u
 (NS_utils.extended_flux), and upwinded with the mean flow's wave speeds. A
 closure whose sources need the distance to the wall sets

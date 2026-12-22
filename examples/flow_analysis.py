@@ -48,7 +48,7 @@ from dragonfly_sim.core.turbulence_models import Laminar, SpalartAllmarasNeg
 from dragonfly_sim.core.farfield import TransverseFarfield
 from dragonfly_sim.utils.mesh_manager_utils import airfoil_inner_bdry_function, wing_inner_bdry_function
 from dragonfly_sim.utils.mesh_io_utils import load_dolfinx_mesh
-from dragonfly_sim.utils.postprocessor_utils import moment_integrand
+from dragonfly_sim.utils.postprocessor_utils import moment_about
 from dragonfly_sim.core.time_integration import StepSizeController, CFLController
 from dragonfly_sim.utils.checkpoint import save_checkpoint, load_checkpoint
 from dragonfly_sim.utils.Euler_utils import pressure
@@ -192,6 +192,7 @@ class ForceCoefficients:
             lift_vec = np.array([-drag_vec[1], drag_vec[0]])
             S_ref, c_ref = 1.0, 1.0
             centre = aero_centre or (0.25, 0.0)
+            pitch = (0.0, 0.0, -1.0)     # the nose-up pitching moment, as DG_postprocessor's "pitch"
         else:
             lift_vec = np.cross(drag_vec, [0.0, 1.0, 0.0])
             S_ref = 0.5 * comm.allreduce(dolfinx.fem.assemble_scalar(
@@ -199,6 +200,7 @@ class ForceCoefficients:
             bbox = mesh_obj.compute_wall_bounding_box(wall_tag)
             c_ref = S_ref / (bbox[1][1] - bbox[1][0])
             centre = aero_centre or (0.25, 0.0, 0.0)
+            pitch = (0.0, 1.0, 0.0)
         u = model.u_vec
         force = model.wall_force_density(u, n)
         friction = force - pressure(model.mean_flow(u), gamma) * n
@@ -208,7 +210,7 @@ class ForceCoefficients:
         self._forms = [dolfinx.fem.form(ufl.dot(force, ufl.as_vector(lift_vec)) / qS * ds),
                        dolfinx.fem.form(ufl.dot(force, ufl.as_vector(drag_vec)) / qS * ds),
                        dolfinx.fem.form(ufl.dot(friction, ufl.as_vector(drag_vec)) / qS * ds),
-                       dolfinx.fem.form(moment_integrand(force, lever, dim) / (qS * c_ref) * ds)]
+                       dolfinx.fem.form(moment_about(force, lever, pitch, dim) / (qS * c_ref) * ds)]
 
     def __call__(self):
         """(c_l, c_d, c_d_friction, c_m) of the current state. Collective."""

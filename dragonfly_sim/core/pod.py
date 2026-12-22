@@ -273,13 +273,6 @@ class SnapshotMatrix:
         else:
             PETSc.Sys.Print("No snapshots processed yet.")
 
-    def gather_dense_to_rank0_numpy(self, mat, root=0):
-        """A distributed dense Mat as one numpy array on `root` (diagnostics)."""
-        if mat is None:
-            return None
-        gathered = self.comm.gather(mat.getDenseArray().copy(), root=root)
-        return np.vstack(gathered) if self.comm.Get_rank() == root else None
-
     def destroy(self):
         for obj in (self.Q, self.R, self.Sigma, self.VT):
             if obj is not None:
@@ -413,7 +406,7 @@ class PODBasis:
 
     def construct_basis(self, rb_size=10, local_parametervector=None, parameter_weights=None,
                         weightfunction='Cubic', n_nonzero_weights=None, cubic_cutoff=None,
-                        return_distance_norms=False, layout_vec=None):
+                        layout_vec=None):
         """
         (Re)build self.basis from the current snapshot SVD; with no snapshots
         self.basis becomes None.
@@ -435,8 +428,6 @@ class PODBasis:
 
         `layout_vec` (the state vector) guards the one invariant the reduced
         solve depends on: the basis rows are distributed exactly like it.
-        Returns the accepted snapshots' distances with return_distance_norms
-        (local_weighted), else None.
         """
         U, Sig_vec, VT = self.snapshot_matrix.full_SVD_triplet
         n_snapshots = self.snapshot_matrix.n_snapshots
@@ -453,7 +444,6 @@ class PODBasis:
             self.mean = None
             return None
 
-        parameter_distnorm = None
         if self.basis_mode == 'global' or n_snapshots < 2:
             # bounded by the rank, not n_snapshots: a rank-deficient snapshot
             # adds a column to R/VT but none to U
@@ -461,7 +451,7 @@ class PODBasis:
         else:
             if local_parametervector is None:
                 raise ValueError("the local_weighted basis needs local_parametervector")
-            weights, parameter_distnorm = self._local_weighted_snapshot_weights(
+            weights, _ = self._local_weighted_snapshot_weights(
                 local_parametervector, weightfunction, parameter_weights, n_nonzero_weights, rb_size,
                 cubic_cutoff=cubic_cutoff)
             PETSc.Sys.Print("snapshot weights: {}".format(weights))
@@ -500,7 +490,6 @@ class PODBasis:
                                 num_cols, n_snapshots, k, rb_size, t1 - t0))
 
         PETSc.Sys.Print("Computed POD basis: {} rows (global) x {} columns".format(*self.basis.getSize()))
-        return parameter_distnorm if return_distance_norms else None
 
     def destroy(self):
         if self.basis is not None:

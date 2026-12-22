@@ -55,7 +55,7 @@ def _global_norm(a, comm):
 
 
 def test_dR_dalpha(case):
-    model, u0, _ = case
+    model, _, _ = case
     comm = model.mesh_obj.mesh.comm
     eps = 1e-6
     model.set_angle_of_attack(ALPHA + eps)
@@ -135,7 +135,7 @@ def test_functional_alpha_derivative(case):
     """dJ/dalpha at fixed U: the drag reads the reconstructed gradient, whose
     boundary facets in the wall's end cells carry the alpha-dependent
     far-field state."""
-    model, u0, _ = case
+    model, _, _ = case
     eps = 1e-6
     vals = []
     for a in (ALPHA + eps, ALPHA - eps):

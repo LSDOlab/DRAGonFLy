@@ -85,9 +85,7 @@ POSITIVITY_FLOOR = 1e-4
 
 # Smallest step length the halving search will accept. Below this the search
 # gives up and returns theta = 0.0, freezing the state: see the tail of
-# compute_positivity_preserving_theta. Module-level rather than a keyword
-# default because no call site passes min_theta -- every path takes the
-# default -- so this is the only place it can be varied.
+# compute_positivity_preserving_theta.
 MIN_POSITIVITY_THETA = 1e-6
 
 
@@ -106,7 +104,7 @@ def _mean_flow_blocks(x_arr, dx_arr, block_size, n_mean):
     return x, dx, n_mean
 
 
-def compute_positivity_preserving_theta(comm, x_arr, dx_arr, gamma=1.4, initial_theta=1.0, min_theta=None, block_size=4,
+def compute_positivity_preserving_theta(comm, x_arr, dx_arr, gamma=1.4, initial_theta=1.0, block_size=4,
                                         n_mean=None):
     """
     Computes the maximum theta <= initial_theta such that x_new = x_arr - theta * dx_arr
@@ -120,8 +118,6 @@ def compute_positivity_preserving_theta(comm, x_arr, dx_arr, gamma=1.4, initial_
     followed by transported scalars, which are not limited.
     """
     import numpy as np
-    if min_theta is None:
-        min_theta = MIN_POSITIVITY_THETA
     x_arr, dx_arr, block_size = _mean_flow_blocks(x_arr, dx_arr, block_size, n_mean)
     theta = initial_theta
 
@@ -143,7 +139,7 @@ def compute_positivity_preserving_theta(comm, x_arr, dx_arr, gamma=1.4, initial_
         d_rhoE = dx_nodes[:, block_size-1]
 
         local_theta = theta
-        while local_theta >= min_theta:
+        while local_theta >= MIN_POSITIVITY_THETA:
             rho_new = rho - local_theta * d_rho
             rhou_new = rhou - local_theta * d_rhou
             rhoE_new = rhoE - local_theta * d_rhoE
@@ -163,7 +159,7 @@ def compute_positivity_preserving_theta(comm, x_arr, dx_arr, gamma=1.4, initial_
 
             break
 
-        if local_theta < min_theta:
+        if local_theta < MIN_POSITIVITY_THETA:
             local_theta = 0.0
 
     if comm.Get_size() > 1:

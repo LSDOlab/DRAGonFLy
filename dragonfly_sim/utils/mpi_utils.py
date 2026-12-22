@@ -58,11 +58,9 @@ def assign_global_dof_offset(comm, local_count):
         rank 1 → [local_count_0,        local_count_0 + local_count_1)
         ...
 
-    Implementation uses MPI ``Exscan`` (exclusive scan with SUM) to
-    compute the offset for each rank in a single collective, then
-    ``Allreduce`` on a scalar to obtain the global total.  This avoids
-    allocating an N-rank array and is the canonical MPI pattern for
-    assigning contiguous global index ranges to processes.
+    The offset is an exclusive scan with SUM (``comm.exscan``) and the
+    total an ``allreduce``, both of Python ints (mpi4py's pickle-based
+    collectives).
 
     Parameters
     ----------
@@ -79,20 +77,9 @@ def assign_global_dof_offset(comm, local_count):
     """
     from mpi4py import MPI
 
-    # Exclusive scan: offset[r] = sum of local_count for ranks 0 .. r-1
-    # local_count_arr = np.array(local_count, dtype=np.int64)
-    # offset_arr      = np.zeros(1, dtype=np.int64)
-    # offset_init = 0
-    # Exscan is undefined on rank 0 — result stays 0, which is correct.assign_global_dof_offset
+    # offset[r] = sum of local_count over ranks 0 .. r-1; exscan gives None on rank 0
     offset = comm.exscan(local_count, op=MPI.SUM)
     if offset is None:
-        # correct the offset on rank 0
         offset = 0
-    # offset = offset_init
-
-    # Global total: reduce the local count to a single sum on all ranks
-    # global_total_arr = np.array(local_count, dtype=np.int64)
     global_total = comm.allreduce(local_count, op=MPI.SUM)
-    # global_total = int(global_total_arr[0])
-
     return offset, global_total

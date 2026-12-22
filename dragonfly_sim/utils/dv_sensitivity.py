@@ -46,9 +46,8 @@ If the POD parameter vector is not the design variable vector verbatim,
     dF/dp_j = (dF/dx_j) / param_scales[j]
 
 That puts the printed numbers directly in the units the POD distance is measured
-in. In DRAGonFLy the snapshot parameter vector (``DG_windtunnel_model.
-_parameter_vector``: the flat shape parameters, then alpha) is the design variable
-vector, so ``param_scales`` is normally left out.
+in. In DRAGonFLy the snapshot parameter vector (the flat shape parameters, then
+alpha) is the design variable vector, so ``param_scales`` is normally left out.
 
 Dependencies
 ------------
@@ -328,11 +327,7 @@ def _stack_output_values(deriv_dict, n_out):
     return stacked if stacked.shape == (n_out,) else None
 
 
-def attach_total_derivative_probe(sim, printer=print, param_scales=None,
-                                  record_to=None,
-                                  record_attr='total_derivative_norms_per_iteration',
-                                  eval_idx_getter=None, on_norms=None,
-                                  max_entries=64):
+def attach_total_derivative_probe(sim, printer=print, param_scales=None, on_norms=None, max_entries=64):
     """Print the per-parameter total-derivative norms on every gradient evaluation.
 
     Wraps ``compute_optimization_derivatives`` on the simulator INSTANCE (an
@@ -352,10 +347,6 @@ def attach_total_derivative_probe(sim, printer=print, param_scales=None,
         HERE, at attach time, rather than at the first gradient evaluation -- that
         is the guard that catches a design variable being added without the
         snapshot parameter vector being updated together.
-    record_to : optional object (a DataStore) with a list attribute named
-        ``record_attr``, appended with ``(eval_idx, column_norms)`` per call.
-    eval_idx_getter : callable returning the evaluation index these derivatives
-        belong to. Without one, the probe counts its own calls.
     on_norms : optional callable receiving the full norms dict after each
         gradient evaluation. This is how a consumer that wants to ACT on the
         sensitivities gets them -- see
@@ -382,10 +373,6 @@ def attach_total_derivative_probe(sim, printer=print, param_scales=None,
                 "parameters ({})".format(param_scales.shape[0], meta.n_dv,
                                          ", ".join(name for name, _, _ in meta.group_slices)))
 
-    if record_to is not None and not hasattr(record_to, record_attr):
-        raise AttributeError("record_to has no attribute '{}' to append to"
-                             .format(record_attr))
-
     original = sim.compute_optimization_derivatives
     call_count = [0]
 
@@ -395,13 +382,9 @@ def attach_total_derivative_probe(sim, printer=print, param_scales=None,
         # The probe is a diagnostic bolted onto the optimizer's critical path;
         # it must never be the reason an optimization dies. Report and carry on.
         try:
-            eval_idx = eval_idx_getter() if eval_idx_getter is not None else call_count[0]
             norms = print_total_derivative_norms(
                 deriv_dict, meta, printer=printer, param_scales=param_scales,
-                header="eval_idx {}".format(eval_idx), max_entries=max_entries)
-            if norms is not None and record_to is not None:
-                getattr(record_to, record_attr).append(
-                    (eval_idx, norms['column_norms'].copy()))
+                header="eval_idx {}".format(call_count[0]), max_entries=max_entries)
             if norms is not None and on_norms is not None:
                 on_norms(norms)
         except Exception as exc:

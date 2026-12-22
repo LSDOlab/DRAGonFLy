@@ -7,7 +7,7 @@ from petsc4py import PETSc
 import csdl_alpha as csdl
 
 from modopt import CSDLAlphaProblem
-from modopt import COBYLA, SLSQP, PySLSQP
+from modopt import SLSQP
 
 from dragonfly_sim.utils.mesh_manager_utils import wing_inner_bdry_function
 from dragonfly_sim.utils.mesh_io_utils import load_dolfinx_mesh
@@ -24,12 +24,15 @@ MESH_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "
 
 
 if __name__ == '__main__':
-    # --check-only: evaluate the model and its total derivatives once, instead of the finite-difference check
-    # (a quick smoke run; tools/refactor/PLAN.md). Without it the script runs as before.
+    # Without flags: the SLSQP optimization. --check-only: one evaluation and its total derivatives
+    # (a quick smoke run); --check-totals: the total derivatives against finite differences.
     import argparse
     _parser = argparse.ArgumentParser()
     _parser.add_argument("--check-only", action="store_true",
-                         help="one evaluation and its total derivatives, no finite-difference check")
+                         help="one evaluation and its total derivatives instead of the optimization")
+    _parser.add_argument("--check-totals", action="store_true",
+                         help="compare the total derivatives with finite differences instead of optimizing")
+    _parser.add_argument("--maxiter", type=int, default=150, help="SLSQP iteration limit (default 150)")
     cli = _parser.parse_args()
     # The Simple Transonic Wing's L3 grid: 12 structured blocks in CGNS, read with PyVista and merged
     # into one hexahedral dolfinx mesh in memory (181,152 cells). The boundary conditions in the file
@@ -209,28 +212,26 @@ if __name__ == '__main__':
         PETSc.Sys.Print("--check-only: one evaluation and its total derivatives done")
         raise SystemExit(0)
 
-    # PETSc.Sys.Print("starting sim run...")
-    # sim.run()
-    # PETSc.Sys.Print("finished sim run")
-    
-    # test accuracy of simulation object
-    print("Starting check_totals...")
-    sim.check_totals(step_size=1e-6)
+    if cli.check_totals:
+        # the adjoint total derivatives against finite differences
+        PETSc.Sys.Print("starting check_totals...")
+        sim.check_totals(step_size=1e-6)
+        raise SystemExit(0)
 
-    # PETSc.Sys.Print("Defining optimization problem...")
+    PETSc.Sys.Print("Defining optimization problem...")
 
-    # prob = CSDLAlphaProblem(problem_name='shape_opt',simulator=sim)
-    # # # optimizer = COBYLA(prob, solver_options={'maxiter':400, 'catol':1e-6, 'rhobeg': 0.025}, turn_off_outputs=True)
+    prob = CSDLAlphaProblem(problem_name='shape_opt', simulator=sim)
 
-    # optimizer = SLSQP(prob, solver_options={'ftol':1e-8, 'maxiter':150})
-    # # # optimizer = PySLSQP(prob, solver_options={'acc':1e-8, 'maxiter':100})
+    # modopt writes its outputs into a timestamped folder that every rank would
+    # create at once (a FileExistsError race): only rank 0 writes them
+    optimizer = SLSQP(prob, solver_options={'ftol': 1e-8, 'maxiter': cli.maxiter},
+                      turn_off_outputs=mesh_from_file.comm.Get_rank() != 0)
 
-    # PETSc.Sys.Print("Solving optimization problem...")
+    PETSc.Sys.Print("Solving optimization problem...")
 
-    # optimizer.solve()
+    optimizer.solve()
 
-    # # save data store file
-    # if mesh_from_file.comm.Get_rank() == 0:
-    #     csdl_euler_model.data_store.write_store_to_numpy_file(save_filename="SLSQP_{}.npy".format(csdl_euler_model.filename_suffix))
-    # csdl_euler_model.data_store.write_store_to_numpy_file(save_filename="SLSQP_L3mesh_cpgrid=10x5x2_p=0_test_M=0_85.npy")
-    # optimizer.print_results()
+    # save data store file
+    if mesh_from_file.comm.Get_rank() == 0:
+        csdl_euler_model.data_store.write_store_to_numpy_file(save_filename="SLSQP_{}.npy".format(csdl_euler_model.filename_suffix))
+    optimizer.print_results()

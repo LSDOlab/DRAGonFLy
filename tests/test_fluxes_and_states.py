@@ -107,6 +107,7 @@ def test_riemann_state_matches_numpy_and_preserves_freestream():
             Ub, inflow = riemann_farfield_state(const(U), const(n), 1.0, const(u_inf), 1.0, GAMMA)
             ref, ref_in = np_riemann_state(U, n, 1.0, u_inf, 1.0, GAMMA)
             np.testing.assert_allclose(evaluate(Ub), ref, rtol=1e-12)
+            assert evaluate(ufl.conditional(inflow, 1.0, 0.0))[0] == float(ref_in)
 
 
 @pytest.mark.unit_test

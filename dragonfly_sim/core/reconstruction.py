@@ -516,10 +516,6 @@ class GreenGaussReconstruction:
         M.setUp()
         return M
 
-    def release_cache(self):
-        self.gradient.release_cache()
-        self.centres.release_cache()
-
     def update_mass(self):
         """Refresh M_G^-1 in place after mesh motion."""
         if self.inv_mass is None:

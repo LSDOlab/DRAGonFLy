@@ -134,5 +134,6 @@ that are averaged over long times or run to a steady state.
 the far fields, history and wall output, and checkpoint/restart. It builds the model directly from the package's
 classes, with no FFD block, mesh warping or CSDL graph: its `build_model` tags the boundaries, builds the
 measures and function spaces, defines the boundary conditions and the weak form, in the order
-`DG_windtunnel_model.set_up_sim` uses. Copy it as the starting point for other forward analyses.
+`DG_windtunnel_model.set_up_sim` uses. A steady forward analysis can also run through `DG_windtunnel_model`
+itself, without a shape parameterization (`solve_forward`; see `examples/airfoil_analysis.py`).
 `examples/rans_airfoil_opt.py` checks the RANS adjoint totals through CSDL.

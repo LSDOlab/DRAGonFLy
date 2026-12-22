@@ -14,7 +14,8 @@ Navier-Stokes (RANS) equations, steady or unsteady. It is distributed as `dragon
 ## Capabilities
 - **Flow models**: compressible Euler in 2D and 3D, and compressible RANS with the Spalart-Allmaras (SA-neg)
   turbulence model or laminar Navier-Stokes. Piecewise-constant (p=0) DG elements, i.e. a cell-centred
-  finite-volume scheme. Euler uses HLL, HLLC or local Lax-Friedrichs fluxes. RANS adds a Green-Gauss gradient
+  finite-volume scheme. Euler uses the HLL flux by default, or HLLC or local Lax-Friedrichs
+  (`model_kwargs={'flux_function': ...}`). RANS adds a Green-Gauss gradient
   reconstruction, MUSCL inviscid fluxes and adiabatic no-slip walls. Turbulence closures are plug-ins
   (`TurbulenceModel`).
 - **Boundary conditions**: a characteristic (Riemann) far field set by the free-stream state alone, and in 2D an unsteady
@@ -31,8 +32,7 @@ Navier-Stokes (RANS) equations, steady or unsteady. It is distributed as `dragon
 - **Outputs and derivatives**: lift, drag (including friction drag for viscous models) and pitching moment, with
   adjoint-based derivatives with respect to the shape variables and the angle of attack, for both Euler and
   RANS. CSDL assembles them across the FFD, mesh warping, flow and force computations, for gradient-based
-  optimization with modOpt (e.g. SLSQP). The force and moment coefficients and the pitching-moment slope are
-  reported for monitoring.
+  optimization with modOpt (e.g. SLSQP). The force and moment coefficients are reported for monitoring.
 - **Forward analysis**: the same flow model runs on a fixed mesh without any shape variables, with or without a
   CSDL graph.
 - **Reduced-order modeling**: an optional POD reduced-order model of the steady flow solve, for Euler and RANS.
@@ -51,6 +51,8 @@ Navier-Stokes (RANS) equations, steady or unsteady. It is distributed as `dragon
 | `examples/airfoil_opt.py` | Euler drag minimization of a 2D airfoil at a lift constraint |
 | `examples/rans_airfoil_opt.py` | RANS (SA-neg) airfoil: adjoint derivatives checked against finite differences |
 | `examples/wing_opt.py` | Euler drag minimization of a 3D wing with planform and section variables |
+| `examples/wing_opt_euler.py` | Euler drag minimization of the same wing with the second-order (MUSCL) scheme |
+| `examples/wing_opt_rans.py` | RANS (SA-neg) drag minimization of the same wing, with lift and moment constraints |
 | `examples/wing_opt_rans_pod.py` | `wing_opt_rans.py` with the POD reduced-order model and output-sensitivity weights on its snapshot distance |
 | `examples/airfoil_analysis.py` | forward Euler or RANS analysis without shape variables |
 | `examples/flow_analysis.py` | steady or unsteady Euler, laminar or RANS analysis of any mesh, from the command line |

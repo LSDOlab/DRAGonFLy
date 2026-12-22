@@ -30,12 +30,9 @@ class FormManager:
       measures. There is one per Mesh, so every model built on that Mesh
       integrates against the same measures.
 
-      Mesh itself exposes no dx/dS/ds. It did briefly, as delegating
-      properties, and that was worse than either alternative: a measure
-      reached through the Mesh reads as though the Mesh owned it, which is
-      the exact misreading that let the old construct_* methods overwrite
-      measures in place underneath compiled forms and live postprocessor
-      reads. Naming the owner at every use site is the point.
+      Mesh itself exposes no dx/dS/ds: a measure reached through the Mesh
+      would read as though the Mesh owned it, so every use site names the
+      owner (mesh_obj.form_manager).
     - MODEL-LEVEL (`model=...`, `measure_source=<the mesh-level one>`): owns
       one model's residual/Jacobian expressions and its compiled forms, and
       reads the measures through the mesh-level instance.
@@ -165,11 +162,9 @@ class FormManager:
     # ------------------------------------------------------------------
     # The form graph
     # ------------------------------------------------------------------
-    def build_residual(self, U_coeff=None):
+    def build_residual(self):
         """
         The physical residual: interior + boundary flux terms.
-
-        `U_coeff` is accepted for backward compatibility but has no effect.
 
         The physics itself stays on CompressibleEulerModel; this composes it.
         """
@@ -203,20 +198,3 @@ class FormManager:
         if key not in self._compiled:
             self._compiled[key] = dolfinx.fem.form(self.ufl_form(key, factory))
         return self._compiled[key]
-
-    def assemble_matrix_scipy(self, key, factory=None, csr=False):
-        """
-        The compiled form registered under `key`, assembled as a scipy sparse
-        matrix.
-
-        NOTE the format. MatrixCSR.to_scipy() returns BSR, not CSR, whenever
-        the space is blocked -- which the Euler state space always is
-        (block size 2 + dimensions). scipy's BSR does not implement row
-        indexing at all (it raises NotImplementedError), so pass csr=True
-        for anything that slices rows. The default keeps the block structure,
-        which is the cheaper representation when you only need matvecs.
-        """
-        A = dolfinx.fem.assemble_matrix(self.compiled(key, factory))
-        A.scatter_reverse()
-        sparse = A.to_scipy()
-        return sparse.tocsr() if csr else sparse

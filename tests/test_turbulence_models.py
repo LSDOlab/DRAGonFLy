@@ -6,7 +6,6 @@ with two transported scalars plugs into CompressibleRANSModel unchanged.
 """
 import numpy as np
 import pytest
-import ufl
 
 from dragonfly_sim.core.turbulence_models import TurbulenceModel, Laminar, SpalartAllmarasNeg
 

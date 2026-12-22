@@ -8,7 +8,7 @@ import dolfinx
 import csdl_alpha as csdl
 
 from modopt import CSDLAlphaProblem
-from modopt import COBYLA, SLSQP, PySLSQP
+from modopt import SLSQP
 
 from dragonfly_sim.utils.mesh_manager_utils import airfoil_inner_bdry_function
 from dragonfly_sim.core.shape_design import (FFDShapeParameterization, ControlPointMotions,
@@ -23,15 +23,16 @@ MESH_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "
 
 
 if __name__ == '__main__':
-    # --check-only: evaluate the model and its total derivatives once, instead of the finite-difference check
-    # (a quick smoke run; tools/refactor/PLAN.md). Without it the script runs as before.
+    # Without flags: the SLSQP optimization. --check-only: one evaluation and its total derivatives
+    # (a quick smoke run); --check-totals: the total derivatives against finite differences.
     import argparse
     _parser = argparse.ArgumentParser()
     _parser.add_argument("--check-only", action="store_true",
-                         help="one evaluation and its total derivatives, no finite-difference check")
+                         help="one evaluation and its total derivatives instead of the optimization")
+    _parser.add_argument("--check-totals", action="store_true",
+                         help="compare the total derivatives with finite differences instead of optimizing")
+    _parser.add_argument("--maxiter", type=int, default=100, help="SLSQP iteration limit (default 100)")
     cli = _parser.parse_args()
-# naca0012_euler_mesh_quad_v2
-# naca0012_cgrid_mesh
     with dolfinx.io.XDMFFile(MPI.COMM_WORLD, os.path.join(MESH_DIR, "naca0012_euler_mesh_quad_v2.xdmf"), "r") as xdmf:
         mesh_from_file = xdmf.read_mesh()
 
@@ -78,7 +79,7 @@ if __name__ == '__main__':
                                            moments=moments,
                                            mesh_inner_bdry_function=airfoil_inner_bdry_function,
                                            poly_order=poly_o, gamma=1.4,
-                                           filename_suffix="derivatives_meshwarping_2D_SLSQP_quadgrid_M=0_8_p=1",
+                                           filename_suffix="airfoil_opt_quadgrid_p=0_M=0_8",
                                            asm_overlap=1, ilu_levels=1)
 
     csdl_euler_model.set_up_sim()
@@ -121,7 +122,7 @@ if __name__ == '__main__':
         # p_inf_dim/L_ref_dim -- those only scale the console printout in compute())
         L_constraint = L
         L_constraint.add_name('L_limit')
-        L_constraint.set_as_constraint(lower=0.225)  # -1e-3, upper=0.35+1e-3) # constraint
+        L_constraint.set_as_constraint(lower=0.225)
 
     # Geometric constraints on the deformed wall (see shape_parameterization.
     # WallGeometry). Enable by uncommenting:
@@ -136,30 +137,33 @@ if __name__ == '__main__':
 
     recorder.stop()
 
-    # sim = csdl.experimental.PySimulator(recorder)
     sim = csdl.experimental.JaxSimulator(recorder, gpu=False)
     if cli.check_only:
         sim.run()
         sim.compute_totals()
         PETSc.Sys.Print("--check-only: one evaluation and its total derivatives done")
         raise SystemExit(0)
-   
-    # test accuracy of coefficient postprocessing
-    PETSc.Sys.Print("starting check_totals...")
-    # sim.check_totals(ofs=c_l, wrts=u_vec_inputs, step_size=1e-2)
-    sim.check_totals(step_size=1e-5)
 
-    # PETSc.Sys.Print("Defining optimization problem...")
+    if cli.check_totals:
+        # the adjoint total derivatives against finite differences
+        PETSc.Sys.Print("starting check_totals...")
+        sim.check_totals(step_size=1e-5)
+        raise SystemExit(0)
 
-    # prob = CSDLAlphaProblem(problem_name='shape_opt',simulator=sim)
-    # optimizer = SLSQP(prob, solver_options={'ftol':1e-8, 'maxiter':100})
-    # # optimizer = PySLSQP(prob, solver_options={'acc':1e-8, 'maxiter':100})
+    PETSc.Sys.Print("Defining optimization problem...")
 
-    # PETSc.Sys.Print("Solving optimization problem...")
+    prob = CSDLAlphaProblem(problem_name='shape_opt', simulator=sim)
 
-    # optimizer.solve()
+    # modopt writes its outputs into a timestamped folder that every rank would
+    # create at once (a FileExistsError race): only rank 0 writes them
+    optimizer = SLSQP(prob, solver_options={'ftol': 1e-8, 'maxiter': cli.maxiter},
+                      turn_off_outputs=mesh_from_file.comm.Get_rank() != 0)
 
-    # # save data store file
-    # csdl_euler_model.data_store.write_store_to_numpy_file(save_filename="meshwarping_2D_SLSQP_quadgrid_M=0_8_p=1.npy")
-    # # csdl_euler_model.data_store.write_store_to_numpy_file(save_filename="COBYLA_modopt_test_2D.npy")
-    # optimizer.print_results()
+    PETSc.Sys.Print("Solving optimization problem...")
+
+    optimizer.solve()
+
+    # save data store file
+    if mesh_from_file.comm.Get_rank() == 0:
+        csdl_euler_model.data_store.write_store_to_numpy_file(save_filename="SLSQP_{}.npy".format(csdl_euler_model.filename_suffix))
+    optimizer.print_results()

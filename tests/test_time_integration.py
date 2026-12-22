@@ -2,8 +2,6 @@
 Time integration (core/time_integration.py), checkpoints and the
 non-reflecting far fields.
 """
-import os
-
 import numpy as np
 import pytest
 from mpi4py import MPI
@@ -12,7 +10,7 @@ from dragonfly_sim.core.time_integration import bdf_coefficients, CFLController,
 from dragonfly_sim.core.farfield import TransverseFarfield
 from dragonfly_sim.utils.checkpoint import save_checkpoint, load_checkpoint
 
-from cases import euler_channel_model, seed_mean_flow, FREESTREAM, WALL_TAG
+from cases import euler_channel_model, seed_mean_flow, FREESTREAM
 
 
 # ----------------------------------------------------------------------

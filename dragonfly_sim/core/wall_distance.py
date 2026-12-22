@@ -120,7 +120,6 @@ class WallDistance(DerivedField):
         msh = self.mesh_obj.mesh
         gdim = msh.geometry.dim
         V = self.function.function_space
-        Vx = self.mesh_obj.coordinate_space
         imap = V.dofmap.index_map
         n_own = imap.size_local
         rows_g = imap.local_to_global(np.arange(n_own, dtype=np.int32))

@@ -6,14 +6,13 @@ import numpy as np
 from mpi4py import MPI
 from petsc4py import PETSc
 import ufl
-import ufl.classes
 import dolfinx
 import dolfinx.fem.petsc
 
 from dragonfly_sim.utils.Nonlinear_utils import NonlinearProblem_mod, SNESNewtonSolver
 from dragonfly_sim.utils.petsc_utils import set_petsc_vec_array
 from dragonfly_sim.utils.solver_utils import (locate_positivity_limiting_nodes, ksp_converged_reason_name,
-                                              ksp_norm_type_name, ksp_pc_side_name)
+                                              ksp_norm_type_name, ksp_pc_side_name, MIN_POSITIVITY_THETA)
 from dragonfly_sim.core.form_manager import FormManager
 from dragonfly_sim.utils.Euler_utils import primitives, pressure, energy_density, flux, slip_wall_state, hll_flux, boundary_flux
 from dragonfly_sim.utils.NS_utils import (mean_flow, concat_state, extended_flux, extended_normal_flux,
@@ -33,6 +32,9 @@ class CompressibleEulerModel():
     convected with the mean flow (NS_utils.extended_flux) and are not
     positivity-limited. With no extra variables every form below is the
     plain Euler one.
+
+    flux_function: the numerical flux, hll_flux (the default), llf_flux or
+    hllc_flux (utils/Euler_utils.py); with extra variables only hll_flux.
 
     Plug-in points. CompressibleRANSModel fills these; for the plain Euler
     model they are all empty or None, and the residual, Jacobian and
@@ -70,9 +72,9 @@ class CompressibleEulerModel():
     only, so self.F stays the steady residual that the adjoint
     differentiates.
     """
-    def __init__(self, mesh, poly_order=0, gamma=1.4, flux_function=hll_flux, extra_variables=()):  # llf_flux  # hll_flux
+    def __init__(self, mesh, poly_order=0, gamma=1.4, flux_function=hll_flux, extra_variables=()):
         if poly_order > 0:
-            raise ValueError("This release only support 0th-order DG bases for now")
+            raise ValueError("only 0th-order DG bases (poly_order=0) are supported")
 
         self.mesh_obj = mesh
         self.poly_order = poly_order
@@ -185,7 +187,7 @@ class CompressibleEulerModel():
                    ("pressure", (), pressure(U, self.gamma))]
         return fields
 
-    def define_sol_export_files(self, func_space=None, file_name_addendum=None, mesh_deformation=False):
+    def define_sol_export_files(self, file_name_addendum=None, mesh_deformation=False):
         """Open FOM_solution_<suffix>.bp, one file holding every output field
         (output_field_expressions) as a separate, named field; the mesh is
         stored once per frame for all of them. Collective.
@@ -194,8 +196,7 @@ class CompressibleEulerModel():
         written by write_solution_output() at eval_idx, so step k here is step
         k in mesh_deformation_<suffix>.bp. It carries the accepted solution --
         see DG_windtunnel_model.solve_residual_equations. mesh_deformation=True
-        writes each frame on the deformed mesh it was solved on. func_space is
-        unused (the fields define their own spaces); it is kept for callers.
+        writes each frame on the deformed mesh it was solved on.
         """
         spaces = {}
         self._output_fields = []
@@ -343,13 +344,6 @@ class CompressibleEulerModel():
         self.farfield_conditions['inflow_angle'] = inflow_angle
         self.farfield_conditions['flow_dir'].value = inflow_angle
 
-    def set_mach(self, M):
-        # propagate the new Mach number `M` to all model dependencies
-        M = float(M)
-        c = self.farfield_conditions['c']
-        self.u_ref_const.value = M * c
-        self.farfield_conditions['M'] = M
-
     def compute_initial_conditions_from_farfield(self):
         # The initial guess used in the Newton solver: the free stream.
         ff = self.farfield_conditions
@@ -469,8 +463,6 @@ class CompressibleEulerModel():
                                              R_in=R_in)
         self.add_boundary_condition(meshtag, self._boundary_state(U_b, "farfield", inflow),
                                     "farfield", inviscid_flux="exact")
-        if transverse is not None:
-            self.transverse_farfield = transverse
 
     def compute_interior_integral_terms(self):
         if not self.n_extra and self.face_traces is None and not self.residual_terms:
@@ -625,14 +617,10 @@ class CompressibleEulerModel():
             self.solver = SNESNewtonSolver(self.mesh_obj.mesh.comm, self.problem)
             self.solver.convergence_criterion = "incremental"  # convergence is determined through the norm of the iterative solution update
             self.solver.rtol = 1e-6
-            # Decoupled from rtol: with ||x|| ~ O(1e4), the old atol=1e-8
-            # floor demanded ~1e-12 RELATIVE precision on ||dx|| -- far
-            # tighter than rtol=1e-6 -- so Newton was burning its full
-            # max_it budget chasing an unreachable absolute target on every
-            # solve instead of stopping once rtol was satisfied. Setting
-            # atol to a floor well below anything reachable makes rtol the
-            # sole criterion carrying the Eisenstat-Walker forcing, as
-            # intended.
+            # atol is a floor well below anything reachable, so rtol, which
+            # carries the Eisenstat-Walker forcing, is the only criterion:
+            # with ||x|| ~ O(1e4), atol = 1e-8 would already demand ~1e-12
+            # relative precision on ||dx||.
             self.solver.atol = 1e-11
             self.solver.max_it = int(self.fom_newton_inner_max_it)
 
@@ -759,20 +747,15 @@ class CompressibleEulerModel():
         Configure `ksp` through the PETSc options DB.
 
         rtol/atol are parameters rather than literals because this method is
-        shared by three very different solves. The DEFAULTS are the forward
-        Euler Newton inner KSP's settings -- a loose rtol=1e-3 carrying the
+        shared by three solves: the forward Newton solve (set_up_solver),
+        linearized_solver and the windtunnel's adjoint KSP. The DEFAULTS are
+        the forward Euler Newton inner KSP's settings -- a loose rtol=1e-3 carrying the
         Eisenstat-Walker forcing (see set_up_solver's atol comment), and no
         atol at all, i.e. PETSc's 1e-50 floor. The adjoint and tangent solves
         pass the model's standardized linear-solve pair in instead.
 
         atol=None means "leave the key unset" and NOT "set zero": writing 0
         would be a real change from PETSc's 1e-50 default.
-
-        Both of those call sites previously called ksp.setTolerances() AFTER
-        this method, silently overriding the rtol written here -- so this
-        method's rtol only ever governed the forward solve, which was
-        readable from neither end. Passing tolerances in keeps one source of
-        truth per KSP.
         """
         opts = PETSc.Options()
         option_prefix = ksp.getOptionsPrefix()
@@ -788,11 +771,8 @@ class CompressibleEulerModel():
             ksp.setFromOptions()
             return
 
-        # Plain gmres, not fgmres: fgmres only earns its double vector
-        # storage when the preconditioner itself varies iteration to
-        # iteration (e.g. an inner Krylov solve run to a loose, changing
-        # tolerance). The PC configured below (ASM+ILU) is fixed, so
-        # fgmres was paying for flexibility nothing here uses.
+        # krylov_type: gmres for the plain Euler model; the MUSCL and RANS
+        # models and linearized_solver use fgmres
         opts[f"{option_prefix}ksp_type"] = self.krylov_type
         opts[f"{option_prefix}ksp_max_it"] = "{}".format(max_it)
         opts[f"{option_prefix}ksp_rtol"] = rtol
@@ -813,17 +793,11 @@ class CompressibleEulerModel():
         opts[f"{option_prefix}pc_asm_overlap"] = "{}".format(self.asm_overlap)
 
         opts[f"{option_prefix}sub_pc_type"] = "ilu"
-        # opts[f"{option_prefix}sub_pc_factor_levels"] = "{}".format(int((self.poly_order + 1) ** self.dimensions))
         opts[f"{option_prefix}sub_pc_factor_levels"] = "{}".format(self.ilu_levels)
-        # ILU(k)'s fill pattern is computed purely from the local
-        # block's sparsity GRAPH (level-of-fill is symbolic, not
-        # value-dependent), so reordering the unknowns before
-        # factoring can reduce the fill actually generated at a given
-        # k without changing accuracy -- a free lever, unlike k
-        # itself which is now pinned between "stalls" (k=3, see
-        # terminal_output_3Dtest_ILU_fillin=3.txt) and "OOM" (k=
-        # dimensions+2) in 3D. Was previously scaffolded but unused
-        # ("natural", i.e. no reordering, per that log's ksp_view).
+        # ILU(k)'s fill pattern follows from the local block's sparsity graph
+        # alone (level of fill is symbolic), so reordering the unknowns (RCM)
+        # before factoring can reduce the fill at a given k. In 3D, k is
+        # bounded by stalling (k = 3) and by memory (k = dimensions + 2).
         opts[f"{option_prefix}sub_pc_factor_mat_ordering_type"] = "rcm"
 
         # the options database is global and the prefix is shared by every KSP of that name:
@@ -896,7 +870,7 @@ class CompressibleEulerModel():
 
     def linearized_solver(self, transpose=False, prefix="lin_", rtol=1e-10,
                           atol=1e-11, max_it=1000, gmres_restart=200, release_operands=False,
-                          matrix_free=False, ksp_options=None):
+                          ksp_options=None):
         """
         The KSP of dR/dU x = rhs (or its transpose, for the adjoint) at the
         current state, for models whose dR/dU is a condensed product
@@ -910,14 +884,7 @@ class CompressibleEulerModel():
         operators and, after its first solve, the preconditioner's factors, so
         it solves any number of right-hand sides at this state; the caller
         destroys it. Collective.
-
-        matrix_free (with transpose): the operator is the python Mat of
-        TransposedCondensedOperator, A_UU^T x + B^T (A_UG^T x), which never
-        forms A or the product A_UG B; its context owns the matrices and is
-        destroyed with destroy_adjoint_operator(ksp).
         """
-        if transpose and matrix_free:
-            return self._matrix_free_adjoint_solver(prefix, rtol, atol, max_it, gmres_restart, ksp_options)
         A = self.assemble_dRdu_mat()
         P = self._dRdu_condensed.A_UU
         if transpose:
@@ -963,58 +930,11 @@ class CompressibleEulerModel():
             cls._applied_ksp_option_keys.add(prefix + key)
         ksp.setFromOptions()
 
-    def _matrix_free_adjoint_solver(self, prefix, rtol, atol, max_it, gmres_restart, ksp_options=None):
-        from dragonfly_sim.utils.gradient_condensation import TransposedCondensedOperator
-        self.update_derived_fields()
-        rec = self.reconstruction
-        forms = rec.compact_forms(self.F)
-        A_UU = dolfinx.fem.petsc.create_matrix(forms[0])
-        A_UG = dolfinx.fem.petsc.create_matrix(forms[1])
-        for M, a in ((A_UU, forms[0]), (A_UG, forms[1])):
-            M.zeroEntries()
-            dolfinx.fem.petsc.assemble_matrix(M, a)
-            M.assemble()
-        P = A_UU.transpose(PETSc.Mat())
-        A_UU.destroy()
-        gradient = rec.gradient
-        B = gradient.state_jacobian()
-        ctx = TransposedCondensedOperator(P, A_UG, B, gradient.discard)
-        A = ctx.create_mat(self.mesh_obj.mesh.comm)
-        self._return_freed_memory()
-        ksp = PETSc.KSP().create(self.mesh_obj.mesh.comm)
-        ksp.setOptionsPrefix(prefix)
-        ksp.setOperators(A, A if self.direct_linear_solver else P)
-        saved = (self.krylov_type, self.krylov_diagonal_scale)
-        self.krylov_type, self.krylov_diagonal_scale = "fgmres", False
-        try:
-            self.apply_krylov_solver_settings(ksp, max_it=max_it, gmres_restart=gmres_restart,
-                                              monitor_convergence=False, rtol=rtol, atol=atol)
-        finally:
-            self.krylov_type, self.krylov_diagonal_scale = saved
-        self._apply_ksp_options(ksp, ksp_options)
-        return ksp
-
-    @staticmethod
-    def destroy_adjoint_operator(ksp):
-        """Destroy a KSP of linearized_solver and, for a matrix-free one, what
-        its operator's context owns."""
-        A = ksp.getOperators()[0]
-        ksp.destroy()
-        if A.getType() == PETSc.Mat.Type.PYTHON:
-            A.destroy()                  # PETSc calls the context's destroy(mat)
-
     def release_derived_caches(self):
         """Free what the derived fields cache between calls (Jacobians kept
         while the state, alpha and mesh are unchanged). Collective."""
         for f in self.derived_fields:
             f.release_cache()
-
-    def solve_linearized(self, rhs, out, **kwargs):
-        """Solve dR/dU x = rhs once (see linearized_solver for the arguments):
-        returns the KSP (iterations, residual norm and reason are read off it)."""
-        ksp = self.linearized_solver(**kwargs)
-        ksp.solve(rhs, out)
-        return ksp
 
     def _report_max_residual_location(self):
         """
@@ -1054,8 +974,7 @@ class CompressibleEulerModel():
             PETSc.Sys.Print(
                 f"max residual {val:.6e} on rank {rank}, component {component}, coord {coord}")
 
-    def _report_positivity_limiting_node(self, x, dx, theta, initial_theta,
-                                         min_theta=1e-6):
+    def _report_positivity_limiting_node(self, x, dx, theta, initial_theta):
         """
         Print which node bounded the Newton step length.
         """
@@ -1067,15 +986,15 @@ class CompressibleEulerModel():
         if theta > 0.0:
             theta_probe = 2.0*theta
         else:
-            # theta == 0 means the bisection fell BELOW min_theta and gave up.
-            # The smallest step it actually tested is the last halving still
-            # >= min_theta, which is strictly larger than min_theta itself
-            # (1.907e-6 for the defaults, not 1e-6). Probing at min_theta
+            # theta == 0 means the bisection fell BELOW MIN_POSITIVITY_THETA and
+            # gave up. The smallest step it actually tested is the last halving
+            # still >= MIN_POSITIVITY_THETA, which is strictly larger than it
+            # (1.907e-6 for the defaults, not 1e-6). Probing at the minimum
             # would evaluate a step the limiter never rejected, and then
             # truthfully report finding no violator -- which reads as a bug in
             # the diagnostic rather than as the deadlock it actually is.
             theta_probe = initial_theta
-            while theta_probe * 0.5 >= min_theta:
+            while theta_probe * 0.5 >= MIN_POSITIVITY_THETA:
                 theta_probe *= 0.5
 
         local = locate_positivity_limiting_nodes(
@@ -1165,10 +1084,9 @@ class CompressibleEulerModel():
         solver = self.solver
 
         conv_limit = self.residual_conv_limit
-        # FOM: max_newton_iterations is a TOTAL Newton-step budget, and each
-        # outer pass now runs fom_newton_inner_max_it steps, so divide to hold
-        # the product fixed -- otherwise raising the inner count silently
-        # multiplies the budget and any gain is confounded with 5x the work.
+        # max_newton_iterations is a TOTAL Newton-step budget and each outer
+        # pass runs fom_newton_inner_max_it steps, so the number of passes is
+        # their quotient: raising the inner count does not raise the budget.
         max_outer = (max(1, int(self.max_newton_iterations)
                               // max(1, int(self.fom_newton_inner_max_it))))
 
@@ -1287,7 +1205,7 @@ class CompressibleEulerModel():
     def has_condensed_jacobian(self):
         """True when dR/dU is a condensed product (a derived field depends on
         U), which the default ASM/ILU-on-dR/dU solves cannot precondition;
-        the linearized solves then go through solve_linearized."""
+        the linearized solves then go through linearized_solver."""
         return any(f.depends_on_state for f in self.derived_fields)
 
     @staticmethod
@@ -1364,11 +1282,10 @@ class CompressibleEulerModel():
             return self._chain.residual_mesh_operator(self.F, "F")
 
         if not hasattr(self, 'dRdxmesh_form'):
-            # test out derivative calculation
             spatial_coordinate = ufl.SpatialCoordinate(self.mesh_obj.mesh)
 
             args = self.F.arguments()
-            # # UFL arguments need unique indices within a form
+            # UFL arguments need unique indices within a form
             n = max(a.number() for a in args) if args else -1
             dX = ufl.Argument(V, n + 1)
 

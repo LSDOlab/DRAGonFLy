@@ -38,8 +38,7 @@ def _close_writers(wt):
     working directory changed, cannot find its relative path and ADIOS2
     aborts the process."""
     m, mesh = wt.sim_model, wt.mesh
-    writers = [getattr(m, "fom_solution_writer", None), getattr(m, "fom_pressure_writer", None),
-               getattr(mesh, "_deformation_writer", None)]
+    writers = [getattr(m, "fom_solution_writer", None), getattr(mesh, "_deformation_writer", None)]
     writers += list((getattr(mesh, "_quality_writers", None) or {}).values())
     for w in writers:
         if w is not None and w.writer is not None:

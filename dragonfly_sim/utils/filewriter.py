@@ -149,8 +149,7 @@ class FileWriter:
     def field_names(self):
         return [f.name for f in self.fields]
 
-    # The single-field attributes (the first field's), kept for callers and
-    # tests that write one field
+    # The first field's function and output space, for writers of one field
     @property
     def function(self):
         return self.fields[0].function
@@ -158,10 +157,6 @@ class FileWriter:
     @property
     def target_funcspace(self):
         return self.fields[0].target_funcspace
-
-    @property
-    def parent_idx(self):
-        return self.fields[0].parent_idx
 
     def construct_function_and_writer(self):
         mesh = self.functionspace.mesh

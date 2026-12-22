@@ -3,6 +3,7 @@ from mpi4py import MPI
 from petsc4py import PETSc
 import ufl
 import dolfinx
+import dolfinx.fem.petsc
 
 import csdl_alpha as csdl
 
@@ -48,19 +49,13 @@ class DG_postprocessor(csdl.CustomExplicitOperation):
 
     Each moment costs its own value, state-derivative and mesh-derivative
     assembly (a chain-rule evaluation per form for derived-field models).
-    Since M_k = d_k . int(X x f) - (d_k x x0_k) . int(f), all moments are
-    linear combinations of 6 base functionals (3 in 2D), so only 6 derivative
-    evaluations would suffice regardless of the number of moments; this is not
-    yet exploited.
     """
     ordered_callbacks = True    # as DG_windtunnel_model: collectives and the shared mesh
 
     def __init__(self, Mesh_obj, sim_model, wall_meshtag_val, moments=None,
-                 ref_area_dim=None, ref_chord_dim=None, testing_mode=False,
+                 ref_area_dim=None, ref_chord_dim=None,
                  p_inf_dim=None, L_ref_dim=1.0):
         super().__init__()
-
-        self.testing_mode = testing_mode
 
         self.mesh_obj = Mesh_obj
         self.sim_model = sim_model
@@ -418,7 +413,7 @@ class DG_postprocessor(csdl.CustomExplicitOperation):
             self.mesh_obj.apply_node_motions(deform_array, design=shape_parameters)
 
         # check whether the mesh and solution on it are valid
-        if (self.mesh_obj.is_valid and self.sim_model.last_solve_converged and not np.isnan(np.linalg.norm(u_vec))) or self.testing_mode:
+        if self.mesh_obj.is_valid and self.sim_model.last_solve_converged and not np.isnan(np.linalg.norm(u_vec)):
             # update geometry-dependent quantities, under the influence of the deformed mesh
             self.refresh_geometry_dependent_reference_quantities()
 
@@ -428,7 +423,7 @@ class DG_postprocessor(csdl.CustomExplicitOperation):
             output_vals['c_l'] = c_l
             drag_val, c_d_initial = self.compute_cd(u_vec)
             output_vals['D'] = drag_val
-            output_vals['c_d'] = c_d_initial #+ max(0., 10.*(0.285 - c_l))
+            output_vals['c_d'] = c_d_initial
 
             PETSc.Sys.Print("c_d: {}, c_l: {}".format(np.round(c_d_initial, 6), np.round(output_vals['c_l'], 6)))
             PETSc.Sys.Print("D: {}, L: {} (nondimensional)".format(np.round(output_vals['D'], 6), np.round(output_vals['L'], 6)))

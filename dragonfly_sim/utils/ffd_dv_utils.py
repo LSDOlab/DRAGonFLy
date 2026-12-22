@@ -27,8 +27,6 @@ declares them through its layers).
 
 Numpy-only apart from ShapeDVSet's variable creation, which imports csdl
 lazily -- so the bounds logic can be exercised without an MPI environment.
-Callers pass their own ``printer`` (typically ``PETSc.Sys.Print``) to
-print_cp_motion_bounds.
 """
 
 import numpy as np
@@ -55,10 +53,9 @@ class CPMotionDV(NamedTuple):
 def cp_dv_directions(dv_spec):
     """The optimized spatial components named by dv_spec, sorted ascending.
 
-    Call this before constructing DG_windtunnel_model, which needs
-    cp_coord_opt_idxs up front; build_cp_motion_dv (which needs the baseline
-    control points, and so can only run after set_up_sim) derives the
-    same array again and returns it for cross-checking.
+    shape_design.ControlPointMotions calls it when it is built;
+    build_cp_motion_dv (which needs the baseline control points, and so can
+    only run after set_up_sim) derives the same array again and returns it.
 
     Sorting is load-bearing: it makes the design variable's column order
     independent of the order the dict literal happens to be written in, and
@@ -201,27 +198,6 @@ def spanwise_linear_bounds(base_bound, scale_at_root, scale_at_ref, y_ref, y_axi
         return -bound, bound
 
     return bound_function
-
-
-def print_cp_motion_bounds(cp_dv, printer=print, axis_names=('x', 'y', 'z')):
-    """Summarise a CPMotionDV, one line per optimized direction.
-
-    printer is called once per line; pass PETSc.Sys.Print from an MPI driver to
-    keep the output on rank 0.
-    """
-    printer("cp_motions design variable: shape {}, {} optimized direction(s)"
-            .format(cp_dv.shape, cp_dv.coord_idxs.shape[0]))
-    for m, direction in enumerate(cp_dv.coord_idxs):
-        direction = int(direction)
-        name = axis_names[direction] if direction < len(axis_names) else str(direction)
-        lower_m, upper_m = cp_dv.lower[..., m], cp_dv.upper[..., m]
-        line = ("  column {} -> direction {} ({}): lower [{:.4g}, {:.4g}], upper [{:.4g}, {:.4g}]"
-                .format(m, direction, name,
-                        lower_m.min(), lower_m.max(), upper_m.min(), upper_m.max()))
-        if cp_dv.scaler is not None:
-            scaler_m = cp_dv.scaler[..., m]
-            line += ", scaler [{:.4g}, {:.4g}]".format(scaler_m.min(), scaler_m.max())
-        printer(line)
 
 
 def build_sectional_dv(num_values, bounds, scaler_mode='bounds'):

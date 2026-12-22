@@ -1,4 +1,5 @@
 import numpy as np
+from petsc4py import PETSc
 
 
 def set_petsc_vec_array(petsc_vec, np_array):
@@ -20,6 +21,6 @@ def set_petsc_vec_array(petsc_vec, np_array):
     # [rstart, rend) owned by this rank.  For a sequential Vec this is
     # always [0, n), so the call is safe in both serial and parallel.
     rstart, rend = petsc_vec.getOwnershipRange()
-    global_indices = np.arange(rstart, rend, dtype=np.int32)
+    global_indices = np.arange(rstart, rend, dtype=PETSc.IntType)
     petsc_vec.setValues(global_indices, np_array)
     petsc_vec.assemble()

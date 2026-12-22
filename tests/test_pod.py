@@ -697,7 +697,7 @@ class TestPODLocalWeightedBasis:
 
     @pytest.mark.unit_test
     def test_n_rej_zero_is_unchanged(self):
-        with self._axis_aligned_pod() as (pod, template):
+        with self._axis_aligned_pod() as (pod, _):
             w, distnorm = pod._local_weighted_snapshot_weights(np.array([0.0]), 'Linear', None, None, 3)
             assert w == pytest.approx([1.0, 0.0, 0.0], abs=1e-10)
             assert distnorm.shape == (3,)

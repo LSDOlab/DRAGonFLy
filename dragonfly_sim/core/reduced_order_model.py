@@ -37,8 +37,7 @@ Gauss-Newton iteration on min ||S R(V a)||:
 
 theta from positivity_step_length, optionally backtracked (Armijo) on
 ||S r||^2 / 2. The reduced system is small and solved redundantly on every
-rank. Convergence follows project-sandbox benchmark_pod.py (its PODSolver and
-outer loop): passes of at most newton_max_it iterations, each stopping on
+rank. Convergence: passes of at most newton_max_it iterations, each stopping on
 ||g|| = ||(S A V)^T S r|| < max(atol, rtol ||g_0||), with g_0 from the first
 iteration of the first pass (not reset by a restart), on a negligible step, or
 on a stall of ||g||; up to max_outer_iterations passes, converged when a pass
@@ -199,8 +198,7 @@ class LSPGSolver:
         Returns (n_iterations, converged). ReducedOrderModel.solve runs up to
         max_outer_iterations passes.
 
-        Stopping rules (those of the project-sandbox PODSolver, which
-        benchmark_pod.py uses), checked at every iteration from the reduced
+        Stopping rules, checked at every iteration from the reduced
         right-hand side g = (S A V)^T S r of the current state::
 
           converged   ||g|| < max(atol, rtol ||g_0||), g_0 from the first iteration of
@@ -436,7 +434,7 @@ class ReducedOrderModel:
       state_scaling      'freestream' (model.state_scales()), None, or one
                          scale per state component
 
-    Solve and acceptance (the defaults are project-sandbox benchmark_pod.py's)::
+    Solve and acceptance::
 
       newton_max_it, newton_rtol, newton_atol, stall_window, stall_rtol
                          per-pass LSPGSolver stopping rules

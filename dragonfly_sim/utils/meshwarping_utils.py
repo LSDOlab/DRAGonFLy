@@ -1,4 +1,6 @@
 import numpy as np
+from petsc4py import PETSc
+
 
 def inner_bdry_function_from_corner_list(ffd_block_corner_list, overset_margin=1e-4, rel_tol=1e-6):
     """
@@ -26,7 +28,8 @@ def inner_bdry_function_from_corner_list(ffd_block_corner_list, overset_margin=1
     whereas a hand-written inner_bdry_function can exclude it by construction.
     """
     num_surfaces = len(ffd_block_corner_list)
-    assert num_surfaces == 2, "Expected exactly 2 surface corner pairs, got {}".format(num_surfaces)
+    if num_surfaces != 2:
+        raise ValueError("Expected exactly 2 surface corner pairs, got {}".format(num_surfaces))
     ndim = len(ffd_block_corner_list[0][0])
 
     # Per-surface min/max in each coordinate, as in the control point construction
@@ -64,10 +67,10 @@ def inner_bdry_function_from_corner_list(ffd_block_corner_list, overset_margin=1
     connect_span = connect_hi - connect_lo
     t_tol = tol[connecting_dir] / abs(connect_span)
 
-    print("inner_bdry_function_from_corner_list: FFD block used as inner boundary test")
-    print("  connecting direction: {}".format(connecting_dir))
-    print("  block min corner: {}".format(list(block_mins)))
-    print("  block max corner: {}".format(list(block_maxs)))
+    PETSc.Sys.Print("inner_bdry_function_from_corner_list: FFD block used as inner boundary test")
+    PETSc.Sys.Print("  connecting direction: {}".format(connecting_dir))
+    PETSc.Sys.Print("  block min corner: {}".format(list(block_mins)))
+    PETSc.Sys.Print("  block max corner: {}".format(list(block_maxs)))
 
     def inner_bdry_function(x):
         """
@@ -98,7 +101,7 @@ def find_local_surface_nodes(msh, facet_tags, surface_tag: int) -> np.ndarray:
     Parameters
     ----------
     msh : dolfinx.mesh.Mesh
-    facet_tags : dolfinx.mesh.MeshTags | None
+    facet_tags : dolfinx.mesh.MeshTags
     surface_tag : int
 
     Returns
@@ -112,16 +115,8 @@ def find_local_surface_nodes(msh, facet_tags, surface_tag: int) -> np.ndarray:
     f_to_v = msh.topology.connectivity(fdim, 0)
 
     node_set: set[int] = set()
-    if facet_tags is not None:
-        for f in facet_tags.find(surface_tag):
-            node_set.update(f_to_v.links(int(f)).tolist())
-    else:
-        msh.topology.create_entities(fdim)
-        msh.topology.create_connectivity(fdim, tdim)
-        f_to_c = msh.topology.connectivity(fdim, tdim)
-        for f in range(msh.topology.index_map(fdim).size_local):
-            if len(f_to_c.links(f)) == 1:
-                node_set.update(f_to_v.links(f).tolist())
+    for f in facet_tags.find(surface_tag):
+        node_set.update(f_to_v.links(int(f)).tolist())
 
     n_local_geom = msh.geometry.index_map().size_local  # excludes ghosts
     return np.array(
