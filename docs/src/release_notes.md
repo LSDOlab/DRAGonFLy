@@ -1,6 +1,53 @@
 # Release notes
 
 ## 0.2.0 (unreleased)
+- Reduced-order mesh warp: its training appends each step's snapshots in one batch
+  (`SnapshotMatrix.process_and_append_batch`) instead of one at a time. Every single append rotated the whole basis
+  and its companion (the interior node motions) into the new singular vectors, so the training's appends cost
+  grew with the square of the rank; now they are rotated once. Same directions, singular values and companions up
+  to round-off (with `max_rank`, one truncation at the end). On the STW L3 mesh (3 ranks) the displacement step
+  took 13 s instead of 64 s and the rotation step 30 s instead of 55 s, with identical warps; the batch holds its
+  snapshots at once (+0.5 GiB at the peak). The MDEIM's snapshots of one full-order solve (the harvested
+  Newton Jacobians and the converged one) are likewise added in one batch (`HyperReductionComparison.flush`,
+  `DEIM.add_snapshot_batch`), in place, without a second copy of the solve's snapshots. At the MDEIM's size
+  on the wing (2e7 entries per rank at rank 20) three snapshots take 2.5x less time; the wing fuel-burn run
+  spent 45 min of its 14 h in these appends. At `mdeim_max_rank` the basis is now truncated once per solve,
+  keeping the leading directions of all its snapshots, instead of after each one. `examples/wing_warp_benchmark.py` benchmarks the reduced warp
+  against the full one at Latin-hypercube designs of `examples/wing_opt_rans_pod.py`'s shape space, for rotation
+  snapshot sets of several numbers of Latin-hypercube training designs (on top of the bound designs), each
+  with its untruncated global rotation basis, all sharing the exact displacement basis, whose
+  geometry and mesh-warp options are now functions (`wing_shape`, `add_mesh_warp_arguments`,
+  `make_mesh_warp_kwargs`) shared by both. The IDW pruning tolerance of its full warps is `--warp-err-tol`
+  (default 5e-4); the default output directory carries it (`wing_warp_benchmark_warptol5e-04`) and `--resume`
+  checks it, so a sweep over tolerances is one run per value.
+- TR-RB (`TrustRegionReducedBasis`): every full-order solve now prints how it enriched the ROM (state and MDEIM
+  snapshot counts before and after). A converged solve at a trial point is a snapshot of both bases whether its
+  step is then accepted or rejected (as before; now stated in the log and tested); a failed one adds none.
+  `examples/wing_opt_rans_pod.py` defaulted to 10 SLSQP iterations per subproblem (`--subproblem-maxiter`, was
+  30; now 5, below).
+  `examples/trrb_model_diagnostic.py` re-evaluates a TR-RB run's trial points to split the model error into its
+  mesh-warp, MDEIM, basis and output-correction parts.
+- Frozen ROM (`test_space='frozen'`): an adjoint right-hand side that is a combination of the outputs' state
+  derivatives (fuel burn of D, L and the root bending moment) now gets its frozen dual. It used to need a multiple
+  of a single output's, so in the wing fuel-burn runs only the root bending moment was corrected, the model's other
+  gradients were off by about 3x at the center (first-order correction 5.07 against a gradient of 1.50), and
+  the TR-RB trials were rejected. The windtunnel model fits each right-hand side onto the span of dD/du, dL/du
+  and the moments' (`_match_outputs`), `ReducedOrderModel.record_full_order_adjoint` keeps the combination, and
+  the freeze recovers each output's own dual from the rows (`frozen_duals`), so the outputs are corrected and
+  the model's gradients are the full-order ones at the center again, as in the early-November runs whose
+  objective and constraints were single outputs. The freeze log lists the recovered outputs and how many
+  adjoints they came from.
+- TR-RB: `radius_expand` sets the factor the SLSQP box radius grows by after a good step that reached it
+  (default 2, as before). `examples/wing_opt_rans_pod.py` now starts with a box of 0.03 (`--radius0`, was 0.25)
+  and grows it by 1.5 (`--radius-expand 1.5`) up to 0.1 (`--radius-max`, was 0.25): on the wing the
+  few-snapshot model's fuel burn was 7-13% off at steps of 0.125-0.25, while a step of 0.002 had rho 0.98, and in
+  the next run (x3 up to 0.25) half the rejections came right after a tripling.
+- TR-RB: `trial_adjoints='accepted'` computes the full-order adjoints of a trial or restoration point only once it
+  is accepted as the next center (the re-evaluation restarts from its converged solution, so it costs no solve);
+  a rejected point gets values only. `'always'` (the class default) keeps the adjoints at every trial point.
+  `examples/wing_opt_rans_pod.py` defaults to `--trial-adjoints accepted` (the adjoints of rejected trials took
+  ~35% of a wing run) and to 5 SLSQP iterations per subproblem (`--subproblem-maxiter`, was 10): SLSQP reached
+  the box within two iterations and had ~96% of an accepted step's final model decrease by the fifth.
 - Reduced mesh warp: the seeding warps all its seed surfaces by sparse-dense products (`core/idwarp_spmm.py`,
   `SpMMWarp`), on `idwarp_jax`'s main branch: the source features `[b_k, M_k - I]` of up to 128 surfaces form one
   matrix, and each kd-tree batch's normalized weights two sparse matrices (real and mirrored sources) multiplied
@@ -12,6 +59,69 @@
   one-by-one seeding to 1e-11 relative. `IDWarp_jax` now builds the package warper through `make_deformer`
   (`build_volume_warp`), so the IDW weight's `aExp`, `bExp` and `alpha` (defaults 3, 5, 0.25) are warper options
   (e.g. `DG_windtunnel_model(mesh_warp_options={'alpha': 0.5})`); `build_volume_pts_func` does not pass them on.
+- Full-order solve robustness. `model.ptc_warm_start_cfl_max` (default None: no cap) caps the initial CFL of a steady
+  PTC solve that continues from the previous converged solve; the CFL then grows by the controller's usual rules,
+  up to `cfl_max`, as in any other solve. A converged solve ends at
+  CFL 1e8-1e10, so the warm start otherwise takes plain Newton steps, and on the STW (test3 FOM run) one at CFL 2e9
+  stalled on a positivity-limited cell at the wing tip after a large planform step. A warm-started full-order
+  solve that does not converge is now solved once more (`DG_windtunnel_model(fom_restart=...)`): `'warm'`, the
+  default, from the same warm start with the PTC CFL starting at `fom_restart_cfl0` (10) instead of the previous
+  solve's final CFL (PTC solves only); `'cold'` from the free stream; `None` not at all. The retry's step budget is
+  `fom_restart_max_steps` (None: the flow model's). Retries are recorded in `DataStore.fom_restarts`, and a
+  hyper-reduction harvest keeps only the retry's iterates. `examples/wing_opt_rans.py` and `wing_opt_rans_pod.py`
+  set the initial-CFL cap to 1e4 (`--ptc-warm-cfl-max`), the retry to `warm` at CFL 10 (`--fom-restart`,
+  `--fom-restart-cfl0`) and its budget to 400 steps (`--fom-restart-max-steps`).
+- `TrustRegionReducedBasis(constraints='sqp')`: the merit weight now follows the least-squares multipliers of the
+  first-order test at each full-order center (`merit_weight_update='center'`, the new default), up or down by at
+  most `merit_weight_growth` (10) per update and up to `merit_weight_max` (now 100, was 1e4). SLSQP's own
+  multipliers (`'multipliers'`, bounded the same way) were spurious on the STW (8.6e4, from near-dependent active
+  constraints), which took the weight to 1e4 and stopped the run at a feasible design that was not stationary.
+  `max_subproblem_evaluations` caps the ROM evaluations of a subproblem over its SLSQP runs and the cut-back;
+  `examples/wing_opt_rans_pod.py` sets it to 100 (`--subproblem-max-evaluations`).
+- Mesh warp: `DG_windtunnel_model(mesh_warp_weight_cache=True)` keeps the IDW interaction weights, which do not
+  depend on the deformation, with the warper's host route cache (`idwarp_jax` `weight_cache='host'`, its
+  weight-cache branch). On the STW L3 mesh at `err_tol` 5e-4 (3 ranks) a full forward warp then takes 2.5 s instead
+  of 4.0-4.9 s; the reverse warp gains 13%. The cache costs about twice the route cache's memory (0.39 GiB per rank
+  there). (The seeding's batched warps are DRAGonFLy's own now; see the sparse-product entry above.)
+  `mesh_warp_options` passes further keyword arguments to `IDWarp_jax`. `examples/wing_opt_rans_pod.py` turns the
+  cache on (`--warp-weight-cache`); an `idwarp_jax` without it warps as before, with a warning.
+- `TrustRegionReducedBasis(constraints='sqp')` now stops on a first-order test of the full-order center: the
+  gradient of the Lagrangian (least-squares multipliers of the active constraints) projected on the bounds,
+  relative to `max(1, |grad f|)`, at most `tau_foc`, and the violation at most `feasibility_tol`. The earlier
+  test (the model predicts no further merit decrease) could stop away from a first-order point, or never pass at
+  one. Equality constraints go to SLSQP as equalities. The merit weight is raised from SLSQP's multipliers
+  (`merit_weight_update='multipliers'`, the default; `None` keeps it fixed), since below the largest multiplier the
+  L1 merit's minimum is infeasible. At an infeasible center without a step a restoration step is tried
+  (`restoration`), and after `max_no_step` such iterations the run stops with the test's values; iterations
+  without a step no longer shrink the box below `radius_min`. Runs with `constraints='sqp'` take different paths
+  than before. Box scaling by the center's gradients is an option (`radius_scaling='gradient'`), off by default.
+  `examples/wing_opt_rans_pod.py` now defaults to one box radius and 30 SLSQP iterations per subproblem.
+- `TrustRegionReducedBasis(constraints='sqp')`: `estimate_mode='diagnostic'` keeps the calibrated error estimate as
+  a report only, so that rho and the box alone set the step (`'bound'`, the default, cuts the step back to
+  `q <= delta` as before). `trial_max_steps` limits the pseudo-transient steps of the full-order solves at trial
+  and restoration points, and `radius_shrink_failed` sets the box after a failed one. `wing_opt_rans_pod.py`
+  defaults to `--error-estimate diagnostic`, a box of at most 0.25 (`--radius-max`), `--trial-max-steps 60` and
+  `--radius-shrink-failed 0.25`.
+- Cheaper repeated evaluations, for full-order and reduced-order optimizations alike. `DG_postprocessor` compiles
+  its forms once and assembles the derivatives once per forward pass, instead of in the reverse pass of every
+  output. A forward pass skips Python's garbage collection if nothing was solved since the last one
+  (`skip_idle_garbage_collection`, on by default).
+- Fixed: `TrustRegionModelManagement(model='fom')` solved every trial design twice, the second time from the
+  center's solution. The trial now resumes from the subproblem's solution, which also removes false
+  "small trust region" stops caused by the difference between the two solves. Its iterates can differ slightly
+  from earlier runs'.
+- Reduced-order mesh warp: `DG_windtunnel_model(mesh_warp_rom=True, mesh_warp_rom_options=...)`
+  (`IDWarp_jax(rom=True)`, `core/meshwarping_rom.py`). The IDW warp is exactly linear in its surface features
+  (displacements and nodal rotations). A POD of full-warp snapshots therefore replaces the kd-tree warp, forward
+  and reverse, with an exact displacement part and an approximated rotation part. Boundary displacements stay
+  exact; a reduced warp is accepted when its mesh passes a corner-Jacobian quality test and its boundary rows
+  hold (not by its distance to the full warp), and a rejected design is warped in full and enriches the basis. Off by default. `SnapshotMatrix`/`PODBasis`
+  gained companion snapshots (`companion=`, `companion_basis`, `coordinates`, `lift_companion`), and
+  `FFDShapeParameterization.warp_rom_seeds` gives the seeds. With nonlinear layers (`WingShape`, sectional
+  variables) the displacement part is made exact by the FFD control-point fields (one packed rotation-free warp
+  per control point), and the seed designs are evaluated outside the graph
+  (`FFDShapeParameterization.wall_displacements_at`). `examples/wing_opt_rans_pod.py` uses the reduced warp by
+  default (`--mesh-warp full` for the full one).
 - ROM adjoint snapshots: `ReducedOrderModel(adjoint_snapshots='augment'|'separate'|'concatenate')` adds the
   optimizer's full-order adjoints to the snapshots: in the state snapshot matrix, in a separate adjoint basis, or
   (recommended) in an adjoint basis concatenated with the state basis, half of `rb_size` each. The reduced adjoint

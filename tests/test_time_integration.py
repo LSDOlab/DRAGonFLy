@@ -290,3 +290,31 @@ def test_ptc_warm_start_needs_the_end_state_of_the_last_solve():
     model.u_vec.x.array[:] *= 1.0 + 1e-9
     model.u_vec.x.scatter_forward()
     assert integrator._warm_start_cfl() is None
+
+
+@pytest.mark.unit_test
+def test_ptc_warm_start_cfl_cap():
+    """model.ptc_warm_start_cfl_max caps the initial CFL of a warm-started solve, from where the CFL grows
+    past the cap as in any other solve, and leaves the converged state unchanged; a solve from anything else
+    is not capped."""
+    cap = 50.0
+    states, cfls = {}, {}
+    for capped in (False, True):
+        model = _ptc_channel(True)
+        model.ptc_warm_start_cfl_max = cap if capped else None
+        integrator = model.time_integrator
+        seen = []
+        set_cfl = integrator.term.set_cfl
+        integrator.term.set_cfl = lambda c: (seen.append(c), set_cfl(c))[1]
+        model.solve_system()                                   # from the seeded state: not a warm start
+        assert model.solver_converged
+        cold_max = max(seen)
+        assert cold_max > cap                                  # the cold solve itself is not capped
+        seen.clear()
+        model.set_angle_of_attack(model.farfield_conditions['alpha'] + np.radians(0.05))
+        model.solve_system()
+        assert model.solver_converged
+        states[capped], cfls[capped] = model.u_vec.x.array.copy(), list(seen)
+    assert cfls[False][0] > cap
+    assert cfls[True][0] == cap and max(cfls[True]) > cap, cfls[True]
+    np.testing.assert_allclose(states[True], states[False], rtol=0, atol=1e-7)

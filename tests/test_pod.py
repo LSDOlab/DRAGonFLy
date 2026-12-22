@@ -944,3 +944,256 @@ class TestPODCentering:
         finally:
             pod.destroy()
             template.destroy()
+
+
+class TestCompanion:
+    """
+    Companion snapshots (SnapshotMatrix / PODBasis): each snapshot x_k carries
+    v_k = L x_k for a fixed linear map L into another layout, and the companion
+    P must stay L Q through appends, rank-deficient appends, max_rank
+    truncation and weighting -- and every basis the companion of L basis --
+    without L ever being given to the classes. L is a random dense map into a
+    layout of a different size, so the companion rows are distributed
+    differently from the snapshot rows.
+    """
+    N_DOFS = 37
+    N_COMP = 23
+    N_SNAPSHOTS = 7
+    SEED = 20261121
+    TOL = 1e-11
+
+    def _data(self):
+        rng = np.random.default_rng(self.SEED)
+        X = rng.standard_normal((self.N_DOFS, self.N_SNAPSHOTS))
+        X[:, 4] = 0.3 * X[:, 0] - 1.2 * X[:, 2]      # rank-deficient snapshot
+        L = rng.standard_normal((self.N_COMP, self.N_DOFS))
+        w = 10.0 ** rng.uniform(-1.0, 1.0, self.N_DOFS)
+        return X, L, w
+
+    @contextlib.contextmanager
+    def _pod(self, basis_mode='global', weighted=False, max_rank=None, centering=None):
+        comm = MPI.COMM_WORLD
+        X, L, w = self._data()
+        template = dense_vec(comm, self.N_DOFS)
+        comp = dense_vec(comm, self.N_COMP)
+        rs, re = template.getOwnershipRange()
+        cs, ce = comp.getOwnershipRange()
+        w_vec = template.duplicate()
+        set_petsc_vec_array(w_vec, w[rs:re])
+        pod = PODBasis(comm, self.N_DOFS, basis_mode=basis_mode, max_rank=max_rank, centering=centering,
+                       IP_matrix=DiagonalWeight(w_vec) if weighted else None)
+        try:
+            for j in range(self.N_SNAPSHOTS):
+                set_petsc_vec_array(template, X[rs:re, j])
+                set_petsc_vec_array(comp, (L @ X[:, j])[cs:ce])
+                pod.snapshot_matrix.process_and_append_to_snapshot_lists(
+                    template, np.array([float(j)]), companion=comp)
+            yield pod, template, X, L, (w if weighted else np.ones(self.N_DOFS))
+        finally:
+            pod.destroy()
+            w_vec.destroy()
+            comp.destroy()
+            template.destroy()
+
+    @staticmethod
+    def _gather(mat):
+        return np.vstack(MPI.COMM_WORLD.allgather(mat.getDenseArray().copy()))
+
+    @pytest.mark.unit_test
+    @pytest.mark.parametrize("weighted", [False, True])
+    @pytest.mark.parametrize("max_rank", [None, 4])
+    def test_companion_is_L_times_U(self, weighted, max_rank):
+        with self._pod(weighted=weighted, max_rank=max_rank) as (pod, _, X, L, w):
+            sm = pod.snapshot_matrix
+            # the rank-deficient snapshot adds no direction
+            assert sm.rank == (self.N_SNAPSHOTS - 1 if max_rank is None else max_rank)
+            U, P = self._gather(sm.U), self._gather(sm.companion)
+            assert P.shape == (self.N_COMP, sm.rank)
+            assert np.abs(P - L @ U).max() < self.TOL * max(1.0, np.abs(P).max())
+
+    @pytest.mark.unit_test
+    @pytest.mark.parametrize("basis_mode, centering", [("global", None), ("local_weighted", None),
+                                                       ("local_weighted", "mean")])
+    def test_companion_basis_and_mean(self, basis_mode, centering):
+        with self._pod(basis_mode=basis_mode, weighted=True, centering=centering) as (pod, template, X, L, w):
+            pod.construct_basis(rb_size=4, local_parametervector=np.array([2.2]), weightfunction='InverseDistance',
+                                layout_vec=template)
+            B, PB = self._gather(pod.basis), self._gather(pod.companion_basis)
+            assert np.abs(PB - L @ B).max() < self.TOL * max(1.0, np.abs(PB).max())
+            if centering is None:
+                assert pod.companion_mean is None
+            else:
+                mean = np.concatenate(MPI.COMM_WORLD.allgather(pod.mean.getArray().copy()))
+                cmean = np.concatenate(MPI.COMM_WORLD.allgather(pod.companion_mean.getArray().copy()))
+                assert np.abs(cmean - L @ mean).max() < self.TOL * max(1.0, np.abs(cmean).max())
+
+    @pytest.mark.unit_test
+    @pytest.mark.parametrize("basis_mode, centering", [("global", None), ("local_weighted", "mean")])
+    def test_coordinates_and_lift(self, basis_mode, centering):
+        """lift_companion(coordinates(x)) = L (projection of x); exact for x in the span; and the
+        transposes pass the dot-product test."""
+        comm = MPI.COMM_WORLD
+        rng = np.random.default_rng(self.SEED + 1)
+        with self._pod(basis_mode=basis_mode, weighted=True, centering=centering) as (pod, template, X, L, w):
+            pod.construct_basis(rb_size=self.N_SNAPSHOTS, local_parametervector=np.array([2.2]),
+                                weightfunction='InverseDistance', layout_vec=template)
+            rs, re = template.getOwnershipRange()
+            B = self._gather(pod.basis)
+            mean = (np.zeros(self.N_DOFS) if pod.mean is None
+                    else np.concatenate(comm.allgather(pod.mean.getArray().copy())))
+            x = X @ rng.uniform(-1, 1, self.N_SNAPSHOTS) + 0.1 * rng.standard_normal(self.N_DOFS)
+            xv = template.duplicate()
+            set_petsc_vec_array(xv, x[rs:re])
+            a, e_local = pod.coordinates(xv)
+            # W-orthogonal projection of x - mean onto span(B)
+            a_ref = B.T @ (w * (x - mean))
+            assert np.abs(a - a_ref).max() < self.TOL * max(1.0, np.abs(a_ref).max())
+            e = np.concatenate(comm.allgather(e_local))
+            assert np.abs(e - (x - mean - B @ a_ref)).max() < self.TOL * np.abs(x).max()
+            lifted = np.concatenate(comm.allgather(pod.lift_companion(a)))
+            ref = L @ (B @ a_ref + mean)
+            assert np.abs(lifted - ref).max() < self.TOL * max(1.0, np.abs(ref).max())
+            # in-span vector: lift reproduces L x exactly (the global basis spans all snapshots)
+            if basis_mode == "global":
+                x_in = X @ rng.uniform(-1, 1, self.N_SNAPSHOTS)
+                set_petsc_vec_array(xv, x_in[rs:re])
+                a_in, _ = pod.coordinates(xv)
+                lifted = np.concatenate(comm.allgather(pod.lift_companion(a_in)))
+                assert np.abs(lifted - L @ x_in).max() < 1e-10 * np.abs(L @ x_in).max()
+            # transposes: <a(x), a_bar> = <x, coordinates_transpose(a_bar)>, and
+            # <lift(a) - lift(0), y> = <a, lift_companion_transpose(y)>
+            a_bar = rng.standard_normal(a.size)
+            xt = np.concatenate(comm.allgather(pod.coordinates_transpose(a_bar, template)))
+            a_lin = B.T @ (w * x)
+            assert abs(a_lin @ a_bar - x @ xt) < self.TOL * max(1.0, abs(a_lin @ a_bar))
+            y = rng.standard_normal(self.N_COMP)
+            cs, ce = pod.companion_basis.getOwnershipRange()
+            g = pod.lift_companion_transpose(y[cs:ce])
+            PB = self._gather(pod.companion_basis)
+            assert np.abs(g - PB.T @ y).max() < self.TOL * max(1.0, np.abs(g).max())
+            xv.destroy()
+
+    @pytest.mark.unit_test
+    def test_companion_all_or_none(self):
+        comm = MPI.COMM_WORLD
+        sm = SnapshotMatrix(comm)
+        template = dense_vec(comm, self.N_DOFS)
+        comp = dense_vec(comm, self.N_COMP)
+        try:
+            template.set(1.0)
+            comp.set(1.0)
+            sm.process_and_append_to_snapshot_lists(template, np.array([0.0]), companion=comp)
+            template.setValue(0, 2.0)
+            template.assemble()
+            with pytest.raises(ValueError, match="companion"):
+                sm.process_and_append_to_snapshot_lists(template, np.array([1.0]))
+        finally:
+            sm.destroy()
+            comp.destroy()
+            template.destroy()
+
+
+class TestBatchAppend:
+    """SnapshotMatrix.process_and_append_batch against the same snapshots appended one at a time: the same
+    accepted directions, singular values, reconstruction and companion (P = L Q), with rank-deficient
+    snapshots, a duplicate parameter within the batch, a second tag, a weighted inner product and an
+    existing basis before the batch."""
+
+    N_DOFS = 41
+    N_COMP = 29
+    N_SNAPSHOTS = 9
+    TOL = 1e-10
+
+    @staticmethod
+    def _gather(mat):
+        return np.vstack(MPI.COMM_WORLD.allgather(mat.getDenseArray().copy()))
+
+    def _data(self):
+        rng = np.random.default_rng(3)
+        X = rng.standard_normal((self.N_DOFS, self.N_SNAPSHOTS))
+        X[:, 4] = X[:, 0] - 2.0 * X[:, 2]                                   # in the span: no new direction
+        X[:, 7] = X[:, 1] + 1e-13 * rng.standard_normal(self.N_DOFS)        # below qr_rank_tol
+        pars = [np.array([float(j)]) for j in range(self.N_SNAPSHOTS)]
+        pars[6] = pars[3].copy()                                            # a duplicate parameter
+        tags = [None] * self.N_SNAPSHOTS
+        tags[8], pars[8] = ('adjoint', 0), pars[0].copy()                   # same parameter, other tag
+        L = rng.standard_normal((self.N_COMP, self.N_DOFS))
+        w = rng.uniform(0.5, 2.0, self.N_DOFS)
+        return X, pars, tags, L, w
+
+    def _run(self, weighted, n_before, max_rank=None):
+        comm = MPI.COMM_WORLD
+        X, pars, tags, L, w = self._data()
+        template, comp = dense_vec(comm, self.N_DOFS), dense_vec(comm, self.N_COMP)
+        rs, re = template.getOwnershipRange()
+        cs, ce = comp.getOwnershipRange()
+        weights = []
+
+        def make():
+            W = None
+            if weighted:
+                wv = dense_vec(comm, self.N_DOFS)
+                set_petsc_vec_array(wv, w[rs:re])
+                weights.append(wv)
+                W = DiagonalWeight(wv)
+            return SnapshotMatrix(comm, W=W, max_rank=max_rank)
+
+        def append_one(sm, j):
+            set_petsc_vec_array(template, X[rs:re, j])
+            set_petsc_vec_array(comp, (L @ X[:, j])[cs:ce])
+            return sm.process_and_append_to_snapshot_lists(template, pars[j], tag=tags[j], companion=comp)
+
+        seq, bat = make(), make()
+        flags_seq = [append_one(seq, j) for j in range(self.N_SNAPSHOTS)]
+        flags_bat = [append_one(bat, j) for j in range(n_before)]
+        idx = list(range(n_before, self.N_SNAPSHOTS))
+        flags_bat += bat.process_and_append_batch(X[rs:re][:, idx], [pars[j] for j in idx], template,
+                                                  tags=[tags[j] for j in idx],
+                                                  companions_local=(L @ X[:, idx])[cs:ce])
+        return seq, bat, flags_seq, flags_bat, (X, L, w), [template, comp] + weights
+
+    @pytest.mark.unit_test
+    @pytest.mark.parametrize("weighted", [False, True])
+    @pytest.mark.parametrize("n_before", [0, 3])
+    def test_matches_sequential(self, weighted, n_before):
+        seq, bat, flags_seq, flags_bat, (X, L, w), vecs = self._run(weighted, n_before)
+        try:
+            assert flags_bat == flags_seq
+            assert flags_seq.count(True) == 6
+            assert (bat.rank, bat.n_snapshots) == (seq.rank, seq.n_snapshots) == (6, 8)
+            assert len(bat.rejected_snapshot_parameters) == len(seq.rejected_snapshot_parameters) == 1
+            assert bat.snapshot_list_tags == seq.snapshot_list_tags
+            assert np.allclose(np.vstack(bat.snapshot_list_parameters), np.vstack(seq.snapshot_list_parameters))
+            s_seq, s_bat = seq.Sigma.getArray().copy(), bat.Sigma.getArray().copy()
+            assert np.abs(s_bat - s_seq).max() < self.TOL * s_seq.max()
+            # both reconstruct the stored snapshots (every column but the duplicate's), and P = L Q
+            cols = [j for j in range(self.N_SNAPSHOTS) if j != 6]
+            for sm in (seq, bat):
+                Q, P, R = self._gather(sm.Q), self._gather(sm.P), sm.R.getDenseArray()
+                assert np.abs(Q @ R - X[:, cols]).max() < 1e-9 * np.abs(X).max()
+                assert np.abs(P - L @ Q).max() < 1e-9 * np.abs(L @ Q).max()
+                Wq = (w[:, None] if weighted else 1.0) * Q
+                assert np.abs(Q.T @ Wq - np.eye(sm.rank)).max() < 1e-10
+        finally:
+            seq.destroy()
+            bat.destroy()
+            for v in vecs:
+                v.destroy()
+
+    @pytest.mark.unit_test
+    def test_max_rank_truncates_once(self):
+        """With max_rank, the batch keeps the leading singular triplets of all its snapshots (one truncation
+        at the end), so its singular values are those of the snapshot matrix."""
+        seq, bat, _, _, (X, L, w), vecs = self._run(False, 0, max_rank=3)
+        try:
+            cols = [j for j in range(self.N_SNAPSHOTS) if j != 6]
+            ref = sp_la.svdvals(X[:, cols])[:3]
+            assert bat.rank == 3
+            assert np.abs(bat.Sigma.getArray() - ref).max() < self.TOL * ref.max()
+            Q, P = self._gather(bat.Q), self._gather(bat.P)
+            assert np.abs(P - L @ Q).max() < 1e-9 * np.abs(L @ Q).max()
+        finally:
+            seq.destroy()
+            bat.destroy()
+            for v in vecs:
+                v.destroy()

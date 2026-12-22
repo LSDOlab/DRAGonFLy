@@ -1,7 +1,9 @@
 """
-Mesh.apply_node_motions remembers the design vector it was built for: an equal
-design leaves the mesh (and its listeners and quality check) alone, a different
-one warps again from the baseline.
+Mesh.apply_node_motions remembers the design vector and node motions it was
+built for: an equal design with equal motions leaves the mesh (and its
+listeners and quality check) alone; a different design, or the same design
+warped another way (the reduced and then the full mesh warp), warps again from
+the baseline.
 """
 import numpy as np
 import pytest
@@ -116,3 +118,18 @@ def test_validity_flag_survives_a_skipped_call(mesh_obj):
     assert valid is False
     assert mo.apply_node_motions(_motions(mo, 0.01), design=design) is False
     assert mo.n_quality_calls == 1
+
+
+def test_same_design_with_other_motions_warps_again(mesh_obj):
+    """TR-RB evaluates a trial design with the ROM (reduced mesh warp) in the subproblem, then with the
+    full-order model (full warp): the full warp's motions must reach the mesh."""
+    mo = mesh_obj
+    design = np.array([0.1, -0.2])
+    mo.apply_node_motions(_motions(mo, 0.01), design=design)        # the reduced warp
+    mo.apply_node_motions(_motions(mo, 0.0101), design=design.copy())  # the full warp of the same design
+    assert (mo.n_listener_calls, mo.n_quality_calls) == (2, 2)
+    n, gdim = mo.n_owned_nodes, mo.mesh.geometry.dim
+    assert np.allclose(_owned(mo), mo.baseline_nodes[:n, :gdim] + _motions(mo, 0.0101), atol=1e-14)
+    # and the same motions again (the postprocessor, the adjoints) reuse it
+    mo.apply_node_motions(_motions(mo, 0.0101), design=design.copy())
+    assert mo.n_quality_calls == 2

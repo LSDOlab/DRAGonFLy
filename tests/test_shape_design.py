@@ -381,6 +381,82 @@ def test_wing_under_a_non_inline_recorder():
     np.testing.assert_allclose(np.array(sim[disp]), inline_displacement(run_at), rtol=0, atol=1e-12)
 
 
+# ---- seeds of the reduced-order mesh warp ---------------------------------------
+
+TWIST_SECTIONS = {'thickness': {'bounds': 0.2, 'modes': 2}, 'camber': 0.05,
+                  'twist': (np.radians([0, -3, -3, -3, -3]), np.radians([0, 3, 3, 3, 3]))}
+
+
+def test_wall_displacements_at_designs_under_a_non_inline_recorder():
+    """wall_displacements_at evaluates any design of the (nonlinear) wing layer in its own
+    inline recorder, equal to a wing built at that design, and leaves the drivers' graph, its
+    variables and the layer's outputs as they were."""
+    X, tris = swept_wing(n_span=8)
+
+    def reference(values):
+        rec = csdl.Recorder(inline=True)
+        rec.start()
+        ref_shape, _ = wing_shape(X, tris, sections=TWIST_SECTIONS)
+        set_values(ref_shape, values)
+        disp = ref_shape.wall_displacement().value
+        rec.stop()
+        return disp
+
+    rec = csdl.Recorder(inline=False)
+    rec.start()
+    try:
+        shape, wing = wing_shape(X, tris, sections=TWIST_SECTIONS)
+        shape.wall_displacement()
+        before = [v.value.copy() for v in shape.dvs.variables]
+        variables, outputs = dict(wing.variables), wing._outputs
+        rng = np.random.default_rng(1)
+        designs = [{n: np.broadcast_to(dv.lower, dv.shape) + rng.uniform(size=dv.shape)
+                    * (np.broadcast_to(dv.upper, dv.shape) - np.broadcast_to(dv.lower, dv.shape))
+                    for n, dv in zip(shape.dvs.names, shape.dvs.dvs)} for _ in range(2)]
+        got = shape.wall_displacements_at([np.concatenate([np.ravel(d[n]) for n in shape.dvs.names])
+                                           for d in designs])
+        assert csdl.get_current_recorder() is rec
+        assert all(np.array_equal(a, v.value) for a, v in zip(before, shape.dvs.variables))
+        assert wing._outputs is outputs and all(wing.variables[k] is v for k, v in variables.items())
+    finally:
+        rec.stop()
+    for design, disp in zip(designs, got):
+        assert np.abs(disp).max() > 0.5
+        np.testing.assert_allclose(disp, reference(design), rtol=0, atol=1e-12)
+
+
+def test_warp_rom_seeds_of_a_wing():
+    """Every variable entry at its bounds (pinned ones skipped) plus Latin-hypercube designs,
+    each displacement in the span of the control-point fields times the coordinate directions."""
+    X, tris = swept_wing(n_span=8)
+    shape, wing = wing_shape(X, tris, sections=TWIST_SECTIONS)
+    seeds = shape.warp_rom_seeds(n_random=3)
+    disps, params = seeds['designs']
+    p0 = np.concatenate([np.ravel(v.value) for v in shape.dvs.variables])
+    n_free = shape.dvs.size - 1                         # the root twist is pinned
+    assert len(params) == 2 * n_free + 3 and len(disps) == len(params)
+    np.testing.assert_array_equal(seeds['baseline'], p0)
+    first = np.flatnonzero(params[0] != p0)
+    assert first.size == 1 and params[0][first[0]] == pytest.approx(shape.dvs.dvs[0].upper.ravel()[0], abs=1e-14)
+    fields = seeds['displacement_fields']
+    assert fields.shape == (int(np.prod(shape.ffd.shape)), len(X))
+    for disp in (disps[0], disps[2 * n_free - 1], disps[-1]):
+        coeffs = np.linalg.lstsq(fields.T, disp, rcond=None)[0]
+        assert np.abs(fields.T @ coeffs - disp).max() < 1e-12 * np.abs(disp).max()
+
+
+def test_warp_rom_seeds_of_linear_layers_are_seed_wall_displacements():
+    X, tris = swept_wing(n_span=6)
+    shape = FFDShapeParameterization((3, 5, 2), [2, 2, 1], WING_CORNERS, layers=[ControlPointMotions({2: 0.1})])
+    shape.setup(COMM, X, np.arange(len(X)), tris)
+    shape.declare_design_variables()
+    seeds = shape.warp_rom_seeds(n_random=2)
+    disps, params = shape.seed_wall_displacements(n_random=2)
+    assert seeds['displacement_fields'] is None
+    np.testing.assert_array_equal(seeds['baseline'], np.zeros(shape.dvs.size))
+    assert all(np.array_equal(a, b) for a, b in zip(seeds['designs'][0], disps))
+
+
 # ---- the generic layers -------------------------------------------------------
 
 @pytest.mark.verification

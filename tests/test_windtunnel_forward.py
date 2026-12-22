@@ -236,3 +236,78 @@ def test_muscl_euler_alpha_derivative(in_tmp_dir):
     w = wt.sim_model.fom_solution_writer
     if w.writer is not None:
         w.writer.close()
+
+
+def _reversed_warm_start(wt):
+    """A finite warm start that the solve cannot recover from in one Newton pass: the converged flow
+    with its momentum reversed."""
+    V = wt.sim_model.functionspaces["V"]
+    n_owned = V.dofmap.index_map.size_local * V.dofmap.index_map_bs
+    u = np.array(wt.previous_solution, copy=True)
+    for j in (1, 2):                                          # the momentum components (2D)
+        dofs = np.asarray(V.sub(j).collapse()[1])
+        dofs = dofs[dofs < n_owned]
+        u[dofs] *= -1.0
+    return u
+
+
+def _failing_warm_start(wt, ptc):
+    """A converged cold solve, then a warm start (the flow with its momentum reversed) that a 2-step
+    budget cannot converge. Returns the cold solution."""
+    wt.sim_model.use_ptc = ptc
+    u_cold, converged, _ = wt.solve_forward()
+    assert converged and wt.fom_restarts == 0
+    wt.previous_solution = _reversed_warm_start(wt)
+    wt.sim_model.max_newton_iterations = 2
+    wt.fom_restart_max_steps = 400
+    return u_cold
+
+
+def _record_cfls(wt):
+    term = wt.sim_model.time_integrator.term
+    seen, set_cfl = [], term.set_cfl
+    term.set_cfl = lambda c: (seen.append(c), set_cfl(c))[1]
+    return seen
+
+
+@pytest.mark.unit_test
+@pytest.mark.parametrize("mode", ["warm", "cold", None])
+def test_failed_warm_start_is_solved_again(in_tmp_dir, mode):
+    """A warm-started PTC solve that does not converge is solved once more (fom_restart): 'warm' from
+    the same warm start with the CFL starting at fom_restart_cfl0, 'cold' from the free stream at the
+    model's cfl0, both within fom_restart_max_steps, reaching the cold solve's state; None reports it
+    unconverged. The solver settings the retry changes are restored."""
+    wt = make_windtunnel()
+    wt.fom_restart = mode
+    u_cold = _failing_warm_start(wt, ptc=True)
+    seen = _record_cfls(wt)
+    settings = dict(wt.sim_model.ptc_settings)
+    u, converged, _ = wt.solve_forward()
+    assert wt.sim_model.max_newton_iterations == 2
+    assert wt.sim_model.ptc_settings == settings and wt.sim_model.ptc_warm_start
+    if mode is None:
+        assert not converged and wt.fom_restarts == 0 and wt.data_store.fom_restarts == []
+        return
+    assert converged and wt.fom_restarts == 1
+    (record,) = wt.data_store.fom_restarts
+    assert record[1] == mode and record[3]
+    # the retry's first step: the first CFL after the failed attempt's 2 steps
+    first_retry_cfl = seen[2]
+    assert first_retry_cfl == (wt.fom_restart_cfl0 if mode == "warm" else 5.0), seen[:4]
+    np.testing.assert_allclose(u, u_cold, rtol=0, atol=1e-8)
+
+
+@pytest.mark.unit_test
+def test_warm_retry_needs_ptc(in_tmp_dir):
+    """fom_restart='warm' does not retry a plain Newton solve (it would repeat it)."""
+    wt = make_windtunnel()
+    _failing_warm_start(wt, ptc=False)
+    u, converged, _ = wt.solve_forward()
+    assert not converged and wt.fom_restarts == 0
+
+
+@pytest.mark.unit_test
+def test_fom_restart_option_is_validated():
+    with pytest.raises(ValueError):
+        DG_windtunnel_model(jittered_square(4), BC, mesh_inner_bdry_function=bottom_wall, poly_order=0,
+                            filename_suffix="test_restart_option", fom_restart='freestream')

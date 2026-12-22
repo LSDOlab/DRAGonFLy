@@ -729,3 +729,39 @@ def test_mdeim_driven_frozen_rom_has_the_frozen_roms_solution(in_tmp_dir, kind):
             assert info["offline_walltime"] > 0.0
     with pytest.raises(ValueError, match="test_space='frozen'"):
         HyperReductionComparison(methods=('mdeim',), drive='mdeim').set_up(wt.sim_model, ReducedOrderModel(rb_size=3))
+
+
+@pytest.mark.unit_test
+@pytest.mark.parametrize("max_rank", [None, 4])
+def test_snapshot_batch_is_one_at_a_time(max_rank):
+    """DEIM/MDEIM add_snapshot_batch (the solve's harvest in one append, HyperReductionComparison.flush) keeps
+    what add_snapshot one at a time keeps: zero and non-finite snapshots dropped, the same singular values
+    (with max_rank: the leading ones of all snapshots, truncated once)."""
+    comm = MPI.COMM_WORLD
+    rng = np.random.default_rng(5)
+    n, b = 53, 6
+    X = rng.standard_normal((n, b))
+    X[:, 2] = 0.0
+    X[:, 4] = np.nan
+    keys = [np.array([0.1, float(j)]) for j in range(b)]
+    vec = PETSc.Vec().createMPI((PETSc.DECIDE, n), comm=comm)
+    rs, re = vec.getOwnershipRange()
+    seq, bat = (DEIM(comm, n_modes=3, max_rank=max_rank) for _ in range(2))
+    try:
+        n_seq = 0
+        for j in range(b):
+            vec.setArray(X[rs:re, j])
+            n_seq += bool(seq.add_snapshot(vec, keys[j]))
+        n_bat = bat.add_snapshot_batch(np.asfortranarray(X[rs:re]), keys, vec)
+        assert n_bat == 4
+        assert bat.n_snapshots == 4
+        s_bat = bat.snapshot_matrix.Sigma.getArray().copy()
+        ref = np.linalg.svd(X[:, [0, 1, 3, 5]], compute_uv=False)
+        assert np.abs(s_bat - ref[:s_bat.size]).max() < 1e-10 * ref[0]
+        if max_rank is None:
+            assert n_seq == n_bat
+            assert np.abs(seq.snapshot_matrix.Sigma.getArray() - s_bat).max() < 1e-10 * ref[0]
+    finally:
+        seq.pod.destroy()
+        bat.pod.destroy()
+        vec.destroy()

@@ -512,6 +512,144 @@ full assemblies. `examples/hyperreduction_comparison.py` summarizes a saved Data
 
 Note that the `forward` phase record of an evaluation then includes the comparison's solves and harvesting.
 
+## Reduced-order mesh warp
+
+Once the flow solves are reduced, the IDW mesh warp (`IDWarp_jax`) can dominate an optimization. In the OAT15A
+RANS TR-RB runs it took about half of the wall time: a forward warp takes about 1.2 s, and each
+gradient needs one reverse warp per output (about 1.9 s each). `DG_windtunnel_model(mesh_warp_rom=True)`
+(or `IDWarp_jax(rom=True)`) replaces both passes with a reduced-order model (`core/meshwarping_rom.py`). The
+switch is off by default.
+
+**Which queries use it.** `DG_windtunnel_model.mesh_warp_mode(reduced)` selects the warp for a block of
+evaluations. The trust-region drivers (`utils/trust_region_optimization.py`, `_evaluate`) set it from each query.
+Full-order queries (the centers and trial points, $\eta$ threshold 0) get the full IDW warp, and ROM queries (the
+subproblems) get the reduced warp. A ROM query that the full-order model ends up solving, because the ROM rejected
+the design, was solved on the reduced warp's mesh. TR-RB therefore repeats it with the full warp, restarting from
+that solution. Both warps use the same `err_tol`, which is `mesh_warp_err_tol` (default 1e-5). The forward reuse
+cache is kept per mode, so a full-order query never gets reduced motions back.
+
+**Why a POD is enough.** The kd-tree IDWarp moves an interior node $x$ by
+$\sum_k w_k(x)\,[(M_k - I)\,x + b_k] / \sum_k w_k$, with its mirror term. The weights depend only on the
+undeformed geometry, and the pruning routes are fixed when the warper is built (`err_tol` never sees the
+displacement). A cluster carries the area-weighted mean of its nodes' $(M_i, b_i)$. The interior displacement is
+therefore *exactly linear* in the per-surface-node features $z = \{u_i,\ M_i - I\}$:
+
+$$u_v = A\,z(X_s) = A_u\,u + A_M\,(M - I),$$
+
+with $A$ fixed, dense and never formed. The only nonlinearity is the surface map $X_s \to z$: normals, Rodrigues
+rotations and the corner mask. It costs $O(N_\text{surface})$ and is evaluated exactly. Every full warp is a
+snapshot pair $(z_j, A z_j)$, and any combination of the $z_j$ maps to the same combination of the warps. There is
+nothing for DEIM or MDEIM to do: $A$ does not depend on the design, and the nonlinearity is already cheap to
+evaluate everywhere.
+
+**The two parts are reduced separately**, each with a `PODBasis` whose snapshots carry companions. The companion
+of each snapshot is its image under $A_u$ or $A_M$, and `SnapshotMatrix` keeps $P = L\,Q$ for the companions
+through every update, so the companion basis is $L$ times the basis.
+
+* **Displacement part, $A_u u$.** Its companions come from a second kd-tree warper without rotations. Its basis
+  is always global and never truncated. With linear shape variables (FFD control-point motions), $u$ lies in the
+  span of the seed displacements, so this part is exact, and with it the near-wall motion, where the cells are
+  thinnest. With nonlinear layers (`WingShape`'s planform, twist and sections, `SectionalVariables`) it is made
+  exact differently: any layer moves the wall by $B\,(C - C_0)$, the FFD basis at the wall times the control-point
+  change, so the control-point fields (the columns of $B$) times each coordinate direction span every wall motion
+  (`FFDShapeParameterization.control_point_wall_fields`, `IDWarp_jax.seed_rom_displacement_fields`). Without
+  rotations the warp weights each surface displacement by one scalar per source, and a mirrored ($y = 0$) source
+  flips only the $y$ component, so $x$ and $z$ share one scalar operator and $y$ has its own: one rotation-free
+  warp of the wall motion $(\phi, \phi, 0)$ gives the responses to $\phi$ in all three directions. A
+  $5\times5\times2$ block costs 51 rotation-free warps.
+* **Rotation part, $A_M (M - I)$.** Its companions are the full warp minus the displacement part. This is the
+  only approximated part. Its basis follows `basis_mode`: `global`, or `local_weighted` around the current design.
+
+A joint POD of the whole of $z$ does not work on RANS meshes. The least-squares fit trades the exactness of
+$u$ against the rotation features, and with a first cell of $10^{-5}$ chords the errors reached the local cell
+size, folding cells.
+
+**Exact boundary displacements.** The wall rows are written straight from the prescribed wall motion and the
+anchor rows stay zero. The warp, full or reduced, only provides interior rows, so the projection never touches the
+boundary.
+
+**Seeding, acceptance, enrichment.**
+
+* **Seeding.** On the first warp, the model seeds the ROM with full warps at $\pm$ each design variable's
+  bound, plus 10 Latin-hypercube designs (`FFDShapeParameterization.warp_rom_seeds`). For 15 control-point
+  motions that is 40 warps plus 15 rotation-free warps, once. With nonlinear layers the seed designs are evaluated
+  outside the optimization graph, in one temporary inline recorder whose graph is re-executed per design
+  (`FFDShapeParameterization.wall_displacements_at`); the bounds are those of the absolute planform values, about
+  the baseline. The control-point fields are seeded first, so the design seeds need no rotation-free warps. The
+  Simple Transonic Wing's 43 free entries take $2\cdot43 + 10$ full and 51 rotation-free warps
+  (`examples/wing_opt_rans_pod.py`, where the reduced warp is the default).
+* **Acceptance.** The reduced warp is not meant to reproduce the full one: it only has to give a valid mesh that
+  meets the boundary motion exactly (the full warp is itself an approximation, through `err_tol`). A reduced warp is
+  accepted when, at every corner of every cell (`meshwarping_rom.CornerQuality`), $\det J/\det J_0 \ge$
+  `min_jacobian_ratio` (default 0.1: positive and not collapsed) and the scaled Jacobian over its baseline value is
+  at least `min_scaled_jacobian_ratio` (default 0.5), and every wall node is within `boundary_tol` (default
+  $10^{-14}$, the length of its offset) of its prescribed motion and every anchor node within it of zero (the rows
+  are written directly, so the offset is zero; it is checked all the same). Ratios to the baseline make the test independent of the cell
+  orientation and of the boundary-layer anisotropy. The check is one ghost scatter and a pass over the cells.
+* **Indicator (diagnostic).** For every design, the indicator $\eta$ estimates the largest interior error over the local node
+  spacing from the projection residuals: the displacement residual, plus the rotation residual of each node's
+  nearest wall nodes times their distance. It is an estimate, not a proven bound: only the 8 nearest wall
+  nodes enter it. It was pessimistic in every case measured: on the OAT15A mesh the true value was
+  $0.0002$–$0.05\,\eta$, and on the Simple Transonic Wing's L3 mesh $10^{-4}$–$6\cdot10^{-4}\,\eta$ (the
+  shortest edge of a boundary-layer cell is far below its wall distance). It limits acceptance only if `tol` is
+  set (default none).
+* **Enrichment.** A rejected design is warped in full; that warp is used and added as a snapshot.
+* **Gradients.** The reverse pass is the transpose of the reduced warp: two small products and a surface-only
+  VJP of $z$. The forward pass costs two projections and an $N_\text{interior}\times r$ product.
+
+Options go in `mesh_warp_rom_options`:
+
+* the acceptance thresholds `min_jacobian_ratio`, `min_scaled_jacobian_ratio` and `boundary_tol`, and the optional
+  `tol` on $\eta$;
+* the seed options `seed_scale`, `seed_random` and `seed_one_sided`;
+* the options of the rotation basis: `basis_mode`, `rb_size`, `weightfunction`, `cubic_cutoff`, `centering`,
+  `max_rank`;
+* `rotation_free_route_cache` (`'none'` by default): the route cache of the second, rotation-free kd-tree
+  warper that gives the displacement snapshots. It only runs while seeding and enriching, so by default it
+  rebuilds its routing batches on each call instead of doubling the full warper's host cache (about 1.1 GiB
+  per rank on 4 ranks for the Simple Transonic Wing's L3 mesh).
+
+The reduced reverse warp is the gradient of the reduced warp, so it is accurate only along wall motions that the
+snapshots span (the seeded design variables). Its wall-node sensitivities differ from the full warp's in the
+other directions: do not use them as surface sensitivity maps, or for shape variables that were not seeded.
+
+The warp summary gives the accepted and rejected counts (by quality, boundary, $\eta$) and the worst accepted
+corner ratios. On the Simple Transonic Wing's L3 mesh, `examples/wing_warp_rom_check.py` compares reduced and full
+warps at test designs: deviations of 0.06-0.15 of the local node spacing within a quarter of the bounds and
+0.5-0.8 at the bounds, exact displacement part and wall rows, design gradients 0.01-0.04% off for seeds at the
+wall (1.7-6.4% for random interior seeds). The companions are stored twice (the snapshot factor and the basis): $2\,N_\text{interior}\cdot\dim\cdot(r_u + r_M)$
+doubles over all ranks, for the ranks $r_u$ and $r_M$ of the displacement and rotation snapshots. In 3D, a million
+interior nodes and 100 design variables take about 15 GB.
+
+**Accuracy and cost, OAT15A, Rizzi grid 2.** The mesh has about 20k nodes; the first cell is $10^{-5}$ chords.
+The results come from `examples/ONERA-OAT15A/warp_rom_study.py`, serial, with 25 designs:
+
+| | Full warp | ROM, 30 seeds | ROM, 30 + 10 LHS seeds |
+|---|---|---|---|
+| Max interior error / node spacing, within the bounds, no enrichment | 0.032 (pruning, `err_tol=1e-5`, vs exact) | 0.043 | 0.011 |
+| Same, designs at 1.5× the bounds | 0.074 (pruning) | 0.36 | 0.070 |
+| Min corner scaled Jacobian | 0.603 | 0.603 | 0.603 |
+| Design-gradient error, wall-concentrated seed | | 9e-4 | 9e-5 |
+| Design-gradient error, random seed over the whole volume | | 3e-2 | 6e-3 |
+| Forward / reverse time | 1.1 s / 1.7 s | 3 ms / 1.6 ms | 4 ms / 1.7 ms |
+
+The `local_weighted` rotation basis was less accurate than the global one with the same snapshots
+(`rb_size` 20: an error 1.55 times the node spacing). Since $A$ is linear, the span is what counts.
+
+**In an optimization** (`examples/airfoil_opt_rans_trmm.py`, TR-RB, 50 iterations, 4 ranks; `reports/warp_rom`):
+
+| | Wall time, full warp | Wall time, warp ROM | Speedup | Warp time, full / ROM with seeding |
+|---|---|---|---|---|
+| Flow ROM, global warp basis | 6108 s | 3356 s | 1.82 | 3082 s / 68 s |
+| Flow ROM, `local_weighted` warp basis | 6108 s | 3504 s | 1.74 | 3082 s / 92 s |
+| Flow ROM with MDEIM, global warp basis | 6923 s | 3558 s | 1.95 | 3382 s / 70 s |
+
+These are times for equal iteration counts. The time to equal drag improved by a factor of 1.3–2.1, depending on
+the case, basis and target; the optimizer's path is sensitive to round-off, and none of the runs converged in 50
+iterations. Along three audited optimization paths (about 1,600 designs) the error stayed below 0.001 of the
+node spacing with the global basis (0.02 with `local_weighted`), the minimum corner scaled Jacobian matched the
+full warp's to 1e-6, and the wall rows were bitwise exact.
+
 ## What to expect
 
 The ROM pays off when the solutions over the parameter range lie close to a low-dimensional linear subspace

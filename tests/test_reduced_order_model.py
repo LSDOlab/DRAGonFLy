@@ -1555,6 +1555,101 @@ def test_frozen_test_space_is_exact_at_the_center_and_consistent_away_from_it(in
 
 
 @pytest.mark.verification
+def test_frozen_duals_of_output_combinations(in_tmp_dir):
+    """test_space='frozen' with an objective and a constraint that both combine outputs (D + 0.3 M_pitch and
+    D - 0.5 M_pitch, as fuel burn combines D, L and the root bending moment; on this geometry dL/du is parallel
+    to dD/du, so L is no independent output): their adjoint right-hand sides are matched as combinations of the
+    outputs' state derivatives, the outputs' own duals recovered from them at the freeze, so the totals are the
+    full-order ones at the center and the exact derivatives of the corrected values away from it."""
+    import csdl_alpha as csdl
+    recorder = csdl.Recorder(inline=False)
+    recorder.start()
+    rom = ReducedOrderModel(rb_size=5, basis_mode="global", eta_threshold=0.0, min_snapshots=1, test_space='frozen')
+    wt = make_windtunnel("euler", rom=rom, suffix="frozen_combinations")
+    alpha = csdl.Variable(name='alpha', value=np.array([np.radians(ALPHAS[0])]))
+    alpha.set_as_design_variable()
+    u_vec = wt.evaluate(alpha=alpha)
+    out = wt.postprocessor.evaluate(u_vec, alpha=alpha)
+    objective = out.D + 0.3 * out.M_pitch
+    objective.set_as_objective()
+    constraint = out.D - 0.5 * out.M_pitch
+    constraint.set_as_constraint()
+    recorder.stop()
+    sim = csdl.experimental.JaxSimulator(recorder, gpu=False)
+    outputs = (objective, constraint)
+
+    def values():
+        return np.array([float(np.ravel(sim[v])[0]) for v in outputs])
+
+    def values_and_totals():
+        totals = sim.compute_totals()
+        return values(), np.array([float(np.ravel(totals[v, alpha])[0]) for v in outputs])
+
+    for a in ALPHAS[:3]:
+        sim[alpha] = np.array([np.radians(a)])
+        sim.run()
+        fom_values, fom_totals = values_and_totals()
+    assert not wt.last_solve_rom_accepted
+    center = np.array(wt.previous_solution, copy=True)
+
+    def rom_run(a):
+        wt.previous_solution = center
+        wt._fom_design = None
+        sim[alpha] = np.array([a])
+        sim.run()
+        assert wt.last_solve_rom_accepted
+
+    rom.eta_threshold = np.inf
+    rom.request_freeze()
+    rom_run(np.radians(ALPHAS[2]))
+    # no right-hand side is a single output's, but D and M_pitch both get their dual
+    assert sorted(rom.adjoint.duals) == ["D", "M_pitch"]
+    values_c, totals = values_and_totals()
+    PETSc.Sys.Print("FROZEN-COMBINATIONS-CENTER: values {} vs {}; totals {} vs {}".format(
+        values_c, fom_values, totals, fom_totals))
+    assert np.allclose(values_c, fom_values, rtol=1e-9, atol=1e-13)
+    assert np.allclose(totals, fom_totals, rtol=1e-6, atol=1e-10)
+
+    a = np.radians(ALPHAS[4])
+    rom_run(a)
+    _, totals = values_and_totals()
+    h = 1e-5
+    corrected = []
+    for ah in (a + h, a - h):
+        rom_run(ah)
+        corrected.append(values())
+    fd = (corrected[0] - corrected[1]) / (2 * h)
+    PETSc.Sys.Print("FROZEN-COMBINATIONS-CHECK: totals {} vs central differences {}".format(totals, fd))
+    assert np.allclose(totals, fd, rtol=1e-6), (totals, fd)
+
+
+def test_frozen_duals_are_recovered_from_combinations():
+    """ReducedOrderModel.frozen_duals: psi_i from rows psi_row = sum_i s_i psi_i when e_i is in the span of
+    the rows' coefficients; a row with the same combination replaces the earlier; outputs that only appear in
+    a fixed combination get none."""
+    rom = ReducedOrderModel(rb_size=5, test_space='frozen')
+    rng = np.random.default_rng(0)
+    psi = {n: rng.standard_normal(7) for n in ("D", "L", "M")}
+    x = np.array([0.3, 1.0])
+
+    def row(c):
+        return sum(s * psi[n] for n, s in c.items())
+    for c in ({"D": 2.0, "L": -0.5}, {"L": 3.0}, {"L": 3.0}, {"M": 1.0, "D": 0.25}):
+        rom.record_full_order_adjoint(x, c, row(c))
+    assert len(rom._full_order_adjoints[x.tobytes()]) == 3
+    duals = rom.frozen_duals(x)
+    assert sorted(duals) == ["D", "L", "M"]
+    for n in duals:
+        assert np.allclose(duals[n], psi[n], rtol=1e-12, atol=1e-12)
+    # D and M only as D + M: neither is recoverable, L is
+    y = np.array([0.4, 1.0])
+    rom.record_full_order_adjoint(y, {"D": 1.0, "M": 1.0}, row({"D": 1.0, "M": 1.0}))
+    rom.record_full_order_adjoint(y, "L", psi["L"])
+    duals = rom.frozen_duals(y)
+    assert sorted(duals) == ["L"] and np.allclose(duals["L"], psi["L"])
+
+
+@pytest.mark.verification
 def test_rom_solutions_are_not_written_when_write_rom_solutions_is_off(in_tmp_dir, monkeypatch):
     """write_rom_solutions=False: an evaluation whose accepted solution is the ROM's writes no output frame; the
     full-order ones still do, at their eval_idx."""

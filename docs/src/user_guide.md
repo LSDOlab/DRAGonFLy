@@ -146,6 +146,14 @@ SLSQP(prob, solver_options={'ftol': 1e-8, 'maxiter': 100}).solve()
 ```
 Each flow solve starts from the previous converged solution.
 
+CSDL runs the model again before every derivative evaluation, and asks for the output derivatives in the reverse
+pass of each differentiated output. That repeat costs little: the converged solution needs no solve, the output
+forms are compiled once, the derivatives are assembled once per forward pass, and Python's garbage collection is
+left out of a forward pass that solved nothing since the last collection. Set
+`model.skip_idle_garbage_collection = False` to collect in every pass, e.g. to compare the memory of a large 3D
+run (`memory_logs/`). In parallel the mesh derivatives of two identical runs can differ in the last bits (the
+order in which ghost contributions are summed), so compare such runs to round-off, not bitwise.
+
 ## Forward analysis (no shape variables)
 Leave out the shape parameterization: `set_up_sim()` then builds no FFD block and no mesh warper
 (`model.ffd` and `model.mesh_warper` stay `None`), the mesh stays fixed, and the angle of attack is the only
