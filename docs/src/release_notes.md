@@ -1,6 +1,19 @@
 # Release notes
 
 ## 0.2.0 (unreleased)
+- Forward-mode derivatives: `DG_windtunnel_model(derivative_mode='forward')` computes the state's sensitivities to
+  the design inputs once per design (iterative tangent solves on one KSP and preconditioner, warm-started from the
+  previous design) and answers every reverse-mode request of CSDL from them, so the number of linear solves scales
+  with the design inputs instead of the outputs. csdl_alpha is unchanged. The derivative products of the
+  windtunnel model and `IDWarp_jax` also take `mode='fwd'`; `linearized_solver(matrix_free=True)` now also builds
+  the non-transposed condensed operator (`CondensedOperator`); `FFDShapeParameterization.
+  wall_displacement_jacobian_function()` gives the wall displacement's Jacobian outside the optimization graph.
+  With a PETSc built with HPDDM (`--download-hpddm`), a design's tangent solves run as one block Krylov solve
+  (`bgmres` by default, `forward_block_krylov`); without it they fall back to one solve per column
+  (`utils.solver_utils.hpddm_available()` checks the build). The mesh tangents of
+  all shape variables are taken at once through the batched warps (`core/idwarp_spmm.py`), or through the reduced
+  mesh warp where a design used that. With a `reduced_order_model` the sensitivities replace the full-order adjoints;
+  designs the ROM solves keep its reduced adjoint. `examples/wing_opt_rans.py --derivative-mode forward` uses it.
 - Reduced-order mesh warp: its training appends each step's snapshots in one batch
   (`SnapshotMatrix.process_and_append_batch`) instead of one at a time. Every single append rotated the whole basis
   and its companion (the interior node motions) into the new singular vectors, so the training's appends cost

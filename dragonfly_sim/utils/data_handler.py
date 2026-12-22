@@ -46,6 +46,20 @@ class DataStore():
         # whether it converged)
         self.fom_restarts = []
 
+        # Wall times of the parts of the derivative evaluations (DG_windtunnel_model._record_derivative_time):
+        # (eval_idx, phase, seconds), one entry per call. Phases:
+        #   'linear_solve'      a tangent (forward mode, all columns of a design) or adjoint solve, its
+        #                       preconditioner setup included
+        #   'pc_setup'          the preconditioner setup within it (a part of 'linear_solve', not in addition)
+        #   'idwarp_jvp'        forward mode: the mesh-warp forward derivatives of the shape right-hand sides
+        #   'idwarp_vjp'        the mesh-warp reverse products (IDWarp_jax.compute_jacvec_product), both modes
+        #   'wall_jacobian'     forward mode: dW/dp of the shape parameterization
+        #   'rhs_dRdx'          forward mode: dR/dx operator and its products with the mesh tangents
+        #   'rhs_dRdalpha'      forward mode: the alpha right-hand side
+        #   'apply_inverse_jacobian', 'residual_jacvec'   the windtunnel's two derivative callbacks in total
+        #                       (they contain the phases above, except idwarp_vjp)
+        self.derivative_times = []
+
         # POD reduced-order model (core/reduced_order_model.py), per ROM solve:
         # wall time, eta, (eval_idx, c_d, c_l, c_m_1, ...) like
         # FOM_force_coefficients, whether eta met the acceptance threshold,
@@ -66,6 +80,25 @@ class DataStore():
         # (eval_idx, 'rom' or 'fom', wall time). 'rom' is the reduced adjoint
         # of an accepted ROM solution, 'fom' the full-order adjoint.
         self.adjoint_solves = []
+        # Forward mode (DG_windtunnel_model derivative_mode='forward'), per design whose
+        # sensitivities were computed: (eval_idx, number of right-hand sides, Krylov
+        # iterations per right-hand side, wall time). Its output rows then appear in
+        # adjoint_solves as kind 'stored_fwd' (answered without a solve).
+        self.forward_sensitivity_solves = []
+        # How each entry of forward_sensitivity_solves was solved: 'block <hpddm type>'
+        # (all right-hand sides together; every one counted with the block's
+        # iterations) or 'columns' (one Krylov solve per right-hand side)
+        self.forward_sensitivity_methods = []
+        # Per entry of forward_sensitivity_solves, a dict of the tangent solve's details
+        # (DG_windtunnel_model._tangent_solve): times of the right-hand sides, of the
+        # preconditioner setup and of the Krylov solves; block iterations per block;
+        # every column's true residual; MUMPS factor entries and memory; resident sizes
+        self.forward_sensitivity_stats = []
+        # Per full-order adjoint solve of a condensed Jacobian (DG_windtunnel_model._condensed_adjoint), a dict:
+        # eval_idx, request (output row of the design; 0 builds the operator and preconditioner), new_state,
+        # iterations, residual_norm, converged_reason, setup_time, solve_time, warm_start, and for request 0 the
+        # MUMPS factor statistics (mumps; None without MUMPS)
+        self.adjoint_solve_stats = []
 
         # Per ROM adjoint, when DG_windtunnel_model's compute_all_adjoint_errors is on:
         # (eval_idx, output row, ||psi_rom - psi_fom||_2, relative to ||psi_fom||_2,

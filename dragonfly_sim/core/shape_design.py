@@ -122,6 +122,7 @@ class FFDShapeParameterization:
         self.dvs = None
         self._coefficients = None
         self._wall_displacement = None
+        self._wall_jacobian_function = None
 
     # ---- set-up (called by the model) -------------------------------------
     def inner_boundary_function(self):
@@ -408,6 +409,60 @@ class FFDShapeParameterization:
             params.extend(lo + u * (hi - lo))
         return {'designs': (self.wall_displacements_at(params), params),
                 'displacement_fields': self.control_point_wall_fields(), 'baseline': p0}
+    def wall_displacement_jacobian_function(self):
+        """A numerical function p -> (W(p), dW/dp) of the flat shape parameter
+        vector p (``parameter_vector()``'s layout): the replicated
+        (M_global, dim) wall displacement and its (M_global*dim, n_p) Jacobian,
+        rows in C order of W.
+
+        For forward-mode derivatives (DG_windtunnel_model with
+        derivative_mode='forward'), which seed the flow solve with the columns
+        of dW/dp. W = B (C(p) - C0) with the FFD basis matrix B
+        (control_point_wall_fields) and the control points C; dC/dp comes from
+        the csdl graph (csdl.derivative of coefficients() with respect to the
+        design variables), so it is exact for any combination of layers, but
+        compiled into a JAX function of its own: the result never enters the
+        optimization graph as a variable, so csdl never differentiates through
+        it. Call inside the recorder, after declare_design_variables();
+        compiled here, at its first call, not inside a csdl callback. Built
+        once, then cached.
+        """
+        if self._wall_jacobian_function is not None:
+            return self._wall_jacobian_function
+        if self.dvs is None:
+            raise RuntimeError("call declare_design_variables() first")
+        from csdl_alpha.backends.jax.graph_to_jax import create_jax_interface
+
+        C = self.coefficients()
+        variables = list(self.dvs.variables)
+        derivatives = csdl.derivative(C, variables)
+        jacobians = [derivatives[v] for v in variables]
+        interface = create_jax_interface(
+            variables, [C] + jacobians, csdl.get_current_recorder().get_root_graph(),
+            device='cpu', name='wall_displacement_jacobian')
+        sizes = [int(np.prod(v.shape)) for v in variables]
+        offsets = np.concatenate([[0], np.cumsum(sizes)])
+        dim = self.ffd.dim
+        fields = self.control_point_wall_fields()                    # (n_cp, M_global)
+        C0 = np.asarray(self.ffd.baseline_coefficients, dtype=np.float64).reshape(-1, dim)
+
+        def evaluate(p):
+            p = np.asarray(p, dtype=np.float64).ravel()
+            if p.size != offsets[-1]:
+                raise ValueError("expected {} shape parameters, got {}".format(offsets[-1], p.size))
+            values = {v: p[offsets[i]:offsets[i + 1]].reshape(v.shape)
+                      for i, v in enumerate(variables)}
+            out = interface(values)
+            W = fields.T @ (np.asarray(out[C], dtype=np.float64).reshape(-1, dim) - C0)
+            dC = np.hstack([np.asarray(out[j], dtype=np.float64).reshape(C0.size, n)
+                            for j, n in zip(jacobians, sizes)])
+            J = np.tensordot(fields, dC.reshape(C0.shape + (-1,)), axes=(0, 0))   # (M_global, dim, n_p)
+            return W, J.reshape(W.size, -1)
+
+        # compile now, at the design variables' current values
+        evaluate(np.concatenate([np.asarray(v.value, dtype=np.float64).ravel() for v in variables]))
+        self._wall_jacobian_function = evaluate
+        return evaluate
 
     def outputs(self):
         """Constraint quantities of the layers: ``{layer.name: {...}}`` for the

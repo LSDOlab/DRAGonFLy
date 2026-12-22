@@ -425,6 +425,33 @@ def test_wall_displacements_at_designs_under_a_non_inline_recorder():
         np.testing.assert_allclose(disp, reference(design), rtol=0, atol=1e-12)
 
 
+@pytest.mark.verification
+def test_wall_displacement_jacobian_of_a_wing():
+    """The numerical (W, dW/dp) of the forward-mode derivatives at a design of the (nonlinear) wing layer: W is
+    the wall displacement there, dW/dp its central differences."""
+    X, tris = swept_wing(n_span=8)
+    rec = csdl.Recorder(inline=False)
+    rec.start()
+    try:
+        shape, _ = wing_shape(X, tris, sections=TWIST_SECTIONS)
+        jacobian = shape.wall_displacement_jacobian_function()
+        assert shape.wall_displacement_jacobian_function() is jacobian
+        lower, upper = (np.concatenate([np.broadcast_to(getattr(dv, side), dv.shape).ravel() for dv in shape.dvs.dvs])
+                        for side in ("lower", "upper"))
+        p = lower + np.random.default_rng(2).uniform(0.3, 0.7, size=lower.size) * (upper - lower)
+        h = 1e-5 * np.maximum(np.abs(upper - lower), 1e-3)
+        steps = np.concatenate([p + np.diag(h), p - np.diag(h)])
+        at_p, *at_steps = shape.wall_displacements_at(np.vstack([p, steps]))
+    finally:
+        rec.stop()
+    W, dW = jacobian(p)
+    np.testing.assert_allclose(W, at_p, rtol=0, atol=1e-12)
+    plus, minus = np.stack(at_steps[:p.size]), np.stack(at_steps[p.size:])
+    fd = ((plus - minus).reshape(p.size, -1) / (2 * h[:, None])).T
+    assert dW.shape == fd.shape == (X.size, p.size)
+    np.testing.assert_allclose(dW, fd, rtol=0, atol=1e-7 * np.abs(fd).max())
+
+
 def test_warp_rom_seeds_of_a_wing():
     """Every variable entry at its bounds (pinned ones skipped) plus Latin-hypercube designs,
     each displacement in the span of the control-point fields times the coordinate directions."""

@@ -72,6 +72,7 @@ Constructor options select the flow model:
 | `model_class`, `model_kwargs` | `CompressibleEulerModel`, `{}` | e.g. `CompressibleRANSModel`, `{'Re': 6e6}` for SA-neg RANS (see [RANS, time integration and far fields](flow_models.md)); the body becomes an adiabatic no-slip wall |
 | `mesh_inner_bdry_function`, `wall_tags`, `symmetry_tags` | `None` | how the wall and symmetry planes are found (see Mesh above) |
 | `reduced_order_model` | `None` | a `ReducedOrderModel` to try before every flow solve (see [Reduced-order modeling](reduced_order_modeling.md)) |
+| `derivative_mode` | `'reverse'` | how total derivatives are computed: `'reverse'` (adjoint) or `'forward'` (stored direct sensitivities); see below |
 
 RANS solves use pseudo-transient continuation, so `max_newton_iterations` counts pseudo steps (~60 from the free
 stream on the coarse NACA0012 C-grid at $M = 0.7$); raise it to a few hundred.
@@ -153,6 +154,61 @@ left out of a forward pass that solved nothing since the last collection. Set
 `model.skip_idle_garbage_collection = False` to collect in every pass, e.g. to compare the memory of a large 3D
 run (`memory_logs/`). In parallel the mesh derivatives of two identical runs can differ in the last bits (the
 order in which ghost contributions are summed), so compare such runs to round-off, not bitwise.
+
+### Forward or reverse derivatives
+CSDL differentiates in reverse mode: for every output row (the objective, each constraint entry) it asks the flow
+model for one product with the inverse Jacobian. `derivative_mode` decides how the model answers:
+
+| `derivative_mode` | Linear solves per design | Cheaper when |
+|---|---|---|
+| `'reverse'` (default) | one adjoint solve per flow-dependent output row | design variables outnumber outputs |
+| `'forward'` | one tangent solve per design input (each shape variable, and alpha), none per output | outputs outnumber design variables |
+
+In forward mode the model computes the sensitivities of the state to its design inputs, $S = du/dq$, the first time
+a design's derivatives are requested, by iterative Krylov solves of $\partial R/\partial u\, S = -\partial R/\partial q$
+that share one operator and preconditioner (the adjoint's: FGMRES with ASM/ILU of the compact Jacobian for MUSCL and
+RANS, matrix-free with `set_adjoint_options(matrix_free=True)`). Each column starts from the previous design's
+sensitivities (`forward_warm_start`). Every output row of that design is then a dot product with $S$. The shape
+columns chain the whole map from shape variables to wall displacement, mesh warp and residual, so the mesh motion
+must come from `model.deform_mesh()`; the mesh tangents of all shape variables are computed together, from whichever
+mesh warp (full or reduced) the design used. `forward_ksp_options` overrides the tangent KSP's PETSc options like
+`adjoint_ksp_options` does for the adjoint, e.g. `{'ksp_type': 'dgmres', 'ksp_dgmres_eigen': 30}`. Both modes
+give the same derivatives to the linear-solver tolerance.
+
+When PETSc was built with HPDDM (configured with `--download-hpddm`; conda-forge's PETSc is not), the right-hand
+sides of a design are solved together by a block Krylov method (`KSPMatSolve` with `KSPHPDDM`,
+`forward_block_type = 'bgmres'` by default), with the same preconditioner. The model checks for HPDDM at run time
+and otherwise solves one column at a time, as it also does with `forward_block_krylov = False`, with
+`direct_linear_solver`, with the plain Euler path's Krylov diagonal scaling (which HPDDM does not support), or when
+`forward_ksp_options` selects another `ksp_type`. The block method keeps the column solver's configuration: the
+same preconditioner and PETSc options, tolerances, iteration budget and restart length, and the matching
+preconditioning variant (`flexible` for FGMRES), and it accepts a solution by the same convergence test, plus a
+check of every column's true residual (at most `forward_block_true_residual_factor`, default 10, times
+`linear_residual_accept_limit`): the block method's residual estimates can drift far from the true residuals. A
+block solve that diverges or fails that check is repeated column by column, starting from its result where that
+reduced the residual. `forward_block_deflation_tol` (default `1e-8`) drops right-hand sides that are (nearly)
+linear combinations of the others, as FFD shape columns often are; it is what makes warm-started block solves
+fast, but a dropped column's solution is only reconstructed approximately (with `1e-6` on OAT15A, two columns
+came back at relative residuals of 0.1-0.5), which the true-residual check catches. `forward_block_restart`
+overrides the restart length; the block Krylov basis takes the number of right-hand sides times the column loop's
+memory (on OAT15A grid 1 with 7 right-hand sides and restart 200, about 1.1 GiB more at the peak; 300 did not fit in
+14 GiB). `forward_block_options` passes further HPDDM options, e.g.
+`{'ksp_hpddm_orthogonalization': 'mgs'}` -- with a strong preconditioner, classical Gram-Schmidt (HPDDM's default)
+together with deflation returned a 'converged' solution with a true residual of 4.5e-4 on OAT15A.
+
+The tangent preconditioner is built from the compact first-order part `A_UU` of a condensed Jacobian by default.
+`forward_preconditioner_operator = 'full'` builds it from the assembled second-order operator itself; with
+subdomain LU (`forward_ksp_options = {'sub_pc_type': 'lu', 'sub_pc_factor_mat_ordering_type': 'nd'}`) this cuts
+the Krylov iterations about 4x on OAT15A RANS, and the block method then applies the LU factors to all right-hand
+sides at once. Low-fill ILU of the full operator does not converge there. `data_store.forward_sensitivity_methods`
+records which method each design used.
+
+With a `reduced_order_model`, the stored sensitivities replace the full-order adjoints: a design the full-order model
+solved is answered from them, and a design whose ROM solution was accepted keeps the ROM's own adjoint. The options
+that need the full-order adjoints themselves raise `NotImplementedError` in forward mode: `adjoint_snapshots` and
+`test_space='frozen'` of the ROM (the setup of `examples/wing_opt_rans_pod.py`), `hyper_reduction`, and
+`compute_all_adjoint_errors`. `examples/wing_opt_rans.py --derivative-mode forward` runs the full-order optimization
+with it.
 
 ## Forward analysis (no shape variables)
 Leave out the shape parameterization: `set_up_sim()` then builds no FFD block and no mesh warper

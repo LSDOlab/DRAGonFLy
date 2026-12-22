@@ -977,6 +977,15 @@ class PODBasis:
         xc.destroy()
         return a, x_local - V_local @ a
 
+    def coordinates_tangent(self, dx):
+        """basis^T W dx (replicated): the change of coordinates()' a for a change `dx` (a Vec
+        in the snapshot layout) of x. Needs a basis. Collective (one Allreduce)."""
+        Wx, owns = self.snapshot_matrix._apply_W(dx)
+        da = self.comm.allreduce(self.basis.getDenseArray().T @ Wx.getArray(readonly=True), op=MPI.SUM)
+        if owns:
+            Wx.destroy()
+        return da
+
     def coordinates_transpose(self, a_bar, layout_vec):
         """
         This rank's slice of x_bar = W basis a_bar, the transpose of coordinates()'

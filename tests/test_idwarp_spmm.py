@@ -127,3 +127,35 @@ def test_spmm_seeding_reproduces_the_one_by_one_seeding(in_tmp_dir):  # noqa: F8
     assert sorted(calls) == sorted([("_warp_u_many_fn", len(fields) + 1), ("_warp_many_fn", len(designs))])
     assert one_by_one.rom.rank == batched.rom.rank and one_by_one.rom.u_rank == batched.rom.u_rank
     np.testing.assert_allclose(reduced[1], reduced[0], rtol=0, atol=1e-12)
+
+
+@pytest.mark.verification
+@pytest.mark.parametrize("rotations", [True, False])
+def test_forward_derivative_of_the_full_and_reduced_warp(in_tmp_dir, rotations):  # noqa: F811
+    """jacvec_forward: for the full warp the tangents are the package's (deform_jvp), several wall changes at
+    once; for the full and the reduced warp they are the transpose of the reverse derivative."""
+    wt = make_windtunnel_3d()
+    rng = np.random.default_rng(5)
+    probe = make_warper(wt, useRotations=rotations)
+    designs = [random_wall_motion(probe, rng) for _ in range(4)]
+    seeds = (designs, [rng.uniform(size=N_PAR) for _ in designs])
+    reduced = make_warper(wt, rom=True, rom_seed_fn=lambda: seeds, useRotations=rotations)
+    bdry, p = random_wall_motion(probe, rng), rng.uniform(size=N_PAR)
+    d_walls = rng.normal(size=(3,) + bdry.shape)
+    seed = rng.normal(size=(probe.N_local, 3))
+    for mw in (probe, reduced):
+        tangents = mw.jacvec_forward(bdry, d_walls, p)
+        d_in = {}
+        mw.compute_jacvec_product({"bdry_motions": bdry, "shape_parameters": p}, {}, d_in,
+                                  {"mesh_node_motions": seed}, "rev")
+        forward = np.einsum("knd,nd->k", tangents, seed)
+        np.testing.assert_allclose(forward, np.einsum("knd,nd->k", d_walls, d_in["bdry_motions"]),
+                                   rtol=1e-10, atol=1e-12)
+        if mw is probe:
+            Xs = mw._surface_rows(mw._project(bdry))
+            for d_wall, tangent in zip(d_walls, tangents):
+                d_wall = mw._project(d_wall)
+                package = mw._kdtree_aux["deform_jvp"](Xs, mw._Xv0, _NO_PITCH["pitch"], mw._expand(d_wall))
+                np.testing.assert_allclose(tangent, mw._assemble_motions(d_wall, np.asarray(package)),
+                                           rtol=0, atol=1e-10 * np.abs(tangent).max())
+    assert reduced.rom.n_snapshots > 0

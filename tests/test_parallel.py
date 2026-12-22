@@ -30,6 +30,7 @@ LAUNCHES = {
     "hyper_reduction": ["test_hyper_reduction.py"],
     # its own launch: with either of the two above it runs out of communicators
     "evaluation_reuse": ["test_evaluation_reuse.py"],
+    "forward_derivatives": ["test_forward_derivatives.py"],
 }
 TIMEOUT = 900
 

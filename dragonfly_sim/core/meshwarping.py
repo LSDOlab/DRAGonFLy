@@ -269,6 +269,9 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         **idwarp_kwargs,
     ):
         super().__init__()
+        # derivative_timer(phase, seconds), if set (DG_windtunnel_model sets it): told the wall time of every
+        # derivative product, phase 'idwarp_jvp' or 'idwarp_vjp'
+        self.derivative_timer = None
 
         self.mesh = mesh_obj
         comm = self.mesh.mesh.comm
@@ -555,6 +558,10 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         self._kdtree_aux = aux["kdtree"]
         self._warp_many_fn = None
         self._warp_pkg = self._warp
+        # the surface-feature map and the batched warps (_build_batched_warp), for the reduced warp and the
+        # forward derivative
+        self._features = None
+        self._spmm = None
 
         # The package numbers its surface by np.unique over the face nodes; our
         # row indexing only holds if that is every row, in order. An unreferenced
@@ -609,11 +616,10 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         rotations = bool(kw.get("useRotations", True))
         node_data = warp_rom_node_data(self.mesh, self._interior_local_idx, self.wall.coords)
         self.rom_h_min = node_data[2]
-        self._features = SurfaceFeatures(
-            self._mesh_dict, useRotations=rotations,
-            zeroCornerRotations=kw.get("zeroCornerRotations", True),
-            cornerAngle=kw.get("cornerAngle", 30.0), normal_eps=kw["normal_eps"],
-            rotation_eps=kw.get("rotation_eps", 1.0e-6), symmetry_tolerance=kw["symmetry_tolerance"])
+        # with the seeding's batched warps: many surfaces per pass over the kd-tree batches, as sparse-dense
+        # products (core/idwarp_spmm.py). The weights do not depend on the rotations, so the rotation-free
+        # warper's batched warps use the same weights with M = I
+        self._build_batched_warp()
         z0 = self._features(self._Xs0)
         self._features.vjp(self._Xs0, np.zeros_like(z0))
         self._warp_u = None
@@ -639,14 +645,6 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
                 PETSc.Sys.Print("[IDWarp_jax] WARNING: the rotation-free warper recomputed its kd-tree "
                                 "routes (not found in {})".format(self._route_dir))
             self._warp_u(self._Xs0, _NO_PITCH)
-        # the seeding's batched warps: many surfaces per pass over the kd-tree batches, as sparse-dense products
-        # (core/idwarp_spmm.py). The weights do not depend on the rotations, so the rotation-free warper's
-        # batched warps use the same weights with M = I
-        self._pinned_rows = np.abs(self._Xs0[:, 1]) < kw["symmetry_tolerance"]
-        self._spmm = SpMMWarp(
-            self._kdtree_aux, self._Xv0,
-            **{k: kw.get(k, _make_deformer_default(k)) for k in ("aExp", "bExp", "alpha", "warp_eps")},
-            target_batch_interactions=kw["target_batch_interactions"])
         self._warp_many_fn = lambda surfaces: self._spmm_displacements(surfaces, rotations)
         if rotations:
             self._warp_u_many_fn = lambda surfaces: self._spmm_displacements(surfaces, False)
@@ -662,6 +660,21 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
                 self.rom_h_min, self.rom_tol, self.rom_min_jacobian_ratio,
                 self.rom_min_scaled_jacobian_ratio, rotations, rom_options,
                 comm.allreduce(perf_counter() - t0, op=MPI.MAX)))
+
+    def _build_batched_warp(self):
+        """The surface-feature map (SurfaceFeatures) with this warper's own settings, and the batched warps
+        over its kd-tree data (SpMMWarp). Rank-local."""
+        kw = self._idwarp_kwargs
+        self._features = SurfaceFeatures(
+            self._mesh_dict, useRotations=bool(kw.get("useRotations", True)),
+            zeroCornerRotations=kw.get("zeroCornerRotations", True),
+            cornerAngle=kw.get("cornerAngle", 30.0), normal_eps=kw["normal_eps"],
+            rotation_eps=kw.get("rotation_eps", 1.0e-6), symmetry_tolerance=kw["symmetry_tolerance"])
+        self._pinned_rows = np.abs(self._Xs0[:, 1]) < kw["symmetry_tolerance"]
+        self._spmm = SpMMWarp(
+            self._kdtree_aux, self._Xv0,
+            **{k: kw.get(k, _make_deformer_default(k)) for k in ("aExp", "bExp", "alpha", "warp_eps")},
+            target_batch_interactions=kw["target_batch_interactions"])
 
     def _surface_rows(self, wall):
         """Deformed surface rows for a (projected) (M_global, dim) wall motion."""
@@ -1079,10 +1092,62 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
                 self.mesh.mesh.comm.allreduce(local_max, op=MPI.MAX), perf_counter() - t0))
         self._log_memory("after compute")
 
-    def compute_jacvec_product(self, input_vals, output_vals, d_inputs, d_outputs, mode):
-        """Matrix-free VJP. Only reverse mode is supported.
+    # ==================================================================
+    # forward (tangent) derivative
+    # ==================================================================
 
-        Each rank seeds only the
+    def prepare_forward(self):
+        """Build and compile what jacvec_forward needs now, outside csdl's callbacks (see _build_warper on
+        why compilation must not happen inside one). Called by DG_windtunnel_model when it is set up for
+        forward-mode derivatives; idempotent. Rank-local."""
+        if self._spmm is None:
+            self._build_batched_warp()
+        self._features.jvp(self._Xs0, np.zeros_like(self._Xs0))
+
+    def jacvec_forward(self, bdry_motions, d_bdry_motions, shape_parameters):
+        """Tangents of the mesh node motions: (K, N_local, dim), the change of this rank's node motions for
+        each of the K changes `d_bdry_motions` (K, M_global, dim) of the replicated wall motion, at the wall
+        motion `bdry_motions` (and, for the reduced warp's basis, the design `shape_parameters`).
+
+        The linearization of compute, and the transpose of compute_jacvec_product's reverse mode: owned wall
+        nodes take their rows of the (projected) wall tangent, anchors stay zero, and interior nodes take the
+        tangent of the warp in use. The warp is linear in the surface nodes' rotations and translations, so
+        that of the full warp is the warp of their tangents: all K at once through the batched warps
+        (SpMMWarp). Collective with the reduced warp, else rank-local."""
+        self.prepare_forward()
+        Xs = self._surface_rows(self._project(np.asarray(bdry_motions, dtype=np.float64)))
+        d_walls = [self._project(np.asarray(d, dtype=np.float64)) for d in d_bdry_motions]
+        dz = [self._features.jvp(Xs, self._expand(d)) for d in d_walls]
+        out = np.empty((len(d_walls), self.N_local, self.dimensions))
+        if self._rom_active():
+            p = np.asarray(shape_parameters, dtype=np.float64).ravel()
+            for k, (d_wall, dzk) in enumerate(zip(d_walls, dz)):
+                with _PROF.phase("mesh:warp_rom_jvp"):
+                    interior = np.zeros_like(self._Xv0)
+                    interior[:self._n_interior][:, self._cols] = self.rom.tangent(dzk, p)
+                out[k] = self._assemble_motions(d_wall, interior)
+            return out
+        rotations = bool(self._idwarp_kwargs.get("useRotations", True))
+        for start in range(0, len(dz), self.SEED_BATCH):
+            # the features are (u, M - I) per row; the warp takes (M, b), b = u - (M - I) Xs0
+            rows = np.stack(dz[start:start + self.SEED_BATCH]).reshape(-1, self._n_surface_rows, 12)
+            db, M = rows[..., :3], None
+            if rotations:
+                dM = rows[..., 3:].reshape(rows.shape[:2] + (3, 3))
+                db = db - np.einsum("knij,nj->kni", dM, self._Xs0)
+                M = np.eye(3) + dM
+            with _PROF.phase("mesh:warp_jvp"):
+                interior = self._spmm.displacements(M, db)
+            for k, interior_k in enumerate(interior, start):
+                out[k] = self._assemble_motions(d_walls[k], interior_k)
+        return out
+
+    def compute_jacvec_product(self, input_vals, output_vals, d_inputs, d_outputs, mode):
+        """Matrix-free derivative products.
+
+        mode 'fwd' (J v): d_inputs['bdry_motions'] -> d_outputs['mesh_node_motions'], see jacvec_forward.
+
+        mode 'rev' (J^T v): each rank seeds only the
         rows it owns -- its own wall nodes for the identity block, its own
         interior nodes for the IDW block -- so the per-rank gradients are
         disjoint contributions to one (M_global, dim) array and summing them is
@@ -1090,6 +1155,15 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
         """
         t0 = perf_counter()
         self._log_memory("before compute_jacvec_product")
+
+        if mode == "fwd":
+            d_outputs["mesh_node_motions"] = self.jacvec_forward(
+                input_vals["bdry_motions"], [d_inputs["bdry_motions"]], input_vals["shape_parameters"])[0]
+            if self.derivative_timer is not None:
+                self.derivative_timer("idwarp_jvp", perf_counter() - t0)
+            self._log_memory("after compute_jacvec_product")
+            return
+
         Xs = self._Xs0 + self._expand(self._project(input_vals["bdry_motions"]))
 
         if mode == "rev":
@@ -1138,9 +1212,11 @@ class IDWarp_jax(csdl.CustomExplicitOperation):
             PETSc.Sys.Print(
                 "[IDWarp_jax] reverse{}: |grad| = {:.6e}, {:.2f} s".format(
                     " (reduced)" if use_rom else "", float(np.linalg.norm(grad_combined)), dt))
+            if self.derivative_timer is not None:
+                self.derivative_timer("idwarp_vjp", dt)
 
         else:
-            raise ValueError("Reverse mode required")
+            raise ValueError("mode must be 'fwd' or 'rev', got {!r}".format(mode))
 
         self._log_memory("after compute_jacvec_product")
 

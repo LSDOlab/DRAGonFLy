@@ -82,6 +82,19 @@ pip install git+https://github.com/LSDOlab/DRAGonFLy.git
 To work on the code, clone the repository and run `pip install -e .[test,docs]` instead (the extras add `pytest`
 and the documentation tools).
 
+### Optional: PETSc with HPDDM for forward-mode derivatives
+`DG_windtunnel_model(derivative_mode='forward')` solves the tangent systems of all design variables together with
+block GMRES (PETSc's `KSPHPDDM`) when PETSc was built with HPDDM; conda-forge's PETSc is not. `install_hpddm_env.sh`
+clones an existing DRAGonFLy environment and rebuilds only PETSc in the clone, with conda-forge's own configuration
+plus HPDDM, then installs this checkout into it (the original environment is not changed):
+```sh
+bash install_hpddm_env.sh                                   # dragonfly -> dragonfly-hpddm
+SRC_ENV=dragonfly NEW_ENV=dragonfly-hpddm MAKE_NP=8 bash install_hpddm_env.sh
+conda activate dragonfly-hpddm                              # use this environment's mpirun
+```
+It needs internet access (conda-forge, PyPI, GitHub) and about 4 GB of disk during the build; the script's header
+lists the steps and options. Without HPDDM, forward mode solves one right-hand side at a time.
+
 ### Dependencies
 | Installed with | Packages |
 | --- | --- |

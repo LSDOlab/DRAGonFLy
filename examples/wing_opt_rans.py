@@ -31,7 +31,14 @@ wall-merged XDMF variant coarsens exactly those layers, so it is not meant
 for RANS.
 
     OMP_NUM_THREADS=1 mpirun -n 8 python wing_opt_rans.py [--warp-err-tol 5e-4] [--warp-weight-cache on]
-        [--maxiter 150]
+        [--maxiter 150] [--derivative-mode forward]
+
+--derivative-mode forward computes the flow's sensitivities to the 44 shape variables and alpha with 45 tangent
+solves per design, solved together by block GMRES, in place of the 6 adjoint solves; the total derivatives are the
+same. The block solver needs a PETSc with HPDDM (install_hpddm_env.sh); without it the columns are solved one at a
+time. The adjoint is the cheaper of the two here: with 29 tangent columns (3 spanwise sections) on this mesh and 16
+ranks, the block solve took 693 s per design and the 6 adjoint solves 351 s, at a peak of 64 and 43 GiB
+(--block-max-columns lowers the block solve's memory).
 """
 import argparse
 import os
@@ -47,6 +54,7 @@ from modopt import COBYLA, SLSQP, PySLSQP
 
 from dragonfly_sim.utils.mesh_manager_utils import wing_inner_bdry_function
 from dragonfly_sim.utils.mesh_io_utils import load_dolfinx_mesh
+from dragonfly_sim.utils.solver_utils import hpddm_available
 from dragonfly_sim.core.windtunnel_model import DG_windtunnel_model
 from dragonfly_sim.core.RANS_model import CompressibleRANSModel
 from dragonfly_sim.core.postprocessor import DG_postprocessor
@@ -107,6 +115,15 @@ if __name__ == '__main__':
     parser.add_argument("--fom-restart-max-steps", type=int, default=400,
                         help="PTC step budget of the retry (default 400, a cold solve's budget; the first solve's "
                              "own budget may be lower, e.g. --trial-max-steps)")
+    parser.add_argument("--derivative-mode", choices=["reverse", "forward"], default="reverse",
+                        help="the flow derivatives from one adjoint solve per output ('reverse', default) or from one "
+                             "tangent solve per design variable, all in one block GMRES solve ('forward')")
+    parser.add_argument("--block-restart", type=int, default=40,
+                        help="forward mode: restart length of the block GMRES, in block iterations (default 40). It "
+                             "stores (columns per block) x (2 x restart + 1) vectors")
+    parser.add_argument("--block-max-columns", type=int, default=None,
+                        help="forward mode: at most this many design variables per block solve, one block after the "
+                             "other, to bound its memory (default: all in one block)")
     parser.add_argument("--maxiter", type=int, default=150, help="SLSQP iterations (default 150)")
     parser.add_argument("--ftol", type=float, default=1e-6, help="SLSQP ftol (default 1e-6)")
     args = parser.parse_args()
@@ -241,7 +258,8 @@ if __name__ == '__main__':
                                           profile_phases=True,
                                           # the full IDW warp for every evaluation (no reduced warp)
                                           mesh_warp_rom=False, mesh_warp_err_tol=args.warp_err_tol,
-                                          mesh_warp_weight_cache=args.warp_weight_cache == "on")
+                                          mesh_warp_weight_cache=args.warp_weight_cache == "on",
+                                          derivative_mode=args.derivative_mode)
     PETSc.Sys.Print("Mesh warp: full IDW warp, err_tol {:.0e}".format(args.warp_err_tol))
     # Pseudo-transient continuation from the free stream needs many more steps
     # than a plain Newton solve (~60 for a 2D airfoil at M 0.7; more for a
@@ -290,6 +308,18 @@ if __name__ == '__main__':
     csdl_flow_model.set_adjoint_options(cell_centre_matrix=True, cache_jacobians=True, structured_gradient=True,
                                         cache_jacvec_operators=True)
     csdl_flow_model.adjoint_ksp_options = adjoint_ksp_options
+    if args.derivative_mode == "forward":
+        # block GMRES (HPDDM) with the adjoint's preconditioner, ASM/ILU(2) of the compact Jacobian; without HPDDM
+        # the adjoint's DGMRES, column by column
+        block = hpddm_available()
+        csdl_flow_model.forward_ksp_options = None if block else adjoint_ksp_options
+        csdl_flow_model.forward_block_restart = args.block_restart
+        csdl_flow_model.forward_block_max_columns = args.block_max_columns
+        csdl_flow_model.forward_block_options = {"ksp_hpddm_orthogonalization": "mgs"}
+        PETSc.Sys.Print("Derivatives: forward mode, {}".format(
+            "block GMRES (restart {}, at most {} columns per block)".format(
+                args.block_restart, args.block_max_columns or "all") if block
+            else "DGMRES column by column (this PETSc has no HPDDM, see install_hpddm_env.sh)"))
 
     # Moments of the wall force (see DG_postprocessor), both constrained below:
     #   root_bending: about the x direction (chordwise axis) through the origin, on the

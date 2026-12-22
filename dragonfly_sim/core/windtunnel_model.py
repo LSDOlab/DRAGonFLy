@@ -20,12 +20,73 @@ from dragonfly_sim.utils.data_handler import DataStore
 
 from dragonfly_sim.utils.petsc_utils import set_petsc_vec_array
 from dragonfly_sim.utils.derived_fields import destroy_chained_operator
-from dragonfly_sim.utils.solver_utils import ksp_converged_reason_name
+from dragonfly_sim.utils.solver_utils import ksp_converged_reason_name, hpddm_available
 from dragonfly_sim.core.postprocessor import DG_postprocessor
 from dragonfly_sim.core.reduced_order_model import subspace_distance, orthonormal_columns
 from dragonfly_sim.utils.pod_utils import tsqr
 import scipy.linalg as sp_la
 from dragonfly_sim.utils.solver_profiling import PROFILER as _PROF
+
+
+def _process_memory_gib():
+    """(resident size, peak resident size) of this process in GiB, from
+    /proc/self/status (Linux); (nan, nan) where it is unavailable."""
+    rss = hwm = float("nan")
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    rss = int(line.split()[1]) / 1048576.0
+                elif line.startswith("VmHWM:"):
+                    hwm = int(line.split()[1]) / 1048576.0
+    except OSError:
+        pass
+    return rss, hwm
+
+
+def _mumps_infog(F, i):
+    """INFOG(i) of a MUMPS factor; MUMPS reports counts above 2^31 as
+    -(count / 1e6)."""
+    v = F.getMumpsInfog(i)
+    return float(-v * 1e6) if v < 0 else float(v)
+
+
+def mumps_factor_statistics(pc, comm):
+    """Memory statistics of the MUMPS factors of a preconditioner -- a MUMPS
+    LU (one factor distributed over comm) or ASM with MUMPS subdomain LUs (one
+    factor per subdomain and rank) -- or None for any other preconditioner:
+
+      entries_estimated  factor entries estimated by the analysis (INFOG(20))
+      entries_full_rank  factor entries after the factorization, counted
+                         full-rank (INFOG(29))
+      entries_blr        factor entries with the block-low-rank compression
+                         (INFOG(35); equal to INFOG(29) without BLR)
+      mb_max_process     MUMPS memory effectively used in the factorization
+                         by the busiest process [MB] (INFOG(21))
+      mb_total           that memory summed over all processes [MB] (INFOG(22))
+
+    Summed over the subdomains of ASM. Collective on comm."""
+    pc_type = pc.getType()
+    if pc_type == PETSc.PC.Type.ASM:
+        factors = [k.getPC().getFactorMatrix() for k in pc.getASMSubKSP()
+                   if k.getPC().getType() in (PETSc.PC.Type.LU, PETSc.PC.Type.CHOLESKY)]
+    elif pc_type in (PETSc.PC.Type.LU, PETSc.PC.Type.CHOLESKY):
+        factors = [pc.getFactorMatrix()]
+    else:
+        factors = []
+    is_mumps = bool(factors) and all(F.getType() == "mumps" for F in factors)
+    if not comm.allreduce(is_mumps, op=MPI.LAND):
+        return None
+    local = np.array([sum(_mumps_infog(F, i) for F in factors) for i in (20, 29, 35, 22)])
+    if pc_type == PETSc.PC.Type.ASM:
+        # rank-local factors: sum over ranks; a rank's subdomains share its process
+        total = comm.allreduce(local, op=MPI.SUM)
+        mb_max = comm.allreduce(local[3], op=MPI.MAX)
+    else:
+        # one distributed factor: INFOG is global, the same on every rank
+        total, mb_max = local, _mumps_infog(factors[0], 21)
+    return dict(entries_estimated=total[0], entries_full_rank=total[1], entries_blr=total[2],
+                mb_max_process=float(mb_max), mb_total=total[3])
 
 
 # TODO: Look into using entropy variables instead of conservative variables;
@@ -45,6 +106,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                  reduced_order_model=None, compute_all_adjoint_errors=False, profile_phases=False,
                  hyper_reduction=None, mesh_warp_rom=False, mesh_warp_rom_options=None,
                  mesh_warp_err_tol=1e-5, mesh_warp_weight_cache=False, mesh_warp_options=None,
+                 derivative_mode='reverse',
                  fom_restart='warm', fom_restart_cfl0=10.0, fom_restart_max_steps=None):
         """
         boundary_dict: the free-stream state {'rho', 'p', 'M', 'alpha'} (density,
@@ -153,6 +215,33 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         mesh_warp_options: further keyword arguments for IDWarp_jax (and the
         package's build_volume_pts_func), e.g. progress=True for its per-stage
         timings.
+
+        derivative_mode: how the total derivatives the optimizer asks csdl for
+        are computed.
+          'reverse' (default)  the adjoint method: one adjoint solve per output
+                               row (L, D, each moment, each constraint entry
+                               that depends on the flow), whatever the number
+                               of design variables.
+          'forward'            the direct (forward-sensitivity) method: at each
+                               design, the sensitivities S = du/dq of the state
+                               to every design input q (the flat shape
+                               parameters and alpha) are computed once, by
+                               n_q iterative tangent solves on one Krylov
+                               solver and preconditioner, and stored; every
+                               output row's request is then answered from S
+                               with dot products, without solving anything.
+                               Cheaper when the flow-dependent outputs
+                               outnumber the design inputs. See
+                               _forward_sensitivities.
+        Both give the same derivatives (to the linear solver tolerance), and
+        csdl's own reverse mode drives both: 'forward' is invisible to it.
+        With a reduced_order_model, forward mode replaces the full-order adjoints:
+        a design whose accepted solution is the ROM's keeps the ROM's own adjoint.
+        What needs the full-order adjoints themselves is not available in forward
+        mode and raises NotImplementedError: the ROM's adjoint_snapshots and
+        test_space='frozen' (its frozen duals), hyper_reduction and
+        compute_all_adjoint_errors.
+
         fom_restart: what to do when a full-order solve that started from the
         previous solution (the warm start) does not converge; it is solved once
         more:
@@ -164,12 +253,30 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
           'cold': from the free stream, the CFL starting at the flow model's
               cfl0;
           None: not retried.
-        A design that fails the second time too is reported unconverged.
+        A design that fails the second time too is reported unconverged. Only
+        converged solutions become the next solve's warm start
+        (_keeps_warm_start).
         fom_restart_max_steps: the step budget of the second solve (None: the
         flow model's max_newton_iterations; a caller may have lowered it for the
         first solve, as TR-RB's trial_max_steps does).
         """
         super().__init__()
+
+        if derivative_mode not in ('reverse', 'forward'):
+            raise ValueError("derivative_mode must be 'reverse' or 'forward', got {!r}".format(
+                derivative_mode))
+        if derivative_mode == 'forward':
+            rom = reduced_order_model
+            needs_adjoints = [name for name, used in (
+                ("the ROM's adjoint_snapshots", rom is not None and rom.adjoint_snapshots is not None),
+                ("the ROM's test_space='frozen'", rom is not None and rom.test_space == 'frozen'),
+                ("hyper_reduction", hyper_reduction is not None),
+                ("compute_all_adjoint_errors", compute_all_adjoint_errors)) if used]
+            if needs_adjoints:
+                raise NotImplementedError(
+                    "derivative_mode='forward' solves no full-order adjoint, which {} need(s): use "
+                    "derivative_mode='reverse'".format(" and ".join(needs_adjoints)))
+        self.derivative_mode = derivative_mode
 
         self.mesh_warp_rom = bool(mesh_warp_rom)
         self.mesh_warp_rom_options = dict(mesh_warp_rom_options or {})
@@ -329,6 +436,94 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         self.first_order_adjoint_rtol = 1e-2
         self._last_first_order_guess = None
 
+        # The matrix the condensed adjoint's preconditioner is built from (see
+        # CompressibleEulerModel.linearized_solver's pc_operator): "compact" (the
+        # transposed A_UU, default) or "full" (the transposed second-order dR/dU).
+        self.adjoint_preconditioner_operator = "compact"
+        # Start each condensed adjoint solve from the adjoint of the same output
+        # (the same position in the reverse requests of a design) at the
+        # previous design. Not combined with adjoint_first_order_guess.
+        self.adjoint_warm_start = False
+        self._adjoint_warm = {}
+        self._adjoint_request = 0
+
+        # Forward mode (derivative_mode='forward'). PETSc options (names without the
+        # "fwd_" prefix) overriding the tangent KSP's settings, like adjoint_ksp_options;
+        # e.g. {"ksp_type": "dgmres", "ksp_dgmres_eigen": 30}: the KSP solves all n_q
+        # right-hand sides of a design, so a deflating method carries its subspace
+        # between them. The tangent solves use the condensed operator matrix-free with
+        # adjoint_matrix_free (set_adjoint_options(matrix_free=True)).
+        self.forward_ksp_options = None
+        # Start each design's tangent solves from the previous design's sensitivities
+        self.forward_warm_start = True
+        # Solve a design's right-hand sides together with a block Krylov method
+        # (KSPMatSolve with PETSc's KSPHPDDM, -ksp_hpddm_type forward_block_type) when
+        # the PETSc build has HPDDM (configured with --download-hpddm; conda-forge's is
+        # not); otherwise, or with forward_block_krylov = False, one Krylov solve per
+        # column on the same KSP. The block method also needs an iterative solver
+        # without diagonal scaling, and no ksp_type of another method in
+        # forward_ksp_options. The block method runs with the column solver's
+        # configuration (preconditioner, tolerances, max_it, restart, preconditioning
+        # side; see _convert_to_block_ksp) and the same acceptance test; a block solve
+        # that diverges is repeated column by column.
+        self.forward_block_krylov = True
+        self.forward_block_type = "bgmres"
+        # Restart length (block iterations) of the block method. None: the column
+        # solver's. The block Krylov basis holds (number of right-hand sides) x
+        # (2 x restart + 1) vectors: the flexible variant keeps the preconditioned ones too
+        self.forward_block_restart = None
+        # HPDDM's -ksp_hpddm_deflation_tol: drops right-hand-side directions that are
+        # (nearly) linearly dependent on the others. Shape columns often are -- FFD
+        # control points whose wall motions are combinations of others' -- and without
+        # it the block method breaks down at its first iteration
+        self.forward_block_deflation_tol = 1e-8
+        # HPDDM's -ksp_hpddm_recycle for the recycling block method (forward_block_type
+        # 'bgcrodr'): the number of harmonic Ritz vectors kept across restarts. 0: HPDDM's
+        # default (20 for GCRODR methods, unused by 'bgmres')
+        self.forward_block_recycle = 0
+        # further HPDDM options of the block KSP (names without the prefix), applied last,
+        # e.g. {"ksp_hpddm_recycle_strategy": "B"}
+        self.forward_block_options = None
+        # A converged block solve is accepted only when every column's true residual
+        # ||b - A x|| is at most this factor times linear_residual_accept_limit (times
+        # ||b|| for right-hand sides of norm above one, see _tangent_residual_limits): the
+        # block method's residual estimates can drift far from the true residuals (on
+        # OAT15A with a subdomain-LU preconditioner, converged with a true residual of
+        # 4.5e-4). The factor leaves room for the gap FGMRES's own estimate has (true
+        # residuals ~2e-10 where it reports 1e-11).
+        self.forward_block_true_residual_factor = 10.0
+        # Solve at most this many right-hand sides per block solve (KSPMatSolve on the
+        # same KSP and preconditioner, one block after the other). None: all of them in
+        # one block. The block Krylov basis holds (columns per block) x (2 x restart + 1)
+        # vectors, so this bounds its memory when there are many design variables
+        self.forward_block_max_columns = None
+        # Matrix the tangent solves' preconditioner is built from, for a condensed
+        # (assembled) Jacobian: 'compact' (A_UU, as the adjoint), 'full' (the condensed
+        # dR/du itself) or 'full_on_compact' (its values on A_UU's pattern); see
+        # Euler_model.linearized_solver's pc_operator
+        self.forward_preconditioner_operator = "compact"
+        # Build the tangent preconditioner from a point-block (BAIJ) copy with this block
+        # size (the model's n_state: one block per cell), so (block) ILU factors each
+        # cell's coupled equations together. None: the matrix as assembled
+        self.forward_preconditioner_block_size = None
+        # timings, iteration counts, true residuals and memory of the last tangent solve
+        # (see _tangent_solve), also stored in data_store.forward_sensitivity_stats
+        self._tangent_record = None
+        # how the last tangent solve ran ('block <type>' or 'columns'), and the last
+        # reason printed for not using the block method (printed once per reason)
+        self._last_tangent_method = None
+        self._last_block_fallback_reason = None
+        self._column_ksp_type = None
+        # {'key', 'ksp', 'S'}: the tangent KSP of the state last linearized and the
+        # stored sensitivities; freed with the adjoint cache. _forward_warm keeps the
+        # last S (numpy only) across designs as the warm start.
+        self._forward_cache = None
+        self._forward_warm = None
+        # set by deform_mesh in forward mode: p -> (W(p), dW/dp), and the mesh node
+        # motions variable it returned (evaluate checks it gets that one)
+        self._wall_jacobian_fn = None
+        self._deform_mesh_output = None
+
         # Write mesh_deformation_<suffix>.bp (the node motions of every design
         # evaluation). The solution files are written either way.
         self.write_mesh_deformation = True
@@ -428,6 +623,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                                           **({"weight_cache": "host"} if self.mesh_warp_weight_cache else {}),
                                           **self.mesh_warp_options, **rom_kwargs)
 
+            self.mesh_warper.derivative_timer = self._record_derivative_time
             PETSc.Sys.Print("Initialized mesh warping object")
 
             # The shape parameterization gets the wall nodes (replicated, in the
@@ -524,7 +720,15 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         if not self.shape_parameterized:
             raise RuntimeError("deform_mesh needs a shape parameterization")
         shape = self.shape_parameterization
-        return self.mesh_warper.evaluate(shape.wall_displacement(), shape.parameter_vector())
+        motions = self.mesh_warper.evaluate(shape.wall_displacement(), shape.parameter_vector())
+        if self.derivative_mode == 'forward':
+            # what the forward sensitivities seed the flow with: dW/dp, as a
+            # numerical function outside the graph, and the warp's forward
+            # derivative; both compiled now, not inside a csdl callback
+            self._wall_jacobian_fn = shape.wall_displacement_jacobian_function()
+            self.mesh_warper.prepare_forward()
+            self._deform_mesh_output = motions
+        return motions
 
     @contextlib.contextmanager
     def mesh_warp_mode(self, reduced):
@@ -569,7 +773,18 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         # The output on this rank is only the local portion of the solution vector
         u_vec = self.create_output('u_vec', (self.sim_model.u_vec.x.petsc_vec.local_size,))
 
-        if mesh_node_motions is not None:
+        if mesh_node_motions is not None and self.derivative_mode == 'forward':
+            # Forward mode seeds the shape parameters themselves: their
+            # sensitivities include the whole chain p -> wall -> mesh -> u
+            # (_forward_sensitivities), so a request answered from them puts the
+            # derivative into shape_parameters and zero into mesh_node_motions.
+            # A request answered by a reduced adjoint does the opposite, as in
+            # reverse mode, so u_vec depends on both. The motions have to be the
+            # warp of the shape's wall displacement, i.e. deform_mesh()'s output.
+            if mesh_node_motions is not self._deform_mesh_output:
+                raise ValueError("derivative_mode='forward' needs the mesh_node_motions returned by "
+                                 "this model's deform_mesh()")
+        elif mesh_node_motions is not None:
             # We have declared shape_parameters as an input here, just for logging and computation purposes,
             # not because we actually need it; mesh_node_motions carries the effect of the shape_parameters.
             self.declare_derivative_parameters(of='u_vec', wrt='shape_parameters', dependent=False)
@@ -1320,6 +1535,26 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         alpha = input_vals['alpha'][0]
         u_vec = outputs['u_vec'] # numpy array
 
+        if mode == 'rev' and self._answers_from_sensitivities(input_vals, u_vec):
+            # Forward mode: csdl's reverse request for this output row is
+            # answered from the stored sensitivities S (computed here at the
+            # first row of a design). d_residuals is passed through unchanged,
+            # and compute_jacvec_product contracts it with S: no solve.
+            self._linearize(input_vals, u_vec)
+            self._forward_sensitivities(input_vals, u_vec)
+            d_residuals['u_vec'] = np.array(d_outputs['u_vec'], dtype=np.float64, copy=True)
+            self._log_adjoint("stored_fwd", pre_apply_inverse_jacobian_time)
+            return
+
+        if mode == 'fwd':
+            # The tangent solve d_outputs = (dR/du)^-1 d_residuals (OpenMDAO's
+            # solve_linear in fwd mode), on the KSP the forward sensitivities use
+            self._linearize(input_vals, u_vec)
+            rhs = np.asarray(d_residuals['u_vec'], dtype=np.float64).reshape(-1, 1)
+            X, _ = self._tangent_solve(rhs, self._forward_state_key(input_vals, u_vec))
+            d_outputs['u_vec'] = X[:, 0]
+            return
+
         if mode == 'rev':
             # compute d_residual = (dr_du^-1)*d_outputs
 
@@ -1344,7 +1579,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             finally:
                 self._release_contribution_operators()
         else:
-            raise ValueError("Reverse mode required")
+            raise ValueError("mode must be 'fwd' or 'rev', got {!r}".format(mode))
 
     def _apply_inverse_jacobian_rev(self, input_vals, u_vec, alpha, mesh_node_motions, shape_parameters,
                                     d_outputs, d_residuals, pre_apply_inverse_jacobian_time):
@@ -1479,8 +1714,10 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         set_petsc_vec_array(self._d_output_petsc, d_outputs['u_vec'])
 
         # solve the transposed linear system and output the solution
+        pre_solve = perf_counter()
         with _PROF.phase("solve:adjoint"):
             self._adj_solver.solveTranspose(self._d_output_petsc, self._d_residual_petsc)
+            self._record_derivative_time("linear_solve", perf_counter() - pre_solve)
 
         rnorm = self._adj_solver.getResidualNorm()
         PETSc.Sys.Print("adj_ solve: {} iterations, residual norm {} [{}]".format(
@@ -2027,9 +2264,17 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
     def _contribution_string(errors):
         return ", ".join("{} relative {:.3e}".format(k, e[1]) for k, e in errors.items())
 
+    def _record_derivative_time(self, phase, seconds):
+        """One entry (eval_idx, phase, seconds) of data_store.derivative_times (rank 0; see DataStore for the
+        phases)."""
+        if self.mesh.mesh.comm.Get_rank() == 0:
+            self.data_store.derivative_times.append((self.eval_idx - 1, phase, float(seconds)))
+
     def _log_adjoint(self, kind, start_time):
         # which adjoint ('rom' or 'fom') the derivative of the last evaluation
-        # used, and its wall time
+        # used, and its wall time; 'stored_fwd' is a request answered from the
+        # forward sensitivities (its time includes computing them, at the first
+        # request of a design)
         walltime = perf_counter() - start_time
         eval_idx = self.eval_idx - 1
         self._current_adjoint_row = self._adjoint_row[1] if self._adjoint_row[0] == eval_idx else 0
@@ -2037,6 +2282,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         if self.mesh.mesh.comm.Get_rank() == 0:
             self.data_store.adjoint_solves += [(eval_idx, kind, walltime)]
         self._record_phases("adjoint_" + kind, self.eval_idx - 1, self._adjoint_phases_before)
+        self._record_derivative_time("apply_inverse_jacobian", walltime)
         PETSc.Sys.Print("apply_inverse_jacobian total time ({} adjoint): {}".format(kind, walltime))
 
     def _condensed_adjoint(self, d_outputs, d_residuals, state_key):
@@ -2059,24 +2305,54 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                     transpose=True, prefix="adj_", rtol=self.linear_solver_rtol,
                     atol=self.linear_solver_atol, max_it=self.linear_solver_max_it,
                     release_operands=True, matrix_free=self.adjoint_matrix_free,
-                    ksp_options=self.adjoint_ksp_options)
+                    ksp_options=self.adjoint_ksp_options, pc_operator=self.adjoint_preconditioner_operator)
             self._adjoint_cache = {'key': state_key, 'ksp': ksp}
+            self._adjoint_request = 0
         ksp = self._adjoint_cache['ksp']
         A = ksp.getOperators()[0]
         rhs, sol = A.createVecLeft(), A.createVecLeft()
         set_petsc_vec_array(rhs, d_outputs['u_vec'])
         guess_used = self.adjoint_first_order_guess and self._first_order_adjoint_guess(ksp, A, rhs, sol)
+        request = self._adjoint_request
+        self._adjoint_request += 1
+        warm = self._adjoint_warm.get(request) if self.adjoint_warm_start else None
+        if not guess_used and warm is not None and warm.shape == sol.getArray().shape:
+            sol.setArray(warm)
+            guess_used = True
+            PETSc.Sys.Print("adj_ solve: warm start from the previous design's adjoint of request {}".format(request))
         ksp.setInitialGuessNonzero(bool(guess_used))
+        pre_setup = perf_counter()
+        with _PROF.phase("setup:adjoint_solver"):
+            ksp.setUp()
+            ksp.getPC().setUpOnBlocks()
+        setup_time = perf_counter() - pre_setup
+        pre_solve = perf_counter()
         with _PROF.phase("solve:adjoint"):
             ksp.solve(rhs, sol)
+        solve_time = perf_counter() - pre_solve
+        PETSc.Sys.Print("adj_ timing: preconditioner setup {:.2f} s, Krylov solve {:.2f} s".format(
+            setup_time, solve_time))
+        self._record_derivative_time("linear_solve", setup_time + solve_time)
+        self._record_derivative_time("pc_setup", setup_time)
         rnorm = ksp.getResidualNorm()
+        reason = ksp_converged_reason_name(ksp.getConvergedReason())
         PETSc.Sys.Print("adj_ solve: {} iterations, residual norm {} [{}]".format(
-            ksp.getIterationNumber(), rnorm, ksp_converged_reason_name(ksp.getConvergedReason())))
+            ksp.getIterationNumber(), rnorm, reason))
+        record = dict(eval_idx=self.eval_idx - 1, request=request, new_state=request == 0,
+                      iterations=int(ksp.getIterationNumber()), residual_norm=float(rnorm),
+                      converged_reason=reason, setup_time=setup_time, solve_time=solve_time,
+                      warm_start=bool(guess_used))
+        if request == 0:
+            record['mumps'] = mumps_factor_statistics(ksp.getPC(), self.mesh.mesh.comm)
+        if self.mesh.mesh.comm.Get_rank() == 0:
+            self.data_store.adjoint_solve_stats += [record]
         if rnorm > self.linear_residual_accept_limit:
             raise ValueError(
                 "apply_inverse_jacobian residual norm is too high: {:.6e} > "
                 "linear_residual_accept_limit {:.1e}".format(rnorm, self.linear_residual_accept_limit))
         d_residuals['u_vec'] = sol.getArray().copy()
+        if self.adjoint_warm_start:
+            self._adjoint_warm[request] = d_residuals['u_vec'].copy()
         rhs.destroy()
         sol.destroy()
 
@@ -2152,6 +2428,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         if freed:
             self.sim_model.destroy_adjoint_operator(cache['ksp'])
             del cache
+        freed = self._release_forward_ksp() or freed
+        self._forward_cache = None
         if self._dRdx_cache is not None:
             destroy_chained_operator(self._dRdx_cache['op'])
             self._dRdx_cache = None
@@ -2188,42 +2466,42 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         self.cache_jacvec_operators = bool(cache_jacvec_operators)
 
     def compute_jacvec_product(self, input_vals, outputs, d_inputs, d_outputs, d_residuals, mode):
-        # Here we compute the product of the adjoint solution with d_residual
+        """
+        Products with the partial derivatives dR/d(inputs) of the residual,
+        for the inputs alpha and mesh_node_motions.
+
+        mode 'rev' (csdl's reverse pass, after apply_inverse_jacobian):
+        d_inputs = (dR/dinputs)^T d_residuals. For a request that forward mode
+        answers (_answers_from_sensitivities) it is instead the contraction of
+        d_residuals (passed through by apply_inverse_jacobian) with the stored
+        sensitivities S = du/dq, d_inputs[q] = -S_q^T d_residuals: csdl negates
+        d_inputs, so the input cotangent it receives is S^T g, exactly the
+        adjoint method's.
+
+        mode 'fwd': d_residuals = (dR/dinputs) d_inputs, the tangent
+        (OpenMDAO's apply_linear in fwd mode).
+        """
         pre_compute_jacvec_product_time = perf_counter()
         print("starting compute_jacvec_product in DG_windtunnel_model...")
         self._work_since_collection = True
 
         mesh_node_motions = input_vals['mesh_node_motions'] if 'mesh_node_motions' in input_vals else None
-        shape_parameters = input_vals['shape_parameters'] if 'shape_parameters' in input_vals else None
         alpha = input_vals['alpha'][0]
         u_vec = outputs['u_vec'] # numpy array
 
-        if mode == 'rev':
+        # apply the input mesh node motions to the mesh of the sim model,
+        # apply the angle of attack and compute the weak form
+        self._linearize(input_vals, None)
+
+        if mode == 'rev' and self._answers_from_sensitivities(input_vals, u_vec):
+            self._stored_sensitivity_products(input_vals, u_vec, d_inputs, d_residuals['u_vec'])
+
+        elif mode == 'rev':
             # compute d_input = (dr_dinput^T)*d_residual
-
-            # apply the input mesh node motions to the mesh of the sim model,
-            # apply the angle of attack and compute the weak form
-            if mesh_node_motions is not None:
-                PETSc.Sys.Print("compute_jacvec_product, stepping into mesh.apply_node_motions")
-                self.mesh.apply_node_motions(mesh_node_motions, design=shape_parameters)
-            self.sim_model.set_angle_of_attack(alpha)
-            self.sim_model.compute_weakform()
-
             if 'alpha' in d_inputs:
                 # alpha is a single global scalar, so dR/d(alpha) is one column
                 # and this reverse product is a plain dot product between vectors
-                local_size = self.sim_model.u_vec.x.petsc_vec.local_size
-                if self.cache_jacvec_operators and self.sim_model.derived_fields:
-                    key = self._adjoint_state_key(u_vec, alpha, mesh_node_motions)
-                    if self._dRdalpha_cache is None or not self._state_keys_equal(self._dRdalpha_cache[0], key):
-                        dr_dalpha = self.sim_model.assemble_dRdalpha_vec(u_vec)
-                        self._dRdalpha_cache = (key, np.array(dr_dalpha.getArray()[:local_size], copy=True))
-                    dr_dalpha_local = self._dRdalpha_cache[1]
-                else:
-                    dr_dalpha = self.sim_model.assemble_dRdalpha_vec(u_vec)
-
-                    # we first have to assert that the MPI objects are compatible
-                    dr_dalpha_local = dr_dalpha.getArray()[:local_size]
+                dr_dalpha_local = self._dR_dalpha_local(u_vec, alpha, mesh_node_motions)
                 assert dr_dalpha_local.shape == d_residuals['u_vec'].shape, (
                     "dR/dalpha local slice {} does not match d_residuals['u_vec'] {}".format(
                         dr_dalpha_local.shape, d_residuals['u_vec'].shape))
@@ -2238,17 +2516,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                 PETSc.Sys.Print("d_inputs['alpha']: {}".format(d_inputs['alpha']))
 
             if 'mesh_node_motions' in d_inputs:
-                cached_operator = self.cache_jacvec_operators and bool(self.sim_model.derived_fields)
-                if cached_operator:
-                    key = self._adjoint_state_key(u_vec, alpha, mesh_node_motions)
-                    if self._dRdx_cache is None or not self._state_keys_equal(self._dRdx_cache['key'], key):
-                        if self._dRdx_cache is not None:
-                            destroy_chained_operator(self._dRdx_cache['op'])
-                        self._dRdx_cache = {'key': key, 'op': self.sim_model.compute_dRdxmesh_mat(
-                            u_vec, self.mesh.coordinate_space)}
-                    dr_dxmesh = self._dRdx_cache['op']
-                else:
-                    dr_dxmesh = self.sim_model.compute_dRdxmesh_mat(u_vec, self.mesh.coordinate_space)
+                dr_dxmesh, destroy = self._dR_dx_operator(u_vec, alpha, mesh_node_motions)
 
                 if not hasattr(self, '_d_residual_jvp_petsc'):
                     self._d_residual_jvp_petsc = dr_dxmesh.createVecLeft()
@@ -2260,7 +2528,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                 self._d_input_jvp_petsc.set(0.0)
                 dr_dxmesh.multTranspose(self._d_residual_jvp_petsc, self._d_input_jvp_petsc)
                 d_input = self._d_input_jvp_petsc
-                if self.sim_model.derived_fields and not cached_operator:
+                if destroy:
                     # a fresh chained operator per call (not cached): free it now
                     destroy_chained_operator(dr_dxmesh)
 
@@ -2271,12 +2539,664 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                 d_inputs['mesh_node_motions'] = d_input_geom
 
                 PETSc.garbage_cleanup()
+
+        elif mode == 'fwd':
+            # compute d_residual = dr_dinput * d_input
+            d_res = np.zeros(self.sim_model.u_vec.x.petsc_vec.local_size, dtype=np.float64)
+            if 'alpha' in d_inputs:
+                d_alpha = float(np.asarray(d_inputs['alpha']).ravel()[0])
+                d_res += d_alpha * self._dR_dalpha_local(u_vec, alpha, mesh_node_motions)
+            if 'mesh_node_motions' in d_inputs and mesh_node_motions is not None:
+                dr_dxmesh, destroy = self._dR_dx_operator(u_vec, alpha, mesh_node_motions)
+                d_res += self._dR_dx_apply(dr_dxmesh, d_inputs['mesh_node_motions'])
+                if destroy:
+                    destroy_chained_operator(dr_dxmesh)
+            d_residuals['u_vec'] = d_res
         else:
-            raise ValueError("Reverse mode required")
-        
+            raise ValueError("mode must be 'fwd' or 'rev', got {!r}".format(mode))
+
         PETSc.Sys.Print("DG_windtunnel_model compute_jacvec_product done")
 
         post_compute_jacvec_product_time = perf_counter()
         total_compute_jacvec_product_time = post_compute_jacvec_product_time - pre_compute_jacvec_product_time
 
         PETSc.Sys.Print("compute_jacvec_product total time: {}".format(total_compute_jacvec_product_time))
+        self._record_derivative_time("residual_jacvec", total_compute_jacvec_product_time)
+
+    # ---- partial derivatives of the residual -------------------------------
+    def _linearize(self, input_vals, u_vec=None):
+        """Put the model at the linearization point of an evaluation: the mesh
+        deformed by its node motions, its alpha, the weak form, and (if given)
+        the state u_vec. Collective."""
+        if 'mesh_node_motions' in input_vals:
+            shape_parameters = input_vals['shape_parameters'] if 'shape_parameters' in input_vals else None
+            self.mesh.apply_node_motions(input_vals['mesh_node_motions'], design=shape_parameters)
+        self.sim_model.set_angle_of_attack(input_vals['alpha'][0])
+        self.sim_model.compute_weakform()
+        if u_vec is not None:
+            self.sim_model.set_u_vec(u_vec)
+
+    def _dR_dalpha_local(self, u_vec, alpha, mesh_node_motions):
+        """This rank's owned entries of dR/dalpha at the state (a copy);
+        cached per state with cache_jacvec_operators. Collective."""
+        local_size = self.sim_model.u_vec.x.petsc_vec.local_size
+        if self.cache_jacvec_operators and self.sim_model.derived_fields:
+            key = self._adjoint_state_key(u_vec, alpha, mesh_node_motions)
+            if self._dRdalpha_cache is None or not self._state_keys_equal(self._dRdalpha_cache[0], key):
+                dr_dalpha = self.sim_model.assemble_dRdalpha_vec(u_vec)
+                self._dRdalpha_cache = (key, np.array(dr_dalpha.getArray()[:local_size], copy=True))
+            return self._dRdalpha_cache[1]
+        dr_dalpha = self.sim_model.assemble_dRdalpha_vec(u_vec)
+        return np.array(dr_dalpha.getArray()[:local_size], copy=True)
+
+    def _dR_dx_operator(self, u_vec, alpha, mesh_node_motions):
+        """(dR/dx on the coordinate space, whether the caller must destroy it):
+        the assembled matrix, or with derived fields the chained operator --
+        then kept per state with cache_jacvec_operators, else fresh, and the
+        caller frees it (destroy_chained_operator). Collective."""
+        if self.cache_jacvec_operators and self.sim_model.derived_fields:
+            key = self._adjoint_state_key(u_vec, alpha, mesh_node_motions)
+            if self._dRdx_cache is None or not self._state_keys_equal(self._dRdx_cache['key'], key):
+                if self._dRdx_cache is not None:
+                    destroy_chained_operator(self._dRdx_cache['op'])
+                self._dRdx_cache = {'key': key, 'op': self.sim_model.compute_dRdxmesh_mat(
+                    u_vec, self.mesh.coordinate_space)}
+            return self._dRdx_cache['op'], False
+        op = self.sim_model.compute_dRdxmesh_mat(u_vec, self.mesh.coordinate_space)
+        return op, bool(self.sim_model.derived_fields)
+
+    def _dR_dx_apply(self, dr_dxmesh, node_motions):
+        """dR/dx times rank-local (n_owned_nodes, gdim) node motion tangents
+        (geometry-node order): the owned entries of the residual tangent.
+        The forward counterpart of the dof_to_node_map.T mapping of the reverse
+        product. Collective."""
+        x, y = dr_dxmesh.createVecRight(), dr_dxmesh.createVecLeft()
+        set_petsc_vec_array(x, np.asarray(self.mesh.dof_to_node_map @ np.asarray(node_motions),
+                                          dtype=np.float64).reshape(-1))
+        dr_dxmesh.mult(x, y)
+        local_size = self.sim_model.u_vec.x.petsc_vec.local_size
+        out = np.array(y.getArray()[:local_size], copy=True)
+        x.destroy()
+        y.destroy()
+        return out
+
+    # ---- forward mode: stored direct sensitivities -------------------------
+    def _answers_from_sensitivities(self, input_vals, u_vec):
+        """Whether csdl's reverse request at this state is answered from the
+        stored forward sensitivities: always in forward mode, except by the
+        adjoint of a reduced model -- of the ROM solution accepted at this
+        state, or inside rom_adjoint_shadow(). Collective."""
+        if self.derivative_mode != 'forward' or self._rom_adjoint_shadow:
+            return False
+        adjoint = None if self.reduced_order_model is None else self.reduced_order_model.adjoint
+        if adjoint is None or not adjoint.accepted:
+            return True
+        shape_parameters = input_vals['shape_parameters'] if 'shape_parameters' in input_vals else None
+        return not adjoint.matches(self._parameter_vector(shape_parameters, input_vals['alpha'][0]), u_vec)
+
+    def _forward_state_key(self, input_vals, u_vec):
+        """What the tangent operator and the sensitivities depend on: the state,
+        alpha, the mesh motion, and the shape parameters (through dW/dp)."""
+        mesh_node_motions = input_vals['mesh_node_motions'] if 'mesh_node_motions' in input_vals else None
+        shape_parameters = input_vals['shape_parameters'] if 'shape_parameters' in input_vals else None
+        return (self._adjoint_state_key(u_vec, input_vals['alpha'][0], mesh_node_motions),
+                None if shape_parameters is None else np.array(shape_parameters, dtype=np.float64, copy=True))
+
+    def _forward_keys_equal(self, key0, key):
+        (u0, alpha0, motions0), p0 = key0
+        (u, alpha, motions), p = key
+        same = (alpha == alpha0 and np.array_equal(u0, u)
+                and (motions0 is None) == (motions is None)
+                and (motions is None or np.array_equal(motions0, motions))
+                and (p0 is None) == (p is None) and (p is None or np.array_equal(p0, p)))
+        return bool(self.mesh.mesh.comm.allreduce(int(same), op=MPI.MIN))
+
+    def _release_forward_ksp(self):
+        """Free the tangent KSP (and a matrix-free operator's matrices); the
+        stored sensitivities stay. Returns whether anything was freed."""
+        cache = self._forward_cache
+        if cache is None or cache.get('ksp') is None:
+            return False
+        self.sim_model.destroy_adjoint_operator(cache['ksp'])
+        cache['ksp'] = None
+        return True
+
+    # GMRES restart length of the tangent KSP's column-by-column solves
+    _TANGENT_GMRES_RESTART = 200
+
+    def _block_tangent_unavailable_reason(self):
+        """Why the tangent solves cannot use a block Krylov method (see
+        forward_block_krylov), or None when they can."""
+        if not self.forward_block_krylov:
+            return "forward_block_krylov is off"
+        if not hpddm_available():
+            return "this PETSc build has no HPDDM (configure PETSc with --download-hpddm)"
+        if self.sim_model.direct_linear_solver:
+            return "direct_linear_solver is set"
+        if not self.sim_model.has_condensed_jacobian and self.sim_model.krylov_diagonal_scale:
+            return "HPDDM does not support the Krylov diagonal scaling (krylov_diagonal_scale)"
+        ksp_type = (self.forward_ksp_options or {}).get("ksp_type")
+        if ksp_type not in (None, PETSc.KSP.Type.HPDDM):
+            return "forward_ksp_options selects ksp_type {}".format(ksp_type)
+        return None
+
+    def _forward_ksp(self, state_key, n_block=0):
+        """The KSP of dR/du x = b at the current linearization point (call
+        _linearize first): built once per state and kept, with its
+        preconditioner, for all the tangent solves at that state. The same
+        Krylov method and preconditioner as the adjoint: FGMRES right-
+        preconditioned with ASM/ILU of the compact A_UU for a condensed
+        Jacobian (matrix-free with adjoint_matrix_free), else the model's
+        Krylov settings on the assembled dR/du; forward_ksp_options override
+        them. n_block > 0 converts that KSP to the block method (see
+        _convert_to_block_ksp). A KSP already built for the state is returned
+        as it is. Collective."""
+        cache = self._forward_cache
+        if cache is not None and self._forward_keys_equal(cache['key'], state_key):
+            if cache.get('ksp') is not None:
+                return cache['ksp']
+        else:
+            self._release_forward_ksp()
+            cache = self._forward_cache = {'key': state_key, 'ksp': None, 'S': None, 'layout': None}
+
+        ksp_options = self.forward_ksp_options
+        if self.sim_model.has_condensed_jacobian:
+            with _PROF.phase("setup:tangent_solver"):
+                ksp = self.sim_model.linearized_solver(
+                    transpose=False, prefix="fwd_", rtol=self.linear_solver_rtol,
+                    atol=self.linear_solver_atol, max_it=self.linear_solver_max_it,
+                    gmres_restart=self._TANGENT_GMRES_RESTART,
+                    matrix_free=self.adjoint_matrix_free, ksp_options=ksp_options,
+                    pc_operator=self.forward_preconditioner_operator,
+                    pc_block_size=self.forward_preconditioner_block_size)
+        else:
+            A = self.sim_model.assemble_dRdu_mat()
+            ksp = PETSc.KSP().create(self.mesh.mesh.comm)
+            ksp.setOptionsPrefix("fwd_")
+            ksp.setOperators(A)
+            self.sim_model.apply_krylov_solver_settings(
+                ksp, max_it=self.linear_solver_max_it, gmres_restart=self._TANGENT_GMRES_RESTART,
+                monitor_convergence=False, rtol=self.linear_solver_rtol,
+                atol=self.linear_solver_atol)
+            self.sim_model._apply_ksp_options(ksp, ksp_options)
+        if n_block > 0:
+            self._convert_to_block_ksp(ksp)
+        cache['ksp'] = ksp
+        return ksp
+
+    # HPDDM's preconditioning variant that runs the column solver's method
+    _HPDDM_VARIANTS = {PETSc.PC.Side.LEFT: "left", PETSc.PC.Side.RIGHT: "right"}
+
+    def _convert_to_block_ksp(self, ksp):
+        """Turn the tangent KSP, configured for column-by-column solves, into
+        KSPHPDDM with the block method forward_block_type, keeping the column
+        solver's configuration:
+
+        * the preconditioner: the same PC object, with every option of the
+          options database (ASM overlap, sub-ILU levels and ordering, ...) --
+          HPDDM applies it to a block of vectors with PCMatApply;
+        * the tolerances and iteration budget (rtol, atol, divtol, max_it);
+        * the restart length, read from the column KSP, unless
+          forward_block_restart sets one -- HPDDM's own default would be 30;
+        * the preconditioning side, as the matching HPDDM variant: 'flexible'
+          for FGMRES (right-preconditioned, the preconditioner may vary), else
+          'right' or 'left' as the column method had it; the convergence test
+          then uses the same (unpreconditioned for right) residual norm.
+
+        HPDDM adds only its own settings: the method and the deflation
+        tolerance. Collective."""
+        restart = self.forward_block_restart
+        if restart is None:
+            # what _forward_ksp configured the column KSP with (petsc4py cannot read it back)
+            restart = (self.forward_ksp_options or {}).get("ksp_gmres_restart", self._TANGENT_GMRES_RESTART)
+        if ksp.getType() == PETSc.KSP.Type.FGMRES:
+            variant = "flexible"
+        else:
+            variant = self._HPDDM_VARIANTS[ksp.getPCSide()]
+        tolerances = ksp.getTolerances()
+        # what _revert_to_column_ksp restores
+        self._column_ksp_type = ksp.getType()
+        # every option the column KSP was configured with stays in the options database;
+        # setFromOptions re-reads them with the HPDDM type and settings added
+        self.sim_model._apply_ksp_options(ksp, {
+            **(self.forward_ksp_options or {}),
+            "ksp_type": PETSc.KSP.Type.HPDDM,
+            "ksp_hpddm_type": self.forward_block_type,
+            "ksp_hpddm_variant": variant,
+            "ksp_gmres_restart": int(restart),
+            "ksp_hpddm_deflation_tol": self.forward_block_deflation_tol,
+            **({"ksp_hpddm_recycle": int(self.forward_block_recycle)} if self.forward_block_recycle else {}),
+            **(self.forward_block_options or {}),
+        })
+        if ksp.getTolerances() != tolerances:
+            raise RuntimeError("the block tangent KSP lost the column solver's tolerances: {} != {}".format(
+                ksp.getTolerances(), tolerances))
+
+    def _revert_to_column_ksp(self, ksp):
+        """Turn a KSP that _convert_to_block_ksp converted back into the column
+        solver's Krylov method, keeping its preconditioner -- set up, with its
+        factors -- for the column-by-column repeat of a failed block solve."""
+        restart = (self.forward_ksp_options or {}).get("ksp_gmres_restart", self._TANGENT_GMRES_RESTART)
+        tolerances = ksp.getTolerances()
+        self.sim_model._apply_ksp_options(ksp, {
+            **(self.forward_ksp_options or {}),
+            "ksp_type": self._column_ksp_type,
+            "ksp_gmres_restart": int(restart),
+        })
+        if ksp.getType() != self._column_ksp_type or ksp.getTolerances() != tolerances:
+            raise RuntimeError("could not restore the column tangent KSP: {} {}".format(
+                ksp.getType(), ksp.getTolerances()))
+
+    def _tangent_solve(self, B, state_key, X0=None):
+        """Solve dR/du X = B for the (n_owned, k) right-hand sides B on one
+        KSP, whose operator is set up and preconditioner factored once.
+
+        With more than one nonzero column and a PETSc build with HPDDM (see
+        forward_block_krylov), the columns are solved together by the block
+        Krylov method forward_block_type (KSPMatSolve), in blocks of at most
+        forward_block_max_columns; otherwise one Krylov solve per column. Both
+        accept a solution by the Krylov method's convergence (the KSP's rtol,
+        atol and max_it on its residual estimates -- per column for the block
+        method). A block whose solve diverges, whose result is not finite or
+        whose true residuals fail the check below is repeated column by
+        column (from its result where that is better than the start). X0:
+        initial guesses (n_owned, k), e.g. the previous design's
+        sensitivities, or None for zero.
+
+        Every column's true residual ||B_j - dR/du X_j|| is checked at the
+        end, whichever way it was solved: it has to be finite and at most
+        forward_block_true_residual_factor x linear_residual_accept_limit
+        x max(1, ||B_j||), else ValueError. (The block method solves columns
+        of norm above one scaled to unit norm, so its tolerances hold relative
+        to their norm, see _block_tangent_solve.) (A column solve also raises when its own residual
+        norm exceeds linear_residual_accept_limit.)
+
+        Returns (X, iterations per column): for a block solve every column is
+        counted with its block's iteration count, so the sum is the number of
+        single-vector operator applications it took (deflated columns stop
+        earlier, so an upper bound). The method used is in
+        self._last_tangent_method, timings, iterations, residuals and memory
+        in self._tangent_record. Collective."""
+        comm = self.mesh.mesh.comm
+        local_sq = np.ascontiguousarray(np.sum(np.asarray(B, dtype=np.float64) ** 2, axis=0))
+        col_sq = np.empty_like(local_sq)
+        comm.Allreduce(local_sq, col_sq, op=MPI.SUM)
+        nonzero = [int(j) for j in np.flatnonzero(col_sq > 0.0)]    # global norms: every rank agrees
+
+        rss0, _ = _process_memory_gib()
+        self._tangent_record = rec = dict(
+            n_rhs=int(B.shape[1]), n_nonzero=len(nonzero), setup_time=0.0, solve_time=0.0,
+            block_iterations=[], block_columns=[], fallback_columns=[], set_up=False,
+            rss_start_gib=comm.allreduce(rss0, op=MPI.SUM))
+        X = np.zeros_like(B, dtype=np.float64)
+        iterations = [0] * B.shape[1]
+        residuals = {}                      # column -> (true residual norm, right-hand side norm)
+        todo = nonzero
+        method = "columns"
+        reason = self._block_tangent_unavailable_reason() if len(nonzero) > 1 else "one right-hand side"
+        if reason is None:
+            ksp = self._forward_ksp(state_key, n_block=len(nonzero))
+            if ksp.getType() != PETSc.KSP.Type.HPDDM:
+                reason = "the tangent KSP of this state was built for single solves"
+            else:
+                m = int(self.forward_block_max_columns or len(nonzero))
+                failed = []
+                X0_columns = np.zeros_like(X) if X0 is None else np.array(X0, dtype=np.float64)
+                for first in range(0, len(nonzero), m):
+                    block = nonzero[first:first + m]
+                    Xb, its, ok, improved, rnorms, bnorms = self._block_tangent_solve(ksp, B, block, X0)
+                    rec['block_iterations'].append(its)
+                    rec['block_columns'].append(len(block))
+                    if ok:
+                        X[:, block] = Xb[:, block]
+                        for j, r, b in zip(block, rnorms, bnorms):
+                            iterations[j] = its
+                            residuals[j] = (r, b)
+                    else:
+                        failed += block
+                        # (a breakdown can return a result far worse than the starting guess,
+                        # which the column solver's divergence test would stop at)
+                        if improved:
+                            X0_columns[:, block] = Xb[:, block]
+                todo = failed
+                method = "block {}".format(self.forward_block_type)
+                if failed:
+                    PETSc.Sys.Print("fwd_ block solve failed for {} of {} columns: solving them column by "
+                                    "column from its result".format(len(failed), len(nonzero)))
+                    self._revert_to_column_ksp(ksp)
+                    reason = "the block solve failed"
+                    X0 = X0_columns
+                    method += " + columns"
+                    rec['fallback_columns'] = list(failed)
+        if todo:
+            if len(nonzero) > 1 and reason != self._last_block_fallback_reason:
+                PETSc.Sys.Print("fwd_ tangent solves column by column: {}".format(reason))
+                self._last_block_fallback_reason = reason
+            Xc, its = self._column_tangent_solve(B, state_key, X0, todo)
+            for j in todo:
+                X[:, j] = Xc[:, j]
+                iterations[j] = its[j]
+
+        # the true residual of every column, whichever way it was solved
+        missing = [j for j in nonzero if j not in residuals]
+        if missing:
+            A = self._forward_ksp(state_key).getOperators()[0]
+            rnorms, bnorms = self._true_residual_norms(A, B, X, missing)
+            residuals.update((j, (r, b)) for j, r, b in zip(missing, rnorms, bnorms))
+        rnorms = np.array([residuals[j][0] for j in nonzero])
+        bnorms = np.array([residuals[j][1] for j in nonzero])
+        rel = np.divide(rnorms, bnorms, out=np.full_like(rnorms, np.inf), where=bnorms > 0)
+        limit = self.forward_block_true_residual_factor * self.linear_residual_accept_limit
+        limits = self._tangent_residual_limits(bnorms)
+        rss1, hwm = _process_memory_gib()
+        rec.update(method=method, iterations=list(iterations),
+                   true_residuals=rnorms.tolist(), relative_true_residuals=rel.tolist(),
+                   rss_end_gib=comm.allreduce(rss1, op=MPI.SUM),
+                   peak_rss_gib_sum=comm.allreduce(hwm, op=MPI.SUM),
+                   peak_rss_gib_max_rank=comm.allreduce(hwm, op=MPI.MAX))
+        del rec['set_up']
+        self._last_tangent_method = method
+        if len(nonzero):
+            PETSc.Sys.Print("fwd_ tangent check: true residual norms max {:.3e} (limit {:.1e}), relative "
+                            "max {:.1e}, {} columns".format(rnorms.max(), limit, rel.max(), len(nonzero)))
+        bad = [j for j, r, lim in zip(nonzero, rnorms, limits) if not (np.isfinite(r) and r <= lim)]
+        if bad:
+            raise ValueError(
+                "tangent solve: the true residual norm of column(s) {} is above forward_block_true_residual_factor"
+                " x linear_residual_accept_limit = {:.1e} (times the right-hand side's norm where that is above "
+                "one): {}".format(bad, limit, ", ".join("{:.3e}".format(residuals[j][0]) for j in bad)))
+        return X, iterations
+
+    def _tangent_column_scales(self, B, columns):
+        """max(1, ||B_j||) for the given columns: the block solve divides the
+        columns by these. Collective."""
+        sq = np.ascontiguousarray(np.sum(np.asarray(B[:, columns], dtype=np.float64) ** 2, axis=0))
+        out = np.empty_like(sq)
+        self.mesh.mesh.comm.Allreduce(sq, out, op=MPI.SUM)
+        return np.maximum(1.0, np.sqrt(out))
+
+    def _tangent_residual_limits(self, bnorms):
+        """The largest accepted true residual norm of each tangent column:
+        forward_block_true_residual_factor x linear_residual_accept_limit,
+        times the right-hand side's norm where that is above one (the columns
+        the block solve scales), i.e. absolute for columns of norm up to one
+        and relative above."""
+        limit = self.forward_block_true_residual_factor * self.linear_residual_accept_limit
+        return limit * np.maximum(1.0, np.asarray(bnorms, dtype=np.float64))
+
+    @staticmethod
+    def _true_residual_norms(A, B, X, columns):
+        """(||B_j - A X_j||, ||B_j||) for the given columns. Collective."""
+        b, x, r = A.createVecLeft(), A.createVecRight(), A.createVecLeft()
+        rnorms, bnorms = [], []
+        for j in columns:
+            set_petsc_vec_array(x, X[:, j])
+            set_petsc_vec_array(b, B[:, j])
+            A.mult(x, r)
+            r.aypx(-1.0, b)
+            rnorms.append(r.norm())
+            bnorms.append(b.norm())
+        for v in (b, x, r):
+            v.destroy()
+        return np.array(rnorms), np.array(bnorms)
+
+    def _set_up_tangent_ksp(self, ksp):
+        """Set up the tangent KSP's preconditioner -- ILU or LU factors; ASM
+        factors its blocks only in setUpOnBlocks (else in the first solve) --
+        once per tangent solve, timed, and record its memory in
+        self._tangent_record: the summed resident-size growth of the ranks and
+        the MUMPS factor statistics (mumps_factor_statistics). Returns the
+        setup time (0 when it was set up already). Collective."""
+        rec = self._tangent_record
+        if rec is None or rec.get('set_up'):
+            return 0.0
+        comm = self.mesh.mesh.comm
+        rss0, _ = _process_memory_gib()
+        t0 = perf_counter()
+        with _PROF.phase("setup:tangent_solver"):
+            ksp.setUp()
+            ksp.getPC().setUpOnBlocks()
+        setup_time = perf_counter() - t0
+        rss1, _ = _process_memory_gib()
+        rec['set_up'] = True
+        rec['setup_time'] += setup_time
+        rec['rss_before_setup_gib'] = comm.allreduce(rss0, op=MPI.SUM)
+        rec['setup_rss_gib'] = comm.allreduce(rss1 - rss0, op=MPI.SUM)
+        rec['mumps'] = mumps_factor_statistics(ksp.getPC(), comm)
+        if rec['mumps'] is not None:
+            mu = rec['mumps']
+            PETSc.Sys.Print("fwd_ MUMPS factors: {:.4g} entries full-rank, {:.4g} with BLR ({:.1%}), "
+                            "{:.0f} MB in total, {:.0f} MB on the busiest process".format(
+                                mu['entries_full_rank'], mu['entries_blr'],
+                                mu['entries_blr'] / max(mu['entries_full_rank'], 1.0),
+                                mu['mb_total'], mu['mb_max_process']))
+        return setup_time
+
+    def _block_tangent_solve(self, ksp, B, columns, X0):
+        """The columns `columns` of B in one KSPMatSolve on the KSPHPDDM ksp.
+        Returns (X, block iterations, ok, improved, true residual norms, right-
+        hand side norms): X has B's shape with only these columns filled; ok
+        whether the block method converged (HPDDM's convergence test on every
+        column's residual estimate, with the column solver's tolerances) to a
+        finite result whose true residuals ||B_j - A X_j|| are all within
+        _tangent_residual_limits -- the block method's estimates can drift far from them; improved whether
+        every column's true residual is below its right-hand side's norm, i.e.
+        X is a better start for column solves than zero. Collective."""
+        A = ksp.getOperators()[0]
+        comm = self.mesh.mesh.comm
+        k = len(columns)
+        # Columns with a norm above one are scaled to unit norm (their initial
+        # guesses with them): HPDDM's deflation and convergence tests do not
+        # treat columns of very different norms (alpha's ~1e5 next to the
+        # shape columns' ~0.1) independently, which made the block method
+        # stall or need several times more iterations. The KSP's absolute
+        # tolerance then holds for the unscaled columns and relative to the
+        # norm for the scaled ones (see _tangent_residual_limits).
+        scale = self._tangent_column_scales(B, columns)
+        sizes = (A.getSizes()[0], (None, k))
+        Bm = PETSc.Mat().createDense(sizes, comm=comm)
+        Bm.setUp()
+        Bm.getDenseArray()[:] = B[:, columns] / scale
+        Bm.assemble()
+        Xm = Bm.duplicate()
+        if X0 is not None:
+            Xm.getDenseArray()[:] = X0[:, columns] / scale
+        Xm.assemble()
+        ksp.setInitialGuessNonzero(X0 is not None)
+        setup_time = self._set_up_tangent_ksp(ksp)
+        t0 = perf_counter()
+        with _PROF.phase("solve:tangent"):
+            ksp.matSolve(Bm, Xm)
+        solve_time = perf_counter() - t0
+        if self._tangent_record is not None:
+            self._tangent_record['solve_time'] += solve_time
+        its = int(ksp.getIterationNumber())
+        converged = ksp.getConvergedReason()
+
+        X = np.zeros_like(B, dtype=np.float64)
+        X[:, columns] = Xm.getDenseArray() * scale
+        for v in (Bm, Xm):
+            v.destroy()
+        rnorms, bnorms = self._true_residual_norms(A, B, X, columns)
+        ok = (converged > 0 and bool(np.isfinite(rnorms).all())
+              and bool(np.all(rnorms <= self._tangent_residual_limits(bnorms))))
+        PETSc.Sys.Print("fwd_ block solve ({}, {} right-hand sides): {} block iterations, "
+                        "max true residual norm {:.3e} [{}]; preconditioner setup {:.2f} s, "
+                        "Krylov solve {:.2f} s".format(
+                            self.forward_block_type, k, its, rnorms.max(),
+                            ksp_converged_reason_name(converged), setup_time, solve_time))
+        PETSc.Sys.Print("fwd_ block solve true residuals / |b| per column: {}".format(
+            " ".join("{:.1e}".format(r / b) if b > 0 else "-" for r, b in zip(rnorms, bnorms))))
+        # whether every column's residual is below its right-hand side's (the zero guess's)
+        improved = bool(np.all(rnorms < bnorms))
+        return X, its, ok, improved, rnorms, bnorms
+
+    def _column_tangent_solve(self, B, state_key, X0, nonzero):
+        """One Krylov solve per nonzero column of B on the state's tangent
+        KSP (PETSc's own KSPMatSolve does the same for a non-block method; the
+        loop is written out for the per-column warm starts, residual checks
+        and logging). Returns (X, iterations per column). Collective."""
+        ksp = self._forward_ksp(state_key)
+        setup_time = self._set_up_tangent_ksp(ksp)
+        A = ksp.getOperators()[0]
+        b, x = A.createVecLeft(), A.createVecRight()
+        X = np.zeros_like(B, dtype=np.float64)
+        iterations = []
+        nonzero = set(int(j) for j in nonzero)
+        t0 = perf_counter()
+        for j in range(B.shape[1]):
+            if j not in nonzero:
+                iterations.append(0)
+                continue
+            set_petsc_vec_array(b, B[:, j])
+            if X0 is not None:
+                set_petsc_vec_array(x, X0[:, j])
+                ksp.setInitialGuessNonzero(True)
+            else:
+                x.zeroEntries()
+                ksp.setInitialGuessNonzero(False)
+            with _PROF.phase("solve:tangent"):
+                ksp.solve(b, x)
+            hpddm = ksp.getType() == PETSc.KSP.Type.HPDDM
+            if hpddm:
+                # an HPDDM KSP (a block-solve KSP, or one forward_ksp_options select) does not
+                # report the right-preconditioned residual norm, so form ||b - A x|| for the log;
+                # it is accepted on its convergence test, as the block solves (FGMRES's
+                # residual estimate, which the other columns accept, can sit below a true
+                # residual too)
+                r = A.createVecLeft()
+                A.mult(x, r)
+                r.aypx(-1.0, b)
+                rnorm = r.norm()
+                r.destroy()
+            else:
+                rnorm = ksp.getResidualNorm()
+            iterations.append(int(ksp.getIterationNumber()))
+            PETSc.Sys.Print("fwd_ solve {}/{}: {} iterations, residual norm {} [{}]".format(
+                j + 1, B.shape[1], iterations[-1], rnorm,
+                ksp_converged_reason_name(ksp.getConvergedReason())))
+            rejected = (not (ksp.getConvergedReason() > 0 and np.isfinite(rnorm)) if hpddm
+                        else rnorm > self.linear_residual_accept_limit)
+            if rejected:
+                b.destroy()
+                x.destroy()
+                raise ValueError(
+                    "tangent solve residual norm is too high: {:.6e} > "
+                    "linear_residual_accept_limit {:.1e}".format(rnorm, self.linear_residual_accept_limit))
+            X[:, j] = x.getArray()
+        b.destroy()
+        x.destroy()
+        solve_time = perf_counter() - t0
+        if self._tangent_record is not None:
+            self._tangent_record['solve_time'] += solve_time
+        PETSc.Sys.Print("fwd_ column solves: preconditioner setup {:.2f} s, Krylov solves {:.2f} s".format(
+            setup_time, solve_time))
+        return X, iterations
+
+    def _forward_sensitivities(self, input_vals, u_vec):
+        """
+        The stored forward sensitivities of the state at an evaluation's
+        linearization point (call _linearize first): (S, layout), S the
+        (n_owned, n_q) owned rows of du/dq for the design inputs q -- the flat
+        shape parameters p (with a shape parameterization), then alpha -- and
+        layout [(input name, column slice, input shape), ...].
+
+        The direct method: dR/du S = -dR/dq, one right-hand side per design
+        input, solved iteratively by _tangent_solve. The shape columns chain
+        the whole map p -> wall -> mesh -> residual:
+            dR/dp_j = dR/dx (dX/dW dW/dp_j),
+        dW/dp from the shape parameterization (deform_mesh's
+        wall_displacement_jacobian_function) and dX/dW from the mesh warper's
+        forward derivative. Computed once per state and kept until the next
+        flow solve, so every output row of the design reuses it. Collective.
+        """
+        state_key = self._forward_state_key(input_vals, u_vec)
+        cache = self._forward_cache
+        if (cache is not None and cache.get('S') is not None
+                and self._forward_keys_equal(cache['key'], state_key)):
+            return cache['S'], cache['layout']
+
+        pre_time = perf_counter()
+        mesh_node_motions = input_vals['mesh_node_motions'] if 'mesh_node_motions' in input_vals else None
+        alpha = input_vals['alpha'][0]
+        phase = dict(wall_jacobian=0.0, idwarp_jvp=0.0, rhs_dRdx=0.0, rhs_dRdalpha=0.0)
+
+        columns, layout = [], []
+        if mesh_node_motions is not None:
+            if self._wall_jacobian_fn is None:
+                raise RuntimeError("derivative_mode='forward' with a shape parameterization needs the "
+                                   "mesh node motions of deform_mesh()")
+            shape_parameters = np.asarray(input_vals['shape_parameters'], dtype=np.float64)
+            t0 = perf_counter()
+            with _PROF.phase("mesh:wall_jacobian"):
+                W, dW_dp = self._wall_jacobian_fn(shape_parameters)
+            phase['wall_jacobian'] += perf_counter() - t0
+            t0 = perf_counter()
+            dX_dp = self.mesh_warper.jacvec_forward(W, dW_dp.T.reshape((-1,) + W.shape), shape_parameters)
+            phase['idwarp_jvp'] += perf_counter() - t0
+            t0 = perf_counter()
+            with _PROF.phase("assemble:tangent_rhs"):
+                dr_dxmesh, destroy = self._dR_dx_operator(u_vec, alpha, mesh_node_motions)
+                columns += [-self._dR_dx_apply(dr_dxmesh, dX) for dX in dX_dp]
+                if destroy:
+                    destroy_chained_operator(dr_dxmesh)
+            del dX_dp
+            phase['rhs_dRdx'] += perf_counter() - t0
+            layout.append(('shape_parameters', slice(0, dW_dp.shape[1]), shape_parameters.shape))
+        n_p = len(columns)
+        t0 = perf_counter()
+        with _PROF.phase("assemble:tangent_rhs"):
+            columns.append(-self._dR_dalpha_local(u_vec, alpha, mesh_node_motions))
+        phase['rhs_dRdalpha'] += perf_counter() - t0
+        layout.append(('alpha', slice(n_p, n_p + 1), (1,)))
+        B = np.column_stack(columns)
+        rhs_time = perf_counter() - pre_time
+
+        warm = self._forward_warm
+        X0 = warm if (self.forward_warm_start and warm is not None and warm.shape == B.shape) else None
+        t0 = perf_counter()
+        S, iterations = self._tangent_solve(B, state_key, X0)
+        phase['linear_solve'] = perf_counter() - t0
+        phase['pc_setup'] = float((self._tangent_record or {}).get('setup_time', 0.0))
+
+        cache = self._forward_cache
+        cache['S'], cache['layout'] = S, layout
+        self._forward_warm = S
+        if self.release_solver_memory:
+            self._release_forward_ksp()
+            self.sim_model.release_solver()
+        PETSc.garbage_cleanup()
+
+        walltime = perf_counter() - pre_time
+        method = self._last_tangent_method
+        record = dict(self._tangent_record or {}, eval_idx=self.eval_idx - 1, rhs_time=rhs_time,
+                      walltime=walltime, warm_start=X0 is not None, phase_times=dict(phase))
+        for name, seconds in phase.items():
+            if name != 'wall_jacobian' or mesh_node_motions is not None:
+                self._record_derivative_time(name, seconds)
+        if self.mesh.mesh.comm.Get_rank() == 0:
+            self.data_store.forward_sensitivity_solves += [
+                (self.eval_idx - 1, B.shape[1], iterations, walltime)]
+            self.data_store.forward_sensitivity_methods += [method]
+            self.data_store.forward_sensitivity_stats += [record]
+        PETSc.Sys.Print("forward sensitivities: {} right-hand sides ({}, {}), Krylov iterations {} "
+                        "(total {}), {:.2f} s ({:.2f} s right-hand sides: IDWarp JVP {:.2f} s, dR/dx {:.2f} s, "
+                        "wall Jacobian {:.2f} s, dR/dalpha {:.2f} s; linear solve {:.2f} s, of it preconditioner "
+                        "setup {:.2f} s)".format(
+                            B.shape[1], method, "warm start" if X0 is not None else "zero initial guess",
+                            iterations, sum(iterations), walltime, rhs_time, phase['idwarp_jvp'],
+                            phase['rhs_dRdx'], phase['wall_jacobian'], phase['rhs_dRdalpha'],
+                            phase['linear_solve'], phase['pc_setup']))
+        return S, layout
+
+    def _stored_sensitivity_products(self, input_vals, u_vec, d_inputs, g):
+        """d_inputs[q] = -S_q^T g for csdl's reverse request with cotangent g
+        on u_vec (forward mode; see compute_jacvec_product). One Allreduce of
+        n_q numbers. Collective."""
+        S, layout = self._forward_sensitivities(input_vals, u_vec)
+        local = np.ascontiguousarray(S.T @ np.asarray(g, dtype=np.float64))
+        total = np.empty_like(local)
+        self.mesh.mesh.comm.Allreduce(local, total, op=MPI.SUM)
+        for name, columns, shape in layout:
+            d_inputs[name] = -total[columns].reshape(shape)
+        PETSc.Sys.Print("d_inputs from the stored forward sensitivities: {}".format(-total))

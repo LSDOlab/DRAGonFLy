@@ -158,6 +158,15 @@ class SurfaceFeatures:
 
         self._features_vjp = jax.jit(features_vjp)
 
+        def features_jvp(surface_points, tangent):
+            # the package's normals define their own VJP, which rules out JAX's forward mode: transpose the
+            # pullback, which is linear in its cotangent (as the package's deform_jvp does)
+            z, pullback = jax.vjp(features, surface_points)
+            _, transpose = jax.vjp(lambda cotangent: pullback(cotangent)[0], jnp.zeros_like(z))
+            return transpose(tangent)[0]
+
+        self._features_jvp = jax.jit(features_jvp)
+
     def __call__(self, surface_points):
         """(n_rows * 12,) scaled features of the (n_rows, 3) surface rows."""
         return np.asarray(self._features(jnp.asarray(surface_points, dtype=jnp.float64)))
@@ -172,6 +181,11 @@ class SurfaceFeatures:
         """(n_rows, 3): the cotangent of the surface rows for a feature cotangent."""
         return np.asarray(self._features_vjp(jnp.asarray(surface_points, dtype=jnp.float64),
                                              jnp.asarray(cotangent, dtype=jnp.float64)))
+
+    def jvp(self, surface_points, tangent):
+        """(n_rows * 12,): the change of the scaled features for a change `tangent` of the surface rows."""
+        return np.asarray(self._features_jvp(jnp.asarray(surface_points, dtype=jnp.float64),
+                                             jnp.asarray(tangent, dtype=jnp.float64)))
 
     def unscale(self, z):
         """(u, M) per row, (n_rows, 3) and (n_rows, 3, 3), from scaled features."""
@@ -385,6 +399,13 @@ class _FeatureBlock:
         a, e_local = self.pod.coordinates(self.set(z_rows))
         return self.pod.lift_companion(a), np.linalg.norm(e_local.reshape(-1, self.width), axis=1)
 
+    def tangent(self, dz_rows, n_companion_local):
+        """The change of project's companion image for a feature change dz_rows, at the current basis: the
+        transpose of reverse."""
+        if self.n_snapshots == 0 or self.pod.companion_basis is None:
+            return np.zeros(n_companion_local)
+        return self.pod.companion_basis.getDenseArray() @ self.pod.coordinates_tangent(self.set(dz_rows))
+
     def reverse(self, seed_local, out_rows):
         """Add this block's feature cotangent (this rank's rows) to out_rows (n_rows, 12)."""
         if self.n_snapshots == 0 or self.pod.companion_basis is None:
@@ -514,6 +535,18 @@ class WarpROM:
         local_eta = float((est / self.h).max()) if self.n_interior_local else 0.0
         eta = self.comm.allreduce(local_eta, op=MPI.MAX)
         return v.reshape(self.n_interior_local, self.dim), eta
+
+    def tangent(self, dz, p):
+        """(n_interior, dim): the change of forward()'s interior motions for a change dz of the (replicated)
+        features at design p -- like reverse, whose transpose it is, at the basis of p (a 'local_weighted'
+        basis's own dependence on p is left out). Collective."""
+        rows = self._rows(dz)
+        self.u.ensure_basis(p, None, {})
+        v = self.u.tangent(rows, self.n_comp)
+        if self.m is not None:
+            self.m.ensure_basis(p, self.rb_size, self.basis_kwargs)
+            v = v + self.m.tangent(rows, self.n_comp)
+        return v.reshape(self.n_interior_local, self.dim)
 
     def reverse(self, seed_local, p):
         """The cotangent of the (replicated) features for a cotangent ``seed_local``
