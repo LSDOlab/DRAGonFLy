@@ -69,9 +69,13 @@ each flow solve and derivative evaluation, then summed over the ranks (peak_rss_
     OMP_NUM_THREADS=1 mpirun -n 32 python wing_derivative_study.py --methods a_dgmres a_blr1e-4 --n-points 8
     python wing_derivative_study_summary.py wing_derivative_study/      # afterwards, here
 
+wing_derivative_study_L2.sbatch: forward and reverse mode at the same points on the L2 grid, in one job. L2 needs
+--limiter vanalbada --ptc-max-growth 1.5 --ptc-reject-factor 2.
+
 wing_derivative_study.sbatch runs one method per Slurm array task. All wing_opt_rans.py problem and solver arguments
-(--mesh, --warp-err-tol, --block-restart, --tangent-ksp-option, --warp-derivative, ...) apply; --derivative-mode,
---tangent-pc, --adjoint-pc and --blr-eps are set by --methods.
+(--mesh, --limiter, --ptc-max-growth, --warp-err-tol, --block-restart, --block-recycle, --block-inner-iterations,
+--tangent-ksp-option, --warp-derivative, ...)
+apply; --derivative-mode, --tangent-pc, --adjoint-pc and --blr-eps are set by --methods.
 """
 import argparse
 import copy
@@ -93,6 +97,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import wing_opt_rans as wor  # noqa: E402
 from dragonfly_sim.utils.solver_utils import hpddm_available  # noqa: E402
+from dragonfly_sim.utils.memory_log import memory_log, reset_peak_rss  # noqa: E402
 
 METHOD_RE = re.compile(r"^(?P<mode>[fa])_(?P<columns>columns-)?(?P<asm>asm-|hpddm-)?(?P<pc>blr(?P<eps>[0-9.eE+-]+)|lu|compact|dgmres)$")
 
@@ -144,15 +149,6 @@ def phase_totals(entries, walltime):
     out["other"] = walltime - sum(out[p] for p in parts)
     out.update({p: t for p, t in totals.items() if p not in out})     # apply_inverse_jacobian, residual_jacvec
     return out
-
-
-def reset_peak_memory():
-    """Reset this process's resident-size high-water mark (VmHWM), so the next memory_gib reports the peak since."""
-    try:
-        with open("/proc/self/clear_refs", "w") as f:
-            f.write("5")
-    except OSError:
-        pass
 
 
 def design_points(sim, args, comm):
@@ -275,6 +271,7 @@ def main():
     # fewer spanwise stations than the optimization: 29 instead of 45 design variables
     parser.set_defaults(span_sections=3)
     args = parser.parse_args()
+    wor.check_block_arguments(args)
     comm = MPI.COMM_WORLD
 
     methods = [parse_method(m) for m in args.methods]
@@ -416,7 +413,7 @@ def main():
         flow_log.clear()
         n_fom = len(store.FOM_walltime)
         n_restarts = flow_model.fom_restarts
-        reset_peak_memory()
+        reset_peak_rss()              # so the next wor.memory_gib reports the peak since
         t0 = time.perf_counter()
         error = None
         try:
@@ -425,6 +422,7 @@ def main():
             error = "".join(traceback.format_exception_only(type(exc), exc)).strip()
             functions = None
         walltime = time.perf_counter() - t0
+        memory_log.mark("point {}: functions evaluated".format(k))
         slowest["flow"] = max(slowest.get("flow", 0.0), walltime)
         rss, peak_sum, peak_max = wor.memory_gib(comm)
         converged = bool(getattr(flow_model.sim_model, "last_solve_converged", False))
@@ -467,7 +465,7 @@ def main():
             n_adj = len(store.adjoint_solve_stats)
             n_req = len(store.adjoint_solves)
             n_times = len(store.derivative_times)
-            reset_peak_memory()
+            reset_peak_rss()
             t0 = time.perf_counter()
             error, derivatives = None, None
             try:
@@ -478,6 +476,7 @@ def main():
                 error = "".join(traceback.format_exception_only(type(exc), exc)).strip()
                 flow_model._release_adjoint_cache()
             walltime = time.perf_counter() - t0
+            memory_log.mark("point {}: derivatives evaluated ({})".format(k, method["name"]))
             slowest[method["name"]] = max(slowest.get(method["name"], 0.0), walltime)
             rss, peak_sum, peak_max = wor.memory_gib(comm)
             if args.warm_start:

@@ -20,23 +20,14 @@ from dragonfly_sim.utils.data_handler import DataStore
 from dragonfly_sim.utils.petsc_utils import set_petsc_vec_array
 from dragonfly_sim.utils.derived_fields import destroy_chained_operator
 from dragonfly_sim.utils.solver_utils import ksp_converged_reason_name, hpddm_available
+from dragonfly_sim.utils.memory_log import memory_log, rss_gib, peak_rss_gib
 from dragonfly_sim.core.postprocessor import DG_postprocessor
 
 
 def _process_memory_gib():
     """(resident size, peak resident size) of this process in GiB, from
     /proc/self/status (Linux); (nan, nan) where it is unavailable."""
-    rss = hwm = float("nan")
-    try:
-        with open("/proc/self/status") as f:
-            for line in f:
-                if line.startswith("VmRSS:"):
-                    rss = int(line.split()[1]) / 1048576.0
-                elif line.startswith("VmHWM:"):
-                    hwm = int(line.split()[1]) / 1048576.0
-    except OSError:
-        pass
-    return rss, hwm
+    return rss_gib(), peak_rss_gib()
 
 
 def _mumps_infog(F, i):
@@ -372,8 +363,17 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         self.forward_block_deflation_tol = 1e-8
         # HPDDM's -ksp_hpddm_recycle for the recycling block method (forward_block_type
         # 'bgcrodr'): the number of harmonic Ritz vectors kept across restarts. 0: HPDDM's
-        # default (20 for GCRODR methods, unused by 'bgmres')
+        # default (20 for GCRODR methods, unused by 'bgmres'). With it or an inner GMRES the
+        # block solve is for an orthonormal basis of the right-hand sides, see _block_tangent_solve
         self.forward_block_recycle = 0
+        # Precondition the block method with an inner solve: up to this many iterations (one
+        # cycle, no restarts) of block GMRES on the full tangent operator, itself with the
+        # preconditioner configured above, down to forward_block_inner_rtol relative. The outer
+        # method then takes few iterations, so it stores few vectors, but it has to be HPDDM's
+        # 'flexible' variant, because the preconditioner changes from one iteration to the next.
+        # 0: the configured preconditioner itself
+        self.forward_block_inner_iterations = 0
+        self.forward_block_inner_rtol = 0.1
         # further HPDDM options of the block KSP (names without the prefix), applied last,
         # e.g. {"ksp_hpddm_recycle_strategy": "B"}
         self.forward_block_options = None
@@ -407,6 +407,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         self._last_tangent_method = None
         self._last_block_fallback_reason = None
         self._column_ksp_type = None
+        # [iterations of the inner GMRES in the last block solve], see _nest_inner_gmres
+        self._inner_iteration_count = [0]
         # {'key', 'ksp', 'S'}: the tangent KSP of the state last linearized and the
         # stored sensitivities; freed with the adjoint cache. _forward_warm keeps the
         # last S (numpy only) across designs as the warm start.
@@ -490,6 +492,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         self.mesh.configure_output(self.filename_suffix,
                                    deformation=self.shape_parameterized and self.write_mesh_deformation)
 
+        memory_log.mark("boundaries tagged")
         if self.shape_parameterized:
             # The JAX-based IDWarp implementation as mesh warper
             self.mesh_warper = IDWarp_jax(self.mesh, wall_meshtag_val=self.WALL_TAG,
@@ -499,6 +502,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
 
             self.mesh_warper.derivative_timer = self._record_derivative_time
             PETSc.Sys.Print("Initialized mesh warping object")
+            memory_log.mark("mesh warper set up")
 
             # The shape parameterization gets the wall nodes (replicated, in the
             # numbering of the mesh's wall node set) and facets; its
@@ -917,8 +921,10 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         fom_converged = self.sim_model.solver_converged
         eta = self.sim_model.relative_residual_norm(residual_norm)
         solution_fom = self.sim_model.u_vec.x.petsc_vec.getArray().copy()
+        memory_log.mark("flow solved")
         if self.release_solver_memory:
             self.sim_model.release_solver()
+            memory_log.mark("flow solver released")
 
         self._log_memory("after FOM solve, before doing anything else")
 
@@ -1108,6 +1114,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                 ksp_options=self.adjoint_ksp_options, pc_operator=self.adjoint_preconditioner_operator)
             self._adjoint_cache = {'key': state_key, 'ksp': ksp}
             self._adjoint_request = 0
+            memory_log.mark("adjoint operator assembled")
         ksp = self._adjoint_cache['ksp']
         A = ksp.getOperators()[0]
         rhs, sol = A.createVecLeft(), A.createVecLeft()
@@ -1125,11 +1132,14 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         ksp.setUp()
         ksp.getPC().setUpOnBlocks()
         setup_time = perf_counter() - pre_setup
+        if request == 0:
+            memory_log.mark("adjoint preconditioner set up")
         pre_solve = perf_counter()
         ksp.solve(rhs, sol)
         solve_time = perf_counter() - pre_solve
         PETSc.Sys.Print("adj_ timing: preconditioner setup {:.2f} s, Krylov solve {:.2f} s".format(
             setup_time, solve_time))
+        memory_log.mark("adjoint {} solved".format(request))
         self._record_derivative_time("linear_solve", setup_time + solve_time)
         self._record_derivative_time("pc_setup", setup_time)
         rnorm = ksp.getResidualNorm()
@@ -1524,12 +1534,15 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
           then uses the same (unpreconditioned for right) residual norm.
 
         HPDDM adds only its own settings: the method and the deflation
-        tolerance. Collective."""
+        tolerance. With forward_block_inner_iterations the preconditioner is
+        wrapped in an inner block GMRES (_nest_inner_gmres), which needs the
+        'flexible' variant. Collective."""
+        inner = int(self.forward_block_inner_iterations or 0)
         restart = self.forward_block_restart
         if restart is None:
             # what _forward_ksp configured the column KSP with (petsc4py cannot read it back)
             restart = (self.forward_ksp_options or {}).get("ksp_gmres_restart", self._TANGENT_GMRES_RESTART)
-        if ksp.getType() == PETSc.KSP.Type.FGMRES:
+        if inner or ksp.getType() == PETSc.KSP.Type.FGMRES:
             variant = "flexible"
         else:
             variant = self._HPDDM_VARIANTS[ksp.getPCSide()]
@@ -1538,7 +1551,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         self._column_ksp_type = ksp.getType()
         # every option the column KSP was configured with stays in the options database;
         # setFromOptions re-reads them with the HPDDM type and settings added
-        self.sim_model._apply_ksp_options(ksp, {
+        options = {
             **(self.forward_ksp_options or {}),
             "ksp_type": PETSc.KSP.Type.HPDDM,
             "ksp_hpddm_type": self.forward_block_type,
@@ -1547,15 +1560,72 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             "ksp_hpddm_deflation_tol": self.forward_block_deflation_tol,
             **({"ksp_hpddm_recycle": int(self.forward_block_recycle)} if self.forward_block_recycle else {}),
             **(self.forward_block_options or {}),
-        })
+        }
+        if inner:
+            if options["ksp_hpddm_variant"] != "flexible":
+                raise ValueError("forward_block_inner_iterations needs ksp_hpddm_variant 'flexible' (the inner solve "
+                                 "is a varying preconditioner), not {!r}".format(options["ksp_hpddm_variant"]))
+            options.update(self._nest_inner_gmres(ksp, inner))
+        self.sim_model._apply_ksp_options(ksp, options)
         if ksp.getTolerances() != tolerances:
             raise RuntimeError("the block tangent KSP lost the column solver's tolerances: {} != {}".format(
                 ksp.getTolerances(), tolerances))
 
+    def _nest_inner_gmres(self, ksp, iterations):
+        """Replace ksp's preconditioner by a PCKSP: up to `iterations`
+        iterations of block GMRES on ksp's operator, preconditioned from the
+        right by the preconditioner ksp had. Returns the inner solver's
+        options, for the _apply_ksp_options call that configures ksp. The inner
+        solver and the new PC have their own options prefix; the moved
+        preconditioner keeps its prefix, so its options still apply.
+        Collective."""
+        configured = ksp.getPC()
+        prefix = ksp.getOptionsPrefix() + self._INNER_PREFIX
+        nested = PETSc.PC().create(ksp.getComm())
+        nested.setOptionsPrefix(prefix)
+        nested.setOperators(*ksp.getOperators())
+        nested.setType(PETSc.PC.Type.KSP)
+        nested.setUseAmat(True)
+        inner = nested.getKSP()
+        inner.setOptionsPrefix(prefix)          # (sets its default PC's prefix: before setPC)
+        inner.setPC(configured)
+        count = self._inner_iteration_count = [0]
+
+        def monitor(_, its, rnorm):
+            count[0] += its > 0
+
+        inner.setMonitor(monitor)
+        ksp.setPC(nested)
+        return {self._INNER_PREFIX + key: value for key, value in {
+            "ksp_type": PETSc.KSP.Type.HPDDM,
+            "ksp_hpddm_type": "bgmres",
+            "ksp_hpddm_variant": "right",
+            "ksp_hpddm_orthogonalization": "mgs",
+            "ksp_hpddm_deflation_tol": self.forward_block_deflation_tol,
+            "ksp_gmres_restart": iterations,
+            "ksp_max_it": iterations,
+            "ksp_rtol": self.forward_block_inner_rtol,
+            "ksp_atol": 1e-50,
+        }.items()}
+
+    # options prefix, after the tangent KSP's, of the inner solver of _nest_inner_gmres
+    _INNER_PREFIX = "inner_"
+
+    def _configured_pc(self, ksp):
+        """The tangent KSP's configured preconditioner: its PC, or the one that
+        _nest_inner_gmres moved into the inner solver."""
+        pc = ksp.getPC()
+        nested = pc.getOptionsPrefix() == (ksp.getOptionsPrefix() or "") + self._INNER_PREFIX
+        return pc.getKSP().getPC() if nested else pc
+
     def _revert_to_column_ksp(self, ksp):
         """Turn a KSP that _convert_to_block_ksp converted back into the column
         solver's Krylov method, keeping its preconditioner -- set up, with its
-        factors -- for the column-by-column repeat of a failed block solve."""
+        factors, and without the inner solve -- for the column-by-column repeat
+        of a failed block solve."""
+        pc = self._configured_pc(ksp)
+        if pc != ksp.getPC():
+            ksp.setPC(pc)
         restart = (self.forward_ksp_options or {}).get("ksp_gmres_restart", self._TANGENT_GMRES_RESTART)
         tolerances = ksp.getTolerances()
         self.sim_model._apply_ksp_options(ksp, {
@@ -1592,7 +1662,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         norm exceeds linear_residual_accept_limit.)
 
         Returns (X, iterations per column): for a block solve every column is
-        counted with its block's iteration count, so the sum is the number of
+        counted with its block's iteration count, those of the inner solves
+        (forward_block_inner_iterations) included, so the sum is the number of
         single-vector operator applications it took (deflated columns stop
         earlier, so an upper bound). The method used is in
         self._last_tangent_method, timings, iterations, residuals and memory
@@ -1606,7 +1677,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         rss0, _ = _process_memory_gib()
         self._tangent_record = rec = dict(
             n_rhs=int(B.shape[1]), n_nonzero=len(nonzero), setup_time=0.0, solve_time=0.0,
-            block_iterations=[], block_columns=[], fallback_columns=[], set_up=False,
+            block_iterations=[], block_inner_iterations=[], block_columns=[], fallback_columns=[], set_up=False,
             rss_start_gib=comm.allreduce(rss0, op=MPI.SUM))
         X = np.zeros_like(B, dtype=np.float64)
         iterations = [0] * B.shape[1]
@@ -1630,7 +1701,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                     if ok:
                         X[:, block] = Xb[:, block]
                         for j, r, b in zip(block, rnorms, bnorms):
-                            iterations[j] = its
+                            iterations[j] = its + rec['block_inner_iterations'][-1]
                             residuals[j] = (r, b)
                     else:
                         failed += block
@@ -1720,6 +1791,35 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             v.destroy()
         return np.array(rnorms), np.array(bnorms)
 
+    @staticmethod
+    def _apply_to_columns(A, X):
+        """A X for rank-local columns X (n_owned, k). Collective."""
+        x, y = A.createVecRight(), A.createVecLeft()
+        out = np.empty((y.getLocalSize(), X.shape[1]))
+        for j in range(X.shape[1]):
+            set_petsc_vec_array(x, X[:, j])
+            A.mult(x, y)
+            out[:, j] = y.getArray()
+        x.destroy()
+        y.destroy()
+        return out
+
+    def _orthonormal_columns(self, B, cutoff):
+        """(Q, C) with B = Q C up to `cutoff` per column: Q the rank-local rows
+        of an orthonormal basis of the columns of the distributed B (n_owned,
+        k), C its (rank, k) coefficients, the same on every rank. From the SVD
+        of the ranks' stacked QR factors, so it resolves dependent columns to
+        rounding error, unlike B^T B. At least one column. Collective."""
+        comm = self.mesh.mesh.comm
+        q, r = np.linalg.qr(B)
+        parts = comm.gather(r, root=0)
+        U, sigma, Vt = comm.bcast(np.linalg.svd(np.vstack(parts), full_matrices=False)
+                                  if comm.rank == 0 else None, root=0)
+        dropped = np.sqrt(np.cumsum(sigma[::-1] ** 2))[::-1]        # norm of what a cut before i drops
+        n = max(1, int(np.sum(dropped > max(cutoff, 1e-14 * dropped[0]))))
+        first = comm.exscan(r.shape[0]) or 0
+        return q @ U[first:first + r.shape[0], :n], sigma[:n, None] * Vt[:n]
+
     def _set_up_tangent_ksp(self, ksp):
         """Set up the tangent KSP's preconditioner -- ILU or LU factors; ASM
         factors its blocks only in setUpOnBlocks (else in the first solve) --
@@ -1732,16 +1832,19 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             return 0.0
         comm = self.mesh.mesh.comm
         rss0, _ = _process_memory_gib()
+        pc = self._configured_pc(ksp)
+        memory_log.mark("tangent operator assembled")
         t0 = perf_counter()
         ksp.setUp()
-        ksp.getPC().setUpOnBlocks()
+        pc.setUpOnBlocks()
         setup_time = perf_counter() - t0
+        memory_log.mark("tangent preconditioner set up")
         rss1, _ = _process_memory_gib()
         rec['set_up'] = True
         rec['setup_time'] += setup_time
         rec['rss_before_setup_gib'] = comm.allreduce(rss0, op=MPI.SUM)
         rec['setup_rss_gib'] = comm.allreduce(rss1 - rss0, op=MPI.SUM)
-        rec['mumps'] = mumps_factor_statistics(ksp.getPC(), comm)
+        rec['mumps'] = mumps_factor_statistics(pc, comm)
         if rec['mumps'] is not None:
             mu = rec['mumps']
             PETSc.Sys.Print("fwd_ MUMPS factors: {:.4g} entries full-rank, {:.4g} with BLR ({:.1%}), "
@@ -1772,36 +1875,57 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         # tolerance then holds for the unscaled columns and relative to the
         # norm for the scaled ones (see _tangent_residual_limits).
         scale = self._tangent_column_scales(B, columns)
-        sizes = (A.getSizes()[0], (None, k))
+        rhs = B[:, columns] / scale
+        guess = start = None if X0 is None else X0[:, columns] / scale
+        combine = None
+        if "gcrodr" in self.forward_block_type or self.forward_block_inner_iterations:
+            # Solve for an orthonormal basis of the initial residuals instead of for linearly
+            # dependent columns. HPDDM's (B)GCRODR diverges on those: it re-estimates the block's
+            # rank at every restart, but the vectors it recycles keep the rank they were made
+            # with. With an inner GMRES the block method broke down on them at its first iteration.
+            if start is not None:
+                rhs = rhs - self._apply_to_columns(A, start)
+                guess = None
+            rhs, combine = self._orthonormal_columns(rhs, 0.1 * ksp.getTolerances()[1])
+        sizes = (A.getSizes()[0], (None, rhs.shape[1]))
         Bm = PETSc.Mat().createDense(sizes, comm=comm)
         Bm.setUp()
-        Bm.getDenseArray()[:] = B[:, columns] / scale
+        Bm.getDenseArray()[:] = rhs
         Bm.assemble()
         Xm = Bm.duplicate()
-        if X0 is not None:
-            Xm.getDenseArray()[:] = X0[:, columns] / scale
+        if guess is not None:
+            Xm.getDenseArray()[:] = guess
         Xm.assemble()
-        ksp.setInitialGuessNonzero(X0 is not None)
+        ksp.setInitialGuessNonzero(guess is not None)
         setup_time = self._set_up_tangent_ksp(ksp)
+        self._inner_iteration_count[0] = 0
         t0 = perf_counter()
         ksp.matSolve(Bm, Xm)
         solve_time = perf_counter() - t0
+        memory_log.mark("tangent block solved")
+        inner = int(self._inner_iteration_count[0])
         if self._tangent_record is not None:
             self._tangent_record['solve_time'] += solve_time
+            self._tangent_record['block_inner_iterations'].append(inner)
         its = int(ksp.getIterationNumber())
         converged = ksp.getConvergedReason()
 
         X = np.zeros_like(B, dtype=np.float64)
-        X[:, columns] = Xm.getDenseArray() * scale
+        solution = Xm.getDenseArray()
+        if combine is not None:
+            solution = solution @ combine + (0.0 if start is None else start)
+        X[:, columns] = solution * scale
         for v in (Bm, Xm):
             v.destroy()
         rnorms, bnorms = self._true_residual_norms(A, B, X, columns)
         ok = (converged > 0 and bool(np.isfinite(rnorms).all())
               and bool(np.all(rnorms <= self._tangent_residual_limits(bnorms))))
-        PETSc.Sys.Print("fwd_ block solve ({}, {} right-hand sides): {} block iterations, "
+        PETSc.Sys.Print("fwd_ block solve ({}, {} right-hand sides{}): {} block iterations{}, "
                         "max true residual norm {:.3e} [{}]; preconditioner setup {:.2f} s, "
                         "Krylov solve {:.2f} s".format(
-                            self.forward_block_type, k, its, rnorms.max(),
+                            self.forward_block_type, k,
+                            "" if combine is None else " of rank {}".format(combine.shape[0]), its,
+                            " (+ {} of the inner GMRES)".format(inner) if inner else "", rnorms.max(),
                             ksp_converged_reason_name(converged), setup_time, solve_time))
         PETSc.Sys.Print("fwd_ block solve true residuals / |b| per column: {}".format(
             " ".join("{:.1e}".format(r / b) if b > 0 else "-" for r, b in zip(rnorms, bnorms))))
@@ -1897,6 +2021,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         mesh_node_motions = input_vals['mesh_node_motions'] if 'mesh_node_motions' in input_vals else None
         alpha = input_vals['alpha'][0]
         phase = dict(wall_jacobian=0.0, idwarp_jvp=0.0, rhs_dRdx=0.0, rhs_dRdalpha=0.0)
+        memory_log.mark("sensitivities: start")
 
         columns, layout = [], []
         if mesh_node_motions is not None:
@@ -1907,9 +2032,11 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             t0 = perf_counter()
             W, dW_dp = self._wall_jacobian_fn(shape_parameters)
             phase['wall_jacobian'] += perf_counter() - t0
+            memory_log.mark("sensitivities: wall Jacobian", wall_jacobian=dW_dp)
             t0 = perf_counter()
             dr_dxmesh, destroy = self._dR_dx_operator(u_vec, alpha, mesh_node_motions)
             phase['rhs_dRdx'] += perf_counter() - t0
+            memory_log.mark("sensitivities: dR/dx operator", wall_jacobian=dW_dp)
             for j in range(dW_dp.shape[1]):
                 t0 = perf_counter()
                 dX = self.mesh_warper.jacvec_forward(W, dW_dp[:, j].reshape(W.shape))
@@ -1929,6 +2056,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         layout.append(('alpha', slice(n_p, n_p + 1), (1,)))
         B = np.column_stack(columns)
         rhs_time = perf_counter() - pre_time
+        memory_log.mark("sensitivities: right-hand sides (mesh-warp JVPs)", right_hand_sides=(columns, B))
 
         warm = self._forward_warm
         X0 = warm if (self.forward_warm_start and warm is not None and warm.shape == B.shape) else None
@@ -1944,6 +2072,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             self._release_forward_ksp()
             self.sim_model.release_solver()
         PETSc.garbage_cleanup()
+        memory_log.mark("sensitivities: stored, tangent solver released")
 
         walltime = perf_counter() - pre_time
         method = self._last_tangent_method

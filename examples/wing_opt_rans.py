@@ -33,7 +33,9 @@ burn, the five constraints) from S. The tangent solves (see DG_windtunnel_model.
 
   * block GMRES (PETSc KSPHPDDM bgmres, KSPMatSolve) on all right-hand sides together, or in blocks of
     --block-max-columns; needs a PETSc built with HPDDM: install_hpddm_env.sh in the repository root. The script
-    stops if it is missing, instead of silently solving one column at a time (--columns does that on purpose);
+    stops if it is missing, instead of silently solving one column at a time (--columns does that on purpose).
+    For when a restart length that fits in memory stagnates: --block-recycle K, block GCRO-DR, which keeps K block
+    vectors across restarts; --block-inner-iterations M, an inner block GMRES as the preconditioner;
   * preconditioner (--tangent-pc): 'blr' (default) the MUMPS block-low-rank LU of the full second-order Jacobian,
     eps --blr-eps (1e-4: the best of the OAT15A study, reports/forward_derivatives); 'lu' the exact MUMPS LU; 'compact'
     ASM/ILU(2) of the first-order A_UU, the adjoint's default (many more iterations);
@@ -45,7 +47,9 @@ burn, the five constraints) from S. The tangent solves (see DG_windtunnel_model.
     the optimizer never gets derivatives from an unconverged solve.
 
 --derivative-mode reverse runs the reference adjoint (DGMRES(200) on ASM/ILU(2), as on the hyperreduction_test
-branch, or with --adjoint-pc blr/lu the same MUMPS preconditioner as the tangent solves) for comparison.
+branch, or with --adjoint-pc blr/lu the same MUMPS preconditioner as the tangent solves) for comparison. An adjoint
+solve stops at a residual norm of 1e-9 or after --adjoint-max-it iterations (2000), and is then accepted if the residual
+norm is at most --adjoint-accept-residual (1e-6); a larger one raises an error.
 
 Benchmark output. Per design the log has the tangent solve lines (fwd_ ...), and at the end a table and a JSON file
 (--out-dir, rank 0) with, per evaluation: the flow solve (compute_optimization_functions) and derivative
@@ -72,8 +76,10 @@ Modes:
 Memory (L3, 181,152 cells, 1.09M unknowns): on the hyperreduction_test branch one assembly of the condensed dR/dU
 took more than 33 GB on 4 ranks. The BLR factors of the full operator add to that (OAT15A 2D: ~2.5 GB of MUMPS
 memory at 317k unknowns, growing faster than linearly; in 3D faster still), and the block Krylov basis holds
-n_q x (--block-restart + 1) vectors of 1.09M entries (45 x 41 x 8.7 MB = 16 GB at restart 40, over all ranks; fewer
-with --block-max-columns). Plan on a large-memory node.
+n_q x (2 x --block-restart + 1) vectors of 1.09M entries, the flexible GMRES basis and its preconditioned vectors
+(45 x 81 x 8.7 MB = 32 GB at restart 40, over all ranks; fewer with --block-max-columns, about half with
+--block-variant right, the default of --tangent-pc compact). --block-recycle K adds n_q x 2 K vectors and
+--block-inner-iterations M n_q x (M + 1). Plan on a large-memory node.
 """
 import argparse
 import json
@@ -93,6 +99,7 @@ from modopt import COBYLA, SLSQP, PySLSQP
 from dragonfly_sim.utils.mesh_manager_utils import wing_inner_bdry_function
 from dragonfly_sim.utils.mesh_io_utils import load_dolfinx_mesh
 from dragonfly_sim.utils.solver_utils import hpddm_available
+from dragonfly_sim.utils.memory_log import memory_log, rss_gib, peak_rss_gib
 from dragonfly_sim.core.windtunnel_model import DG_windtunnel_model
 from dragonfly_sim.core.RANS_model import CompressibleRANSModel
 from dragonfly_sim.core.postprocessor import DG_postprocessor
@@ -220,13 +227,7 @@ def use_fd_warp_derivative():
 def memory_gib(comm):
     """(summed resident size of the ranks, summed peak resident size, largest peak resident size of one rank)
     [GiB], from /proc/self/status. Collective."""
-    rss = hwm = 0.0
-    with open("/proc/self/status") as f:
-        for line in f:
-            if line.startswith("VmRSS:"):
-                rss = int(line.split()[1]) / 1048576.0
-            elif line.startswith("VmHWM:"):
-                hwm = int(line.split()[1]) / 1048576.0
+    rss, hwm = rss_gib(), peak_rss_gib()
     return comm.allreduce(rss, op=MPI.SUM), comm.allreduce(hwm, op=MPI.SUM), comm.allreduce(hwm, op=MPI.MAX)
 
 
@@ -249,6 +250,7 @@ class EvaluationLog:
             t0 = time.perf_counter()
             result = method(*args, **kwargs)
             walltime = time.perf_counter() - t0
+            memory_log.mark("{} evaluated".format(name.replace("compute_optimization_", "")))
             rss, peak_sum, peak_max = memory_gib(self.comm)
             record = dict(call=name.replace("compute_optimization_", ""), index=len(self.records),
                           walltime=walltime, rss_gib=rss, peak_rss_gib_sum=peak_sum, peak_rss_gib_max_rank=peak_max)
@@ -262,7 +264,8 @@ class EvaluationLog:
         return call
 
     def summary(self):
-        """A table of the derivative evaluations (rank 0)."""
+        """A table of the derivative evaluations (rank 0). Block iterations: one number per block, with those of the
+        inner GMRES as (+n)."""
         head = ("{:>4s} {:>9s} {:>9s} {:>8s} {:>8s} {:>8s} {:>11s} {:>9s} {:>9s} {:>7s} {:>9s} {:>9s} {:>9s}"
                 .format("eval", "funcs [s]", "derivs[s]", "rhs [s]", "pc [s]", "solve[s]", "block its",
                         "max rel r", "MUMPS MB", "BLR %", "MB/proc", "peak GiB", "rank GiB"))
@@ -275,13 +278,15 @@ class EvaluationLog:
             for t in (r.get("tangent") or [{}]):
                 mumps = t.get("mumps") or {}
                 its = t.get("block_iterations") or []
+                inner = t.get("block_inner_iterations") or [0] * len(its)
                 rel = t.get("relative_true_residuals") or [float("nan")]
                 lines.append("{:>4d} {:>9.1f} {:>9.1f} {:>8.1f} {:>8.1f} {:>8.1f} {:>11s} {:>9.1e} {:>9.0f} {:>7.1f} "
                              "{:>9.0f} {:>9.1f} {:>9.1f}".format(
                                  r["index"], last_functions or float("nan"), r["walltime"],
                                  t.get("rhs_time", float("nan")), t.get("setup_time", float("nan")),
                                  t.get("solve_time", float("nan")),
-                                 "/".join(map(str, its)) + ("+cols" if t.get("fallback_columns") else "")
+                                 "/".join("{}(+{})".format(i, n) if n else str(i) for i, n in zip(its, inner))
+                                 + ("+cols" if t.get("fallback_columns") else "")
                                  if its else str(sum(t.get("iterations", [])) or "-"),
                                  max(rel), mumps.get("mb_total", float("nan")),
                                  100.0 * mumps["entries_blr"] / mumps["entries_full_rank"] if mumps else float("nan"),
@@ -316,6 +321,20 @@ def add_problem_arguments(parser):
     parser.add_argument("--warp-err-tol", type=float, default=5e-4,
                         help="kd-tree pruning tolerance of the IDW warp (IDWarp_jax err_tol; default 5e-4, as on the "
                              "hyperreduction_test branch)")
+    # flow solve
+    parser.add_argument("--limiter", choices=["none", "vanalbada"], default="none",
+                        help="MUSCL limiter (default none: unlimited). The L2 grid needs vanalbada: unlimited, the "
+                             "baseline solve stalls on the high-aspect-ratio cells at the tip's trailing edge")
+    parser.add_argument("--ptc-max-growth", type=float, default=None,
+                        help="largest CFL growth per pseudo-time step (CFLController max_growth, default 2; at least "
+                             "its min_growth, 1.5). 1.5 on the L2 grid")
+    parser.add_argument("--ptc-reject-factor", type=float, default=None,
+                        help="undo a pseudo-time step that raises |R| by more than this factor (CFLController "
+                             "reject_factor, default 10). 2 on the L2 grid")
+    parser.add_argument("--memory-log", default=None, metavar="FILE",
+                        help="log the memory after every phase of the run to this JSON-lines file: resident and "
+                             "proportional size, peak, heap in use and freed but kept, and the matrices and arrays by "
+                             "name (dragonfly_sim/utils/memory_log.py); memory_log_report.py prints it as a table")
     # derivatives
     parser.add_argument("--derivative-mode", choices=["forward", "reverse"], default="forward",
                         help="forward: stored sensitivities from block tangent solves (default); reverse: adjoint")
@@ -347,7 +366,28 @@ def add_problem_arguments(parser):
                         help="solve the tangent right-hand sides one at a time instead of with block GMRES")
     parser.add_argument("--block-restart", type=int, default=40,
                         help="block GMRES restart length in block iterations (default 40); the block basis holds "
-                             "(columns per block) x (restart + 1) vectors")
+                             "(columns per block) x (restart + 1) vectors with --block-variant right, x (2 x restart "
+                             "+ 1) with flexible")
+    parser.add_argument("--block-variant", choices=["right", "flexible"], default=None,
+                        help="HPDDM preconditioning variant of the block GMRES. Both precondition from the right; "
+                             "'flexible' also stores every preconditioned basis vector, about twice the memory. "
+                             "Default: right with --tangent-pc compact (the same iterations as flexible), flexible "
+                             "with the others (right gave wrong convergence with PCHPDDM and stalled with "
+                             "single-precision MUMPS factors) and with --block-inner-iterations, which needs it")
+    parser.add_argument("--block-recycle", type=int, default=0, metavar="K",
+                        help="K > 0: block GCRO-DR (HPDDM bgcrodr) instead of block GMRES. It keeps K block vectors "
+                             "(harmonic Ritz vectors) at every restart and passes them on to the next block of "
+                             "--block-max-columns, so short restarts stagnate less; K must be below --block-restart. "
+                             "Stores 2 K more vectors per column. Every rank solves the same dense eigenproblem of "
+                             "size (columns per block) x --block-restart at each restart, about 1 s at 460, 10 s at "
+                             "900: keep the product below about 900. Default 0: block GMRES")
+    parser.add_argument("--block-inner-iterations", type=int, default=0, metavar="M",
+                        help="M > 0: precondition the block method with up to M iterations of an inner block GMRES on "
+                             "the full Jacobian, itself with the --tangent-pc preconditioner. Few outer iterations "
+                             "remain, so --block-restart can be short (e.g. 10); the inner vectors (M + 1 per column) "
+                             "are discarded after each. Default 0: no inner solve")
+    parser.add_argument("--block-inner-rtol", type=float, default=0.1,
+                        help="relative residual at which the inner block GMRES stops before M iterations (default 0.1)")
     parser.add_argument("--block-max-columns", type=int, default=None,
                         help="right-hand sides per block solve (default: all 45 in one block)")
     parser.add_argument("--block-orthogonalization", choices=["mgs", "cgs"], default="mgs",
@@ -363,6 +403,13 @@ def add_problem_arguments(parser):
     parser.add_argument("--adjoint-pc", choices=["dgmres", "blr", "lu", "asm-lu", "asm-blr", "hpddm", "hpddm-blr"], default="dgmres",
                         help="reverse mode: DGMRES(200) on ASM/ILU(2) of A_UU (default, the hyperreduction_test "
                              "setup) or FGMRES with the MUMPS (BLR) LU of the full Jacobian, global or per ASM subdomain")
+    parser.add_argument("--adjoint-max-it", type=int, default=2000,
+                        help="reverse mode: iteration limit of every adjoint solve (default 2000). On the L2 mesh "
+                             "DGMRES needed 700-950 iterations for most outputs and more than 1000 for the others")
+    parser.add_argument("--adjoint-accept-residual", type=float, default=1e-6,
+                        help="reverse mode: accept an adjoint solve that stops at the iteration limit if its residual "
+                             "norm is at most this (default 1e-6; the solves aim for 1e-9). The tangent solves of the "
+                             "forward mode keep their own limit, see --true-residual-factor")
     # warm-started full-order solves (as on the hyperreduction_test branch)
     parser.add_argument("--ptc-warm-cfl-max", type=float, default=1e4,
                         help="largest initial CFL of a warm-started full-order PTC solve (model.ptc_warm_start_cfl_max; "
@@ -383,6 +430,27 @@ def add_problem_arguments(parser):
 # of A_UU: the reverse mode's default adjoint solver, and forward mode's --tangent-pc dgmres
 DGMRES_KSP_OPTIONS = {"ksp_type": "dgmres", "ksp_gmres_restart": 200, "ksp_dgmres_eigen": 30,
                       "ksp_dgmres_max_eigen": 60, "ksp_pc_side": "right", "ksp_norm_type": "unpreconditioned"}
+
+
+def check_block_arguments(args):
+    """Stop on --block-* arguments that do not go together. Call right after parsing: before the flow solves."""
+    if args.block_recycle < 0 or args.block_inner_iterations < 0:
+        raise SystemExit("--block-recycle and --block-inner-iterations cannot be negative")
+    if args.block_recycle and args.block_recycle >= args.block_restart:
+        raise SystemExit("--block-recycle {} must be below --block-restart {}".format(args.block_recycle,
+                                                                                    args.block_restart))
+    if args.block_inner_iterations and args.block_variant == "right":
+        raise SystemExit("--block-inner-iterations needs --block-variant flexible: the inner solve is a "
+                         "preconditioner that changes from one iteration to the next")
+
+
+def configure_ptc(flow_model, args):
+    """The pseudo-time controller's CFL growth and step rejection (--ptc-max-growth, --ptc-reject-factor); every
+    full-order solve uses them, the retries of --fom-restart included. Call after set_up_sim()."""
+    options = {"max_growth": args.ptc_max_growth, "reject_factor": args.ptc_reject_factor}
+    sim_model = flow_model.sim_model
+    sim_model.ptc_settings = {**sim_model.ptc_settings, **{k: v for k, v in options.items() if v is not None}}
+    PETSc.Sys.Print("Flow solve: MUSCL limiter {}, PTC settings {}".format(sim_model.limiter, sim_model.ptc_settings))
 
 
 def configure_fom_restart(flow_model, args):
@@ -419,15 +487,28 @@ def configure_derivatives(flow_model, args):
         flow_model.forward_preconditioner_operator = operator
         flow_model.forward_ksp_options = options or None
         flow_model.forward_block_krylov = not columns
-        flow_model.forward_block_type = "bgmres"
+        flow_model.forward_block_type = "bgcrodr" if args.block_recycle else "bgmres"
+        flow_model.forward_block_recycle = args.block_recycle
+        flow_model.forward_block_inner_iterations = args.block_inner_iterations
+        flow_model.forward_block_inner_rtol = args.block_inner_rtol
         flow_model.forward_block_restart = args.block_restart
         flow_model.forward_block_max_columns = args.block_max_columns
-        flow_model.forward_block_options = {"ksp_hpddm_orthogonalization": args.block_orthogonalization}
+        variant = args.block_variant or (
+            "right" if args.tangent_pc == "compact" and not args.block_inner_iterations else "flexible")
+        flow_model.forward_block_options = {"ksp_hpddm_orthogonalization": args.block_orthogonalization,
+                                            "ksp_hpddm_variant": variant}
         flow_model.forward_block_true_residual_factor = args.true_residual_factor
         flow_model.forward_warm_start = not args.no_warm_start
+        solver = "block GMRES (HPDDM bgmres, {})".format(variant)
+        if args.block_recycle:
+            solver = "block GCRO-DR (HPDDM bgcrodr, {}, {} recycled block vectors)".format(variant, args.block_recycle)
+        if args.block_inner_iterations:
+            solver += " around an inner block GMRES (at most {} iterations, rtol {:g})".format(
+                args.block_inner_iterations, args.block_inner_rtol)
         PETSc.Sys.Print("Tangent solves: {}, preconditioner of the {} Jacobian, options {}; block restart {}, "
                         "at most {} columns per block, true residual limit {:.1e}, warm start {}".format(
-                            "columns" if columns else "block GMRES (HPDDM bgmres)", operator, options,
+                            "columns" if columns else solver, operator,
+                            options,
                             args.block_restart, args.block_max_columns or "all",
                             args.true_residual_factor * flow_model.linear_residual_accept_limit,
                             not args.no_warm_start))
@@ -442,7 +523,11 @@ def configure_derivatives(flow_model, args):
         flow_model.adjoint_ksp_options = options
         flow_model.adjoint_warm_start = True
     if args.derivative_mode == "reverse":
-        PETSc.Sys.Print("Adjoint solves: {}, options {}".format(args.adjoint_pc, flow_model.adjoint_ksp_options))
+        flow_model.linear_solver_max_it = args.adjoint_max_it
+        flow_model.linear_residual_accept_limit = args.adjoint_accept_residual
+        PETSc.Sys.Print("Adjoint solves: {}, options {}; at most {} iterations, accepted up to a residual norm of "
+                        "{:.1e}".format(args.adjoint_pc, flow_model.adjoint_ksp_options, args.adjoint_max_it,
+                                        args.adjoint_accept_residual))
 
 
 def build_problem(args, comm, tag):
@@ -456,7 +541,11 @@ def build_problem(args, comm, tag):
     # into one hexahedral dolfinx mesh in memory (181,152 cells). The boundary conditions in the file
     # are not used; the wall is found geometrically. wing_vol_L2.cgns and wing_vol_L1.cgns are the
     # finer levels.
+    if args.memory_log:
+        memory_log.enable(comm, args.memory_log)
+    memory_log.mark("Python and imports")
     mesh_from_file, mesh_info = load_dolfinx_mesh(args.mesh, comm, tdim=3)
+    memory_log.mark("mesh read")
     PETSc.Sys.Print("{}: {n_cells} cells, {n_points} nodes from {n_blocks} blocks"
                     .format(os.path.basename(args.mesh), **mesh_info))
 
@@ -575,7 +664,8 @@ def build_problem(args, comm, tag):
                                           filename_suffix="wing_opt_rans_fuelburn_p=0_M=0_77_{}".format(tag),
                                           asm_overlap=1, ilu_levels=2,
                                           model_class=CompressibleRANSModel,
-                                          model_kwargs={'Re': Re, 'T_inf_dim': T_dim},
+                                          model_kwargs={'Re': Re, 'T_inf_dim': T_dim,
+                                                        'limiter': None if args.limiter == 'none' else args.limiter},
                                           derivative_mode=args.derivative_mode,
                                           mesh_warp_err_tol=args.warp_err_tol)
     PETSc.Sys.Print("Mesh warp: full IDW warp, err_tol {:.0e}".format(args.warp_err_tol))
@@ -585,7 +675,8 @@ def build_problem(args, comm, tag):
     csdl_flow_model.max_newton_iterations = 400
     # Linear solves (adjoint and tangent): absolute residual tolerance 1e-9 (the default is 1e-11). The
     # check that rejects a degraded solve (linear_residual_accept_limit) keeps its ten-fold
-    # margin above the tolerance.
+    # margin above the tolerance; in reverse mode configure_derivatives replaces it by
+    # --adjoint-accept-residual.
     csdl_flow_model.linear_solver_atol = 1e-9
     csdl_flow_model.linear_residual_accept_limit = 1e-8
     # Free the solver's matrices after each forward solve and the tangent (adjoint) solver's after each
@@ -596,6 +687,9 @@ def build_problem(args, comm, tag):
     # One solution frame per design (CSDL evaluates each design twice)
     csdl_flow_model.write_once_per_design = True
     csdl_flow_model.set_up_sim()
+    memory_log.add_root("flow", csdl_flow_model)
+    memory_log.mark("flow solver and shape parameterization set up")
+    configure_ptc(csdl_flow_model, args)
     configure_fom_restart(csdl_flow_model, args)
     # The derived-field Jacobians, the dR/dx operator and the cell-centre matrix built once per design
     # (examples/benchmark_adjoint_options.py); the forward mode's right-hand sides use the same dR/dx operator.
@@ -818,6 +912,7 @@ def build_problem(args, comm, tag):
         monitors["D_friction"] = outputs.D_friction
     for var in monitors.values():
         var.save()
+    memory_log.mark("optimization graph recorded")
     sim = csdl.experimental.JaxSimulator(recorder, gpu=False, additional_outputs=list(monitors.values()))
     constraints = (  # name, csdl variable, limit, side (+1 lower bound, -1 upper bound, 0 equality)
         ("L / W_cruise", L_constraint, 1.0, 0.0),
@@ -846,6 +941,7 @@ def main():
                         help="designs_*.npz of another --benchmark-designs run: compare the derivatives")
     parser.add_argument("--out-dir", default="wing_opt_rans_benchmark", help="benchmark JSON / npz directory")
     args = parser.parse_args()
+    check_block_arguments(args)
     comm = MPI.COMM_WORLD
 
     if args.derivative_mode == "forward" and not args.columns and not hpddm_available():

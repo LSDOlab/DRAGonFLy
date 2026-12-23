@@ -46,7 +46,9 @@ def solver_numbers(rec):
     if t:
         its = [i for r in t for i in (r.get("block_iterations") or [])]
         out["iterations"] = sum(its) if its else sum(sum(r.get("iterations", [])) for r in t)
-        out["iterations_per_solve"] = "/".join(str(i) for i in its)
+        inner = [i for r in t for i in (r.get("block_inner_iterations") or [0] * len(r.get("block_iterations") or []))]
+        # the inner GMRES iterations of each block solve as (+n)
+        out["iterations_per_solve"] = "/".join("{}(+{})".format(i, n) if n else str(i) for i, n in zip(its, inner))
         out["fallback_columns"] = sum(len(r.get("fallback_columns") or []) for r in t)
         out["rhs_time"] = sum(r.get("rhs_time", 0.0) for r in t)
         out["setup_time"] = sum(r.get("setup_time", 0.0) for r in t)
