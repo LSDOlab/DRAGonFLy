@@ -213,6 +213,19 @@ class FFDShapeParameterization:
             self._wall_displacement = self.ffd.wall_displacement(self.coefficients())
         return self._wall_displacement
 
+    def control_point_wall_fields(self):
+        """(n_control_points, M_global): the wall displacement per unit motion of
+        each FFD control point (in any one coordinate direction) -- the columns
+        of the FFD basis matrix. Every wall displacement any layer produces is
+        B (C - C0) = sum_j B[:, j] (C_j - C0_j), so these fields, times each
+        coordinate direction, span them all."""
+        ffd = self._require_setup()
+        B = ffd.block.space.compute_basis_matrix(ffd.wall_parametric_coordinates)
+        B = B.toarray() if sps.issparse(B) else np.asarray(B)
+        if B.shape != (ffd.M_global, int(np.prod(ffd.shape))):
+            raise RuntimeError("unexpected FFD basis matrix shape {}".format(B.shape))
+        return np.ascontiguousarray(B.T)
+
     def wall_displacement_jacobian_function(self):
         """A numerical function p -> (W(p), dW/dp) of the flat shape parameter
         vector p (``parameter_vector()``'s layout): the replicated
@@ -221,13 +234,15 @@ class FFDShapeParameterization:
 
         For forward-mode derivatives (DG_windtunnel_model with
         derivative_mode='forward'), which seed the flow solve with the columns
-        of dW/dp. It is built from the csdl graph (csdl.derivative of
-        wall_displacement() with respect to the design variables), so it is
-        exact for any combination of layers, but compiled into a JAX function
-        of its own: the result never enters the optimization graph as a
-        variable, so csdl never differentiates through it. Call inside the
-        recorder, after declare_design_variables(); compiled here, at its first
-        call, not inside a csdl callback. Built once, then cached.
+        of dW/dp. W = B (C(p) - C0) with the FFD basis matrix B
+        (control_point_wall_fields) and the control points C; dC/dp comes from
+        the csdl graph (csdl.derivative of coefficients() with respect to the
+        design variables), so it is exact for any combination of layers, but
+        compiled into a JAX function of its own: the result never enters the
+        optimization graph as a variable, so csdl never differentiates through
+        it. Call inside the recorder, after declare_design_variables();
+        compiled here, at its first call, not inside a csdl callback. Built
+        once, then cached.
         """
         if self._wall_jacobian_function is not None:
             return self._wall_jacobian_function
@@ -235,15 +250,18 @@ class FFDShapeParameterization:
             raise RuntimeError("call declare_design_variables() first")
         from csdl_alpha.backends.jax.graph_to_jax import create_jax_interface
 
-        W = self.wall_displacement()
+        C = self.coefficients()
         variables = list(self.dvs.variables)
-        derivatives = csdl.derivative(W, variables)
+        derivatives = csdl.derivative(C, variables)
         jacobians = [derivatives[v] for v in variables]
         interface = create_jax_interface(
-            variables, [W] + jacobians, csdl.get_current_recorder().get_root_graph(),
+            variables, [C] + jacobians, csdl.get_current_recorder().get_root_graph(),
             device='cpu', name='wall_displacement_jacobian')
         sizes = [int(np.prod(v.shape)) for v in variables]
         offsets = np.concatenate([[0], np.cumsum(sizes)])
+        dim = self.ffd.dim
+        fields = self.control_point_wall_fields()                    # (n_cp, M_global)
+        C0 = np.asarray(self.ffd.baseline_coefficients, dtype=np.float64).reshape(-1, dim)
 
         def evaluate(p):
             p = np.asarray(p, dtype=np.float64).ravel()
@@ -252,10 +270,11 @@ class FFDShapeParameterization:
             values = {v: p[offsets[i]:offsets[i + 1]].reshape(v.shape)
                       for i, v in enumerate(variables)}
             out = interface(values)
-            W_val = np.asarray(out[W], dtype=np.float64).reshape(W.shape)
-            J = np.hstack([np.asarray(out[j], dtype=np.float64).reshape(W_val.size, n)
-                           for j, n in zip(jacobians, sizes)])
-            return W_val, J
+            W = fields.T @ (np.asarray(out[C], dtype=np.float64).reshape(-1, dim) - C0)
+            dC = np.hstack([np.asarray(out[j], dtype=np.float64).reshape(C0.size, n)
+                            for j, n in zip(jacobians, sizes)])
+            J = np.tensordot(fields, dC.reshape(C0.shape + (-1,)), axes=(0, 0))   # (M_global, dim, n_p)
+            return W, J.reshape(W.size, -1)
 
         # compile now, at the design variables' current values
         evaluate(np.concatenate([np.asarray(v.value, dtype=np.float64).ravel() for v in variables]))
