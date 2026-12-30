@@ -14,6 +14,37 @@
   all shape variables are taken at once through the batched warps (`core/idwarp_spmm.py`), or through the reduced
   mesh warp where a design used that. With a `reduced_order_model` the sensitivities replace the full-order adjoints;
   designs the ROM solves keep its reduced adjoint. `examples/wing_opt_rans.py --derivative-mode forward` uses it.
+- `ReducedOrderModel(mode_derivatives=True)`: with forward-mode derivatives, the POD modes' (and the offset's)
+  derivatives towards the current design are computed from the stored state sensitivities and appended to the
+  `local_weighted` basis, and the reduced solve starts from the first-order prediction of the nearest snapshot.
+  `examples/airfoil_opt_rans_pod.py --mode-derivatives` uses it. With `sensitivity_gradients=True` the output
+  derivatives at the ROM's solutions come from the stored sensitivities of the nearest snapshot, with
+  `sensitivity_gradients='reduced'` from the ROM's own tangent equations, with `sensitivity_gradients='full'` from
+  full-order adjoints at the ROM's solution (also without `mode_derivatives`). With
+  `derivative_directions='sensitivity_modes'` the leading modes of the trust-region center's sensitivities take the
+  place of the modes' derivatives (`examples/airfoil_opt_rans_trmm.py --derivative-directions sensitivity_modes`).
+- `StagedROMOptimization`: a run that restarts from a design whose gradients came from the ROM now gets the full-order
+  ones there (before: the problem returned the ROM's from its cache). `restart_on_stall=False` ends a run only when
+  SLSQP returns. `gradient_correction=True` adds the difference between the full-order and the ROM's gradients at the
+  last design with full-order ones to the ROM's gradients (first-order consistency); the values stay the ROM's.
+- `TrustRegionReducedBasis(constraints='sqp', estimate_mode='penalty')`: a term in the ROM's squared relative residual in
+  the subproblem's objective, scaled by the calibrated effectivity, keeps the steps where the ROM is accurate. Without
+  forward-mode derivatives `DG_windtunnel_model.record_rom_residual_gradient` has to be set before the graph is built. `examples/airfoil_opt_rans_trmm.py
+  --error-estimate penalty --delta0 0.01 --delta-max 0.01` uses it.
+- `TrustRegionReducedBasis(constraints='sqp', estimate_mode='constraint')`: the same estimate as a limit, a nonlinear
+  constraint of the subproblem (after Zahr and Farhat, IJNME 2015); `--error-estimate constraint` in the example.
+- `HyperReductionComparison(drive='mdeim')` also drives the plain LSPG ROM, whose basis is rebuilt at every design
+  (before: only `test_space='frozen'`), and works in forward mode.
+- ECSW for the frozen ROM: `HyperReductionComparison(methods=('ecsw',), drive='ecsw')` samples the ROM's equations on a few
+  cells with nonnegative weights, fitted at every freeze (`core/hyper_reduction.py`: `ECSW`, `ECSWFrozenTestSolver`,
+  `RestrictedJacobian.residual`). It stores no Jacobians, unlike MDEIM. `examples/airfoil_opt_rans_trmm.py
+  --hyper-reduction ecsw` uses it, and `examples/wing_opt_rans_pod.py` by default (`--ecsw-tol 1e-3`; before: MDEIM,
+  now `--hyper-reduction mdeim`).
+- `mode_derivatives=True` with `test_space='frozen'`: the frozen basis holds the leading modes of the center's state
+  sensitivities next to the state modes, or, with `derivative_directions='pod_modes'`, those of the derivatives of its POD
+  modes along every parameter.
+- `StagedROMOptimization` takes a ROM with `test_space='frozen'`, and with it ECSW: frozen at the last design with full-order
+  gradients.
 - Reduced-order mesh warp: its training appends each step's snapshots in one batch
   (`SnapshotMatrix.process_and_append_batch`) instead of one at a time. Every single append rotated the whole basis
   and its companion (the interior node motions) into the new singular vectors, so the training's appends cost

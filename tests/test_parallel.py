@@ -16,8 +16,8 @@ import pytest
 
 _CHILD = "DRAGONFLY_PARALLEL_TEST_CHILD"
 HERE = os.path.dirname(os.path.abspath(__file__))
-# The two launches run side by side (conftest.py starts them when the session starts, so they also
-# overlap the serial tests). Two launches rather than one keep each pytest process under MPICH's 2048
+# The launches run side by side (conftest.py starts them when the session starts, so they also
+# overlap the serial tests). Several launches rather than one keep each pytest process under MPICH's 2048
 # communicators: a process that builds hundreds of meshes and matrices leaks them until its garbage
 # is collected -- one launch of every module ran out ("Too many communicators") at the 270th test.
 LAUNCHES = {

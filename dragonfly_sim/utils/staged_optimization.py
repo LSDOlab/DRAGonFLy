@@ -16,6 +16,8 @@ that iterate with the full-order solution and adjoints there, which also become 
 where the ROM failed. From an iterate with full-order values and gradient (a run's start, or a
 design the ROM rejected) a restart would repeat the same step, so the line search goes on there.
 """
+from time import perf_counter
+
 import numpy as np
 from mpi4py import MPI
 
@@ -50,8 +52,12 @@ class StagedROMOptimization:
         stage's previous restart point (its merit, the scaled objective plus merit_weight times
         the scaled constraint violations, is not lower by more than ftol), or the stage has been
         restarted max_stall_restarts times already, the ROM is not accurate enough at this eta: the
-        stage ends at its best full-order evaluated restart point, where the next stage starts (and
-        after the last stage the optimization ends).
+        stage ends at its best full-order evaluated restart point or iterate, where the next stage
+        starts (and after the last stage the optimization ends).
+
+    A ROM with a frozen basis (test_space='frozen') is frozen as in a trust region, at the last design
+    with a full-order solution and gradients, once after every such design (and again when other full-order
+    solutions have been added since), before the first new design it is asked for (_freeze).
 
     SLSQP's quasi-Newton Hessian starts over with every run. maxiter bounds the major iterations
     of all runs together (an aborted run's gradient evaluations count as its iterations),
@@ -67,10 +73,21 @@ class StagedROMOptimization:
         The flow model whose reduced_order_model drives the optimization.
     eta_schedule : sequence of float
         The ROM's eta_threshold per stage, in order.
+    restart_on_stall : bool
+        Whether a shrinking line search ends a run as above (default). False: a run ends only when SLSQP
+        returns, as in project-sandbox/ROMs, and keeps its quasi-Newton Hessian until then.
+    gradient_correction : bool
+        First-order consistency of the gradients (default off). At every design x_k with full-order gradients the
+        ROM, which has just taken that design as a snapshot, is evaluated too, and until the next such design the
+        difference grad_fom(x_k) - grad_rom(x_k) of the objective's and constraints' gradients is added to the ROM's:
+        the corrected gradients are the full-order ones at x_k. The values stay the ROM's: they are solved for at
+        every design with a basis built there, whose change the reduced gradients leave out, so these are not the
+        slopes of the values, and their error is not one of the values either.
     """
 
     def __init__(self, prob, windtunnel, eta_schedule, ftol=1e-6, maxiter=100, max_runs=30, max_stall_restarts=4,
-                 merit_weight=10.0, printer=print, turn_off_outputs=False):
+                 merit_weight=10.0, printer=print, turn_off_outputs=False, restart_on_stall=True,
+                 gradient_correction=False):
         if windtunnel.reduced_order_model is None:
             raise ValueError("StagedROMOptimization needs a windtunnel model with a reduced-order model")
         if len(eta_schedule) == 0:
@@ -86,8 +103,19 @@ class StagedROMOptimization:
         self.merit_weight = merit_weight
         self.printer = printer
         self.turn_off_outputs = turn_off_outputs
+        self.restart_on_stall = restart_on_stall
+        self.gradient_correction = gradient_correction
+        # gradient_correction: (x_k, the objective gradient's correction, the constraint Jacobian's or None)
+        self._correction = None
+        # the design of SLSQP's last gradient when that was the ROM's
+        self._rom_gradient_x = None
+        # a frozen ROM: the last design with full-order gradients and its solution; at which design, with how many
+        # snapshots, the ROM is frozen
+        self._center, self._frozen_at = None, None
         # per run: dict(stage, eta, x0, merit0, eval_idx, reason, iterations, results)
         self.runs = []
+        # (merit, x) of the stage's best restart point or iterate the full-order model evaluated
+        self._best = None
         self.x = None
         self.fun = None
 
@@ -103,13 +131,86 @@ class StagedROMOptimization:
         return f + self.merit_weight * float(np.sum(violation))
 
     def _full_order_start(self, x):
-        """Evaluate x with the full-order model (no ROM solution accepted); its merit."""
+        """Evaluate x with the full-order model (no ROM solution accepted); its merit. A gradient of the ROM
+        that the problem still holds for x is dropped, so that SLSQP's first one there is full-order too."""
+        if self._rom_gradient_x is not None and np.array_equal(x, self._rom_gradient_x):
+            self.prob.warm_x_deriv[:] = np.nan
         eta, self.rom.eta_threshold = self.rom.eta_threshold, 0.0
         try:
             self.prob.check_if_warm_and_run_model(x, force_rerun=True)
         finally:
             self.rom.eta_threshold = eta
         return self.merit()
+
+    def _keep_best(self, merit, x):
+        """Take a full-order evaluated design as the stage's best one if its merit is lower."""
+        if self._best is None or merit < self._best[0]:
+            self._best = (merit, np.array(x, dtype=float))
+
+    def _freeze(self):
+        """Freeze a ROM with test_space='frozen' at the last design with full-order gradients, unless it is frozen there
+        with all snapshots, by evaluating it there (ReducedOrderModel.request_freeze)."""
+        prob, windtunnel, rom = self.prob, self.windtunnel, self.rom
+        if self._center is None or rom.n_snapshots < rom.min_snapshots:
+            return
+        x, solution = self._center
+        if self._frozen_at is not None and self._frozen_at[1] == rom.n_snapshots and np.array_equal(self._frozen_at[0], x):
+            return
+        start, eta = perf_counter(), rom.eta_threshold
+        rom.eta_threshold, windtunnel._fom_design, windtunnel.previous_solution = np.inf, None, solution.copy()
+        rom.request_freeze(1.0 / np.asarray(getattr(prob, 'x_scaler', 1.0), dtype=float))
+        try:
+            prob.check_if_warm_and_run_model(x, force_rerun=True)
+        finally:
+            rom.eta_threshold = eta
+        self._frozen_at = (x, rom.n_snapshots)
+        self.printer("staged optimization: ROM frozen at the last design with full-order gradients, {:.2f} s".format(
+            perf_counter() - start))
+
+    def _corrected(self, compute):
+        """The problem's derivative evaluation `compute` with gradient_correction (class docstring)."""
+        prob, windtunnel = self.prob, self.windtunnel
+
+        def wrapped(x, guess_dict=None, tol_dict=None, force_rerun=False, check_failure=False):
+            new = force_rerun or not np.array_equal(prob.warm_x_deriv, x)
+            compute(x, guess_dict, tol_dict, force_rerun, check_failure)
+            if not windtunnel.last_solve_rom_accepted:
+                if self._correction is None or not np.array_equal(self._correction[0], x):
+                    self._set_correction(x, compute)
+            elif new and self._correction is not None:
+                prob.g_s = prob.g_s + self._correction[1]
+                if self._correction[2] is not None:
+                    prob.j_s = prob.j_s + self._correction[2]
+        return wrapped
+
+    def _set_correction(self, x, compute):
+        """The gradient correction from the full-order gradients the problem holds at x: evaluates the ROM there,
+        then puts the full-order results back."""
+        self._correction, start = None, perf_counter()
+        prob, windtunnel, rom = self.prob, self.windtunnel, self.rom
+        if rom.n_snapshots < rom.min_snapshots:
+            return
+        names = ('_fom_design', 'previous_solution', 'last_solve_rom_accepted', 'last_rom_result')
+        kept = [(prob, n, getattr(prob, n)) for n in ('f_s', 'c_s', 'g_s', 'j_s')] + \
+            [(windtunnel, n, getattr(windtunnel, n)) for n in names]
+        g, J, eta = prob.g_s, prob.j_s, rom.eta_threshold
+        rom.eta_threshold, windtunnel._fom_design = np.inf, None        # the ROM also at the design just solved
+        try:
+            compute(x, force_rerun=True)
+            if windtunnel.last_solve_rom_accepted:
+                self._correction = (np.array(x, dtype=float), g - prob.g_s, None if J is None else J - prob.j_s)
+        finally:
+            rom.eta_threshold = eta
+            rom.discard_adjoint()
+            for owner, name, value in kept:
+                setattr(owner, name, value)
+        if self._correction is not None:
+            self.printer("staged optimization: gradient correction from this design: {:.3e} of {:.3e} (objective, "
+                         "2-norm), {} of {} (constraints), {:.2f} s".format(
+                             np.linalg.norm(self._correction[1]), np.linalg.norm(g),
+                             *(("-", "-") if J is None else (np.array2string(np.linalg.norm(A, axis=1), precision=3)
+                                                              for A in (self._correction[2], J))),
+                             perf_counter() - start))
 
     def _run(self, x0, maxiter):
         """One SLSQP run from x0 at the ROM's current eta: (x, objective, reason, iterations, results);
@@ -126,8 +227,10 @@ class StagedROMOptimization:
             def wrapped(x):
                 new = state['iterate'] is not None and not np.array_equal(x, state['iterate']) and \
                     not any(np.array_equal(x, t) for t, _ in state['trials'])
-                if new and state['iterate_rom'] and state['trials'] and state['trials'][-1][1]:
+                if self.restart_on_stall and new and state['iterate_rom'] and state['trials'] and state['trials'][-1][1]:
                     raise LineSearchStall(state['iterate'])
+                if new and getattr(self.rom, 'test_space', None) == 'frozen':
+                    self._freeze()
                 value = function(x)
                 if new:
                     state['trials'].append((np.array(x, dtype=float), bool(windtunnel.last_solve_rom_accepted)))
@@ -142,6 +245,11 @@ class StagedROMOptimization:
                 # the gradient's (CSDL evaluates the model at x first) or else that of x's evaluation
                 state['iterate'], state['trials'] = np.array(x, dtype=float), []
                 state['iterate_rom'] = bool(windtunnel.last_solve_rom_accepted)
+                self._rom_gradient_x = state['iterate'] if state['iterate_rom'] else None
+                if not state['iterate_rom']:
+                    self._keep_best(self.merit(), x)
+                    if getattr(self.rom, 'test_space', None) == 'frozen':
+                        self._center = (state['iterate'], np.array(windtunnel.previous_solution, copy=True))
                 return value
             return wrapped
 
@@ -161,11 +269,19 @@ class StagedROMOptimization:
 
     def solve(self):
         """Run the stages; returns the final design (scaled design variables), also in self.x."""
+        if not self.gradient_correction:
+            return self._solve()
+        compute = self.prob.check_if_warm_and_compute_derivatives
+        self.prob.check_if_warm_and_compute_derivatives = self._corrected(compute)
+        try:
+            return self._solve()
+        finally:
+            self.prob.check_if_warm_and_compute_derivatives = compute
+
+    def _solve(self):
         comm = self.windtunnel.mesh.mesh.comm
         x = np.array(self.prob.x0, dtype=float)
         stage, iterations, stage_merit, n_runs, stalls = 0, 0, None, 0, 0
-        # (merit, x) of the stage's best restart point (all full-order evaluations)
-        best = None
         while True:
             eta = self.eta_schedule[stage]
             self.rom.eta_threshold = eta
@@ -176,8 +292,7 @@ class StagedROMOptimization:
                 self._record(stage, eta, x, merit0, eval_idx, "non-finite merit", 0)
                 break
             restart = self.runs and self.runs[-1]['reason'] == "stall" and self.runs[-1]['stage'] == stage
-            if best is None or merit0 < best[0]:
-                best = (merit0, np.array(x, dtype=float))
+            self._keep_best(merit0, x)
             if restart and (merit0 > stage_merit - self.ftol or stalls > self.max_stall_restarts):
                 if merit0 > stage_merit - self.ftol:
                     self.printer("staged optimization: restart point merit {:.8f}, not below the stage's previous "
@@ -189,16 +304,16 @@ class StagedROMOptimization:
                                  "there".format(stalls, eta))
                     reason = "restarts"
                 self._record(stage, eta, x, merit0, eval_idx, reason, 0)
-                if not np.array_equal(best[1], x):
-                    self.printer("staged optimization: continuing from the stage's best restart point (merit "
-                                 "{:.8f})".format(best[0]))
-                    x = best[1]
+                if not np.array_equal(self._best[1], x):
+                    self.printer("staged optimization: continuing from the stage's best full-order design (merit "
+                                 "{:.8f})".format(self._best[0]))
+                    x = self._best[1]
                     if stage + 1 == len(self.eta_schedule):
                         # the final design's full-order values (self.fun below)
                         self._full_order_start(x)
                 if stage + 1 == len(self.eta_schedule):
                     break
-                stage, stage_merit, stalls, best = stage + 1, None, 0, None
+                stage, stage_merit, stalls, self._best = stage + 1, None, 0, None
                 continue
             if n_runs >= self.max_runs or iterations >= self.maxiter:
                 self._record(stage, eta, x, merit0, eval_idx, "budget", 0)
@@ -223,7 +338,7 @@ class StagedROMOptimization:
                 continue
             if stage + 1 == len(self.eta_schedule) or iterations >= self.maxiter:
                 break
-            stage, stage_merit, stalls, best = stage + 1, None, 0, None
+            stage, stage_merit, stalls, self._best = stage + 1, None, 0, None
         self.x = x
         # the final design's values: the last run's, or (stopped at a restart point) its full-order ones
         if self.fun is None or self.runs[-1]['reason'] in ("no progress", "restarts", "budget", "non-finite merit"):

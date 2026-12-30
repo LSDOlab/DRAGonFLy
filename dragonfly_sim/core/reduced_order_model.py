@@ -89,6 +89,44 @@ added as snapshots (add_adjoint_snapshot), one per output row:
               adjoints do not crowd them out of the basis as with 'augment', and the primal
               solve and its adjoint both use the concatenated V.
 
+Mode derivatives (mode_derivatives=True, local_weighted only). The forward-mode sensitivities S_i = du/dmu
+at the designs the full-order model solved (DG_windtunnel_model derivative_mode='forward' computes them for
+the optimizer; add_snapshot_sensitivities) say how each snapshot changes towards the design mu of the solve,
+dx_i = S_i (mu - mu_i). From these follow the derivatives of the POD modes of the weighted snapshots (Hay,
+Borggaard and Pelletier 2009; utils/pod_utils.svd_mode_derivatives) and of the offset (core/pod.py
+_set_basis_derivatives), and the basis of the solve is the state basis of ceil(rb_size / 2) vectors with
+those floor(rb_size / 2) derivative directions appended, orthogonalized against it like the adjoint basis of
+'concatenate'. The offset's derivative comes first, then those of the leading modes. This is the approach of
+project-sandbox ROMs/fenicsx-RMshell-plate-thickness-opt-ROM (POD.construct_POD_basis with sensitivities);
+as there, the change of the weighted snapshots includes the slopes of the weights in the distance
+(PODBasis.snapshot_weight_slopes). A snapshot without sensitivities (a rejected trial point of a trust region)
+stays in the state basis, with dx_i = 0; without any sensitivities the basis is the ordinary one of rb_size
+vectors. The solve starts from the first-order prediction x_i + dx_i of the nearest snapshot that has
+sensitivities, or from x_i when that is not physical, projected onto the basis, not
+from the model's state: the reduced residual can have several local minima (a moving shock). Each S_i is kept: (state unknowns) x (parameters) doubles
+per design. The basis holds the state's change along one direction per solve, not each du/dmu_j: it makes the
+ROM's solution more accurate, not its reduced adjoint. sensitivity_gradients=True therefore takes du/dmu at an
+accepted solution from the nearest snapshot's S_i, with no reduced adjoint: dJ/dmu = dJ/dmu|_u + dJ/du(u_r) S_i,
+exact at that snapshot's design and first order in the distance from it. sensitivity_gradients='reduced' solves the
+reduced tangent equations at the solution instead, one right-hand side per parameter (LSPGAdjoint.tangent):
+du/dmu = V da/dmu with Phi^T A V da/dmu = -Phi^T dR/dmu. With V and Phi frozen there as in the reduced adjoint, whose
+transposed system this is, both give the same output derivatives. sensitivity_gradients='full' solves the full-order
+adjoint equations, linearized at the ROM's solution: only the state is the ROM's. Adjoints, not S, since that S would
+serve the gradients only: the snapshots, whose states are all full-order solutions, do not take it.
+With derivative_directions='sensitivity_modes' the floor(rb_size / 2) derivative directions are not those of the POD
+modes towards mu but the leading modes of S_c, the sensitivities at the design whose sensitivities were added last: in
+a trust region the current center, so they belong to the trust region, while the state modes are rebuilt per design.
+They are taken as for test_space='frozen', next.
+With test_space='frozen' (below) there is no single direction, as the frozen basis serves every design of a trust
+region, and at the center itself the changes vanish. By default ('sensitivity_modes') the sensitivities S_k of the
+center then enter themselves: next to at most ceil(rb_size / 2) state vectors, the remaining ones are the leading modes
+(in the inner product W) of the part of S_k diag(steps) outside the state basis, steps_j the relative change the trust
+region allows parameter j (set_parameter_steps, request_freeze). With derivative_directions='pod_modes' they are those
+of the derivatives of the center's POD basis along every parameter, for dx_i = S_i[:, j] steps_j: of the offset and of
+each POD mode times its singular value (PODBasis._set_basis_derivatives). The solves start from the center's first-order
+prediction, and the reduced adjoint is the exact derivative of the frozen ROM; there are no full-order adjoints for a
+frozen dual in forward mode.
+
 adjoint_bases='per_output' ('separate' and 'concatenate') keeps the adjoint snapshots of each output row
 in a snapshot matrix of their own: the adjoints of different outputs can occupy different spaces, and one
 basis of adjoint_rb_size vectors over all of them favours the outputs with the most energy. Every solve
@@ -618,6 +656,58 @@ class LSPGAdjoint:
             raise ValueError("reduced adjoint: S A V is singular to working precision "
                              "(|R_ii| from {:.3e} to {:.3e})".format(diag.min(), diag.max()))
 
+    def tangent(self, model, B):
+        """
+        The forward counterpart of solve(): du/dmu = V da/dmu of the reduced equations at the accepted
+        solution, V and the test basis Phi frozen (Phi^T A V) da/dmu = Phi^T B, for the full-order
+        right-hand sides B = -dR/dmu (this rank's owned rows, one column per parameter). For an output
+        with g = (df/du)^T, g^T du/dmu = -psi^T dR/dmu with solve()'s psi. The model as for solve(),
+        whose factorization it shares. Collective.
+        """
+        if self._R is None:
+            self._factor(model)
+        da = self._solve_tangent(np.asarray(B, dtype=float))
+        if not np.all(np.isfinite(da)):
+            raise ValueError("reduced tangent: non-finite solution")
+        return self.V.getDenseArray() @ da
+
+    def residual_gradient(self, model, B, S=None):
+        """
+        d(eta^2 / 2)/dmu at the accepted solution u_r, eta = ||R|| / ||u|| the ROM's relative residual, for the
+        full-order right-hand sides B = -dR/dmu of tangent(). The state follows the reduced equations with the
+        trial and test bases frozen, so its part comes from one more reduced adjoint, solve() with
+        g = A^T R / ||u||^2 - eta^2 u / ||u||^2; exact for a ROM that is frozen (test_space='frozen'). With S (this rank's
+        rows of du/dmu) the state follows S instead: for a basis with mode_derivatives, whose vectors move with
+        the design. To first order that motion cancels the term in B, so leaving it out gives a gradient of the wrong
+        order in the distance from the snapshot. The model at the solution, as for solve(). Collective.
+        """
+        if self._R is None:
+            self._factor(model)
+        A, u = model.problem._A, self.solution
+        with model.steady_residual():
+            r_norm = model._assemble_physical_residual()
+        r = np.array(model.residual_vec_physical.getArray(), copy=True)
+        x, Atr = A.createVecLeft(), A.createVecRight()
+        x.array[:] = r
+        A.multTranspose(x, Atr)
+        u2 = self.comm.allreduce(float(u @ u), op=MPI.SUM)
+        g = (Atr.array - (r_norm**2 / u2) * u) / u2
+        x.destroy()
+        Atr.destroy()
+        B = np.asarray(B, dtype=float)
+        if S is not None:
+            return self.comm.allreduce(S.T @ g - B.T @ r / u2, op=MPI.SUM)
+        return -self.comm.allreduce(B.T @ (r / u2 - self.solve(model, g)), op=MPI.SUM)
+
+    def _solve_tangent(self, B):
+        """da/dmu; LSPG: (S A V)^T (S A V) da = (S A V)^T S B with S A V = Q R, i.e. R da = Q^T S B."""
+        if self.adjoint_basis is not None:
+            raise ValueError("the reduced tangent needs a ROM without a separate adjoint basis")
+        if self.galerkin:
+            return sp_la.lu_solve(self._lu, self.comm.allreduce(self.V.getDenseArray().T @ B, op=MPI.SUM))
+        SB = B if self.S is None else self.S.getArray(readonly=True)[:, None] * B
+        return sp_la.solve_triangular(self._R, self.comm.allreduce(self._Q.T @ SB, op=MPI.SUM), lower=False)
+
     def _transpose_products(self, model, X):
         """A^T X (this rank's rows), A the Jacobian scaled_jacobian_basis just assembled."""
         A = model.problem._A
@@ -1036,6 +1126,9 @@ class HybridLSPGAdjoint(LSPGAdjoint):
                 self.n_state, self._Phi.shape[1] - self.n_state))
         return psi
 
+    def _solve_tangent(self, B):
+        return sp_la.lu_solve(self._lu, self.comm.allreduce(self._Phi.T @ B, op=MPI.SUM))
+
     def spaces(self):
         return self._Phi, self._Phi[:, self.n_state:]
 
@@ -1091,6 +1184,26 @@ class ReducedOrderModel:
                          parameter_scales. Without a derivative probe feeding
                          set_distance_sensitivities there is no information, and the
                          distance stays unweighted
+
+    Mode derivatives (module docstring; the windtunnel model adds the sensitivities it computes
+    with derivative_mode='forward')::
+
+      mode_derivatives   append the derivatives of the offset and of the leading POD modes, towards
+                         the design of the solve, to the state basis: ceil(rb_size / 2) state and
+                         floor(rb_size / 2) derivative directions (default False), and start the solve
+                         from the first-order prediction of the nearest snapshot. Needs
+                         basis_mode='local_weighted', no adjoint snapshots and no freeze_basis;
+                         with test_space='frozen', leading modes over all parameters (module docstring)
+      derivative_directions   'pod_modes' (default but for test_space='frozen'): as above;
+                         'sensitivity_modes' (default for 'frozen'): the leading modes of the last added
+                         sensitivities, a trust region's center's, instead of the derivatives of the POD
+                         modes, in the slots the state modes leave (module docstring)
+      sensitivity_gradients   False (default): the output derivatives at an accepted solution come from the
+                         ROM's own adjoint. True or 'nearest': du/dmu is taken from the stored
+                         sensitivities of the snapshot nearest to the design (nearest_sensitivities).
+                         'reduced': du/dmu is the ROM's own, from its tangent equations at the solution
+                         (LSPGAdjoint.tangent). 'full': the full-order adjoints linearized at the
+                         solution, one solve per output (no du/dmu, so also without mode_derivatives)
 
     Inner product (default: Euclidean with free-stream state scaling)::
 
@@ -1170,7 +1283,8 @@ class ReducedOrderModel:
                  adjoint_snapshots=None, adjoint_rb_size=None, adjoint_max_rank=None, adjoint_solve=None,
                  test_space='lspg', hybrid_state_test='normal_equations', hybrid_trial='adjoint',
                  paired_update='warm_start', paired_update_rtol=1e-3, paired_update_max_passes=3,
-                 adjoint_bases='shared', freeze_basis=False):
+                 adjoint_bases='shared', freeze_basis=False, mode_derivatives=False,
+                 sensitivity_gradients=False, derivative_directions=None):
         if inner_product not in ('l2', 'euclidean'):
             raise ValueError("inner_product must be 'l2' or 'euclidean', got {!r}".format(inner_product))
         if not (state_scaling is None or isinstance(state_scaling, str) and state_scaling == 'freestream'
@@ -1241,6 +1355,31 @@ class ReducedOrderModel:
             raise ValueError("freeze_basis needs test_space 'lspg' or 'galerkin' and no concatenated basis "
                              "(test_space='frozen' freezes its basis anyway)")
         self.freeze_basis = freeze_basis
+        if mode_derivatives and (basis_mode != 'local_weighted' or adjoint_snapshots is not None or freeze_basis
+                                 or test_space not in ('lspg', 'galerkin', 'frozen')):
+            raise ValueError("mode_derivatives needs basis_mode='local_weighted', test_space 'lspg', 'galerkin' or "
+                             "'frozen', no adjoint_snapshots and no freeze_basis")
+        if sensitivity_gradients and sensitivity_gradients != 'full' and not mode_derivatives:
+            raise ValueError("sensitivity_gradients needs mode_derivatives=True, whose sensitivities it uses "
+                             "(all but 'full')")
+        sensitivity_gradients = 'nearest' if sensitivity_gradients is True else sensitivity_gradients
+        if sensitivity_gradients not in (False, 'nearest', 'reduced', 'full'):
+            raise ValueError("sensitivity_gradients must be False, True, 'nearest', 'reduced' or 'full', got {!r}".format(
+                sensitivity_gradients))
+        if sensitivity_gradients == 'reduced' and test_space == 'frozen':
+            raise ValueError("sensitivity_gradients='reduced' needs test_space 'lspg' or 'galerkin'")
+        if derivative_directions is None:
+            derivative_directions = 'sensitivity_modes' if test_space == 'frozen' else 'pod_modes'
+        if derivative_directions not in ('pod_modes', 'sensitivity_modes'):
+            raise ValueError("derivative_directions must be 'pod_modes' or 'sensitivity_modes', got {!r}".format(
+                derivative_directions))
+        self.mode_derivatives = mode_derivatives
+        self.sensitivity_gradients = sensitivity_gradients
+        self.derivative_directions = derivative_directions
+        # mode_derivatives: {design bytes: this rank's rows of du/dmu} (add_snapshot_sensitivities), and the
+        # last ones added
+        self._snapshot_sensitivities = {}
+        self._last_sensitivities = None
         self.test_space = test_space
         if hybrid_state_test not in ('normal_equations', 'orthonormal'):
             raise ValueError("hybrid_state_test must be 'normal_equations' or 'orthonormal', got {!r}".format(
@@ -1286,7 +1425,7 @@ class ReducedOrderModel:
             raise ValueError("adjoint_max_rank must be at least 1, got {}".format(self.adjoint_max_rank))
         self.adjoint_pod = None
         self.W_dual = None
-        # 'concatenate': the concatenated basis of the last solve (see `basis`)
+        # 'concatenate' and mode_derivatives: the concatenated basis of the last solve (see `basis`)
         self._concatenated_basis = None
         # test_space='hybrid': {n_state, Psi} of the last solve's test basis (hybrid_test_space)
         self._hybrid = None
@@ -1310,11 +1449,12 @@ class ReducedOrderModel:
         # (record_full_order_adjoint)
         self._frozen = None
         self._freeze_requested = False
+        self._parameter_steps = None
         self._full_order_adjoints = {}
         self._dual_recovery = (0, None)
-        # test_space='frozen': a core.hyper_reduction.HyperReductionComparison(drive='mdeim') whose
-        # operators, built at every freeze, give the Newton loop its Jacobian (set by its set_up); None:
-        # the exact Jacobian
+        # a core.hyper_reduction.HyperReductionComparison(drive='mdeim') whose operators, built at every freeze
+        # (test_space='frozen') or for every basis ('lspg'), give the Newton loop its Jacobian (set by its
+        # set_up); None: the exact Jacobian
         self.jacobian_hyper_reduction = None
         # freeze_basis: the frozen state basis, its offset and the adjoint basis (dict, None before the
         # first freeze)
@@ -1355,6 +1495,7 @@ class ReducedOrderModel:
         self.adjoint_pod = self.W_dual = None
         self.adjoint_pods = {}
         self._state_norms = {}
+        self._snapshot_sensitivities = {}
         if self.adjoint_snapshots in ('separate', 'concatenate'):
             if self.W is not None:
                 w = self.W.w.duplicate()
@@ -1458,7 +1599,8 @@ class ReducedOrderModel:
     @property
     def basis(self):
         """The basis of the last solve: the state POD basis, or with 'concatenate' the
-        concatenated state and adjoint basis (with test_space='frozen' the frozen one). Valid until the next
+        concatenated state and adjoint basis, with mode_derivatives the state basis and the
+        derivative directions (with test_space='frozen' the frozen one). Valid until the next
         solve."""
         if self._frozen is not None:
             return self._frozen['V']
@@ -1513,6 +1655,69 @@ class ReducedOrderModel:
             self._state_norms[np.asarray(parameter_vector, dtype=float).tobytes()] = \
                 self._weighted_norm(model.u_vec.x.petsc_vec.getArray(readonly=True), self.W, model)
         return added
+
+    def add_snapshot_sensitivities(self, parameter_vector, S):
+        """The state sensitivities du/dmu at the design of a stored snapshot (mode_derivatives):
+        S (this rank's owned rows, one column per entry of parameter_vector), kept, not copied."""
+        parameter_vector = np.asarray(parameter_vector, dtype=float)
+        if S.shape[1] != parameter_vector.shape[0]:
+            raise ValueError("{} sensitivity columns for {} parameters".format(
+                S.shape[1], parameter_vector.shape[0]))
+        self._changes += 1
+        self._snapshot_sensitivities[self._design_key(parameter_vector)] = self._last_sensitivities = S
+
+    def _design_key(self, design):
+        """The key of a design's sensitivities: the stored design of its snapshot. A design within 1e-10 of a stored
+        one adds no snapshot (SnapshotMatrix._is_duplicate_parameter)."""
+        design = np.asarray(design, dtype=float)
+        near = [mu for mu in self.pod.snapshot_matrix.snapshot_list_parameters if np.linalg.norm(mu - design) <= 1e-10]
+        return min(near, key=lambda mu: np.linalg.norm(mu - design), default=design).tobytes()
+
+    def _snapshot_changes(self, parameter_vector):
+        """{snapshot index: du/dmu_i (mu - mu_i)}, the first-order change of every snapshot that has
+        sensitivities towards the design mu, for the basis derivatives; None without mode_derivatives
+        or any such snapshot."""
+        changes = {}
+        if self.mode_derivatives:
+            for i, mu_i in enumerate(self.pod.snapshot_matrix.snapshot_list_parameters):
+                S = self._snapshot_sensitivities.get(mu_i.tobytes())
+                if S is not None:
+                    changes[i] = S @ (np.asarray(parameter_vector, dtype=float) - mu_i)
+        return changes or None
+
+    def _nearest_snapshot(self, indices):
+        """Of the snapshots `indices`, the nearest to the design of the last basis (a single snapshot has no
+        distance)."""
+        distances = self.pod.snapshot_distances
+        return min(indices, key=lambda i: 0.0 if distances is None else distances[i])
+
+    def nearest_sensitivities(self):
+        """sensitivity_gradients='nearest': this rank's rows of du/dmu at the snapshot nearest to the design of the last
+        solve, among those with sensitivities; None without the option or any sensitivities."""
+        if self.sensitivity_gradients != 'nearest' or self.pod is None:
+            return None
+        stored = {i: self._snapshot_sensitivities[mu_i.tobytes()]
+                  for i, mu_i in enumerate(self.pod.snapshot_matrix.snapshot_list_parameters)
+                  if mu_i.tobytes() in self._snapshot_sensitivities}
+        return stored[self._nearest_snapshot(stored)] if stored else None
+
+    def _set_first_order_start(self, model, changes):
+        """Set the model's state to the first-order prediction x_i + dx_i from the snapshot nearest to the
+        design of the solve among those with sensitivities (`changes`); to that snapshot x_i itself when the prediction is not physical, i.e. has a nonpositive
+        density or pressure (or changes the state by more than its own norm). Collective."""
+        i = self._nearest_snapshot(changes)
+        U, sigma, VT = self.pod.snapshot_matrix.full_SVD_triplet
+        x = model.u_vec.x.petsc_vec
+        x.getArray()[:] = U.getDenseArray() @ (sigma.getArray() * VT.getDenseArray()[:, i])
+        dx = x.duplicate()
+        dx.getArray()[:] = -changes[i]      # positivity_step_length limits x - theta dx
+        physical = model.positivity_step_length(x, dx)[0] == 1.0
+        dx.destroy()
+        if physical:
+            x.getArray()[:] += changes[i]
+        model.u_vec.x.scatter_forward()
+        PETSc.Sys.Print("ROM: starting from snapshot {}{}".format(
+            i, " plus its first-order change" if physical else ": its first-order prediction is not physical"))
 
     def _weighted_norm(self, x_local, weight, model):
         w = None if weight is None else weight.w.getArray(readonly=True)
@@ -1582,16 +1787,23 @@ class ReducedOrderModel:
     # test_space='frozen': the full-order adjoints of this many designs are kept
     FULL_ORDER_ADJOINT_DESIGNS = 4
 
-    def request_freeze(self):
+    def request_freeze(self, parameter_steps=None):
         """test_space='frozen': the next solve freezes the ROM (module docstring) at its design, from the
         model's state at its start (the warm start: the center's full-order solution), with the full-order
         adjoints recorded for that design as the frozen dual. freeze_basis: the next solve builds the state
         and adjoint bases (and the offset) at its design, and later solves keep them until the next freeze:
-        one basis per trust-region iteration."""
+        one basis per trust-region iteration. parameter_steps: how much each entry of the parameter vector may
+        change, up to a common factor, which weighs the sensitivities of mode_derivatives (None: all alike)."""
         if self.test_space != 'frozen' and not self.freeze_basis:
             raise ValueError("request_freeze needs test_space='frozen' or freeze_basis=True")
         self._freeze_requested = True
+        self.set_parameter_steps(parameter_steps)
         self._last_accepted = None
+
+    def set_parameter_steps(self, parameter_steps):
+        """How much each entry of the parameter vector may change, up to a common factor (None: all alike): the
+        scaling of the sensitivities whose leading modes enter the basis (_sensitivity_modes)."""
+        self._parameter_steps = None if parameter_steps is None else np.array(parameter_steps, dtype=float)
 
     def record_full_order_adjoint(self, parameter_vector, outputs, psi_local):
         """test_space='frozen': the full-order adjoint psi (this rank's entries) at design parameter_vector of
@@ -1643,13 +1855,30 @@ class ReducedOrderModel:
             duals[name] = sum((wj / sj) * p for wj, sj, p in zip(w, scale, psis) if wj != 0.0)
         return duals
 
-    def _freeze(self, model, parameter_vector, comm):
-        """Freeze at the model's current state (the solve's warm start) and design. Collective."""
+    def _sensitivity_modes(self, comm, V, S, k):
+        """_modes_outside of the sensitivities S scaled by the parameter steps. Collective."""
+        return self._modes_outside(comm, V, S * self._steps(S.shape[1]), k)
+
+    def _steps(self, n_parameters):
+        return np.ones(n_parameters) if self._parameter_steps is None else self._parameter_steps
+
+    def _modes_outside(self, comm, V, P, k):
+        """This rank's rows of the leading k modes, in the inner product W, of the part of the columns P (changed)
+        outside the W-orthonormal basis V, without those at round-off. Collective."""
+        w = np.ones(P.shape[0]) if self.W is None else self.W.w.getArray(readonly=True)
+        V_local = V.getDenseArray()
+        for _ in range(2):
+            P -= V_local @ comm.allreduce(V_local.T @ (w[:, None] * P), op=MPI.SUM)
+        lam, X = np.linalg.eigh(comm.allreduce(P.T @ (w[:, None] * P), op=MPI.SUM))
+        return P @ X[:, lam > 1e-14 * lam[-1]][:, ::-1][:, :k]
+
+    def _freeze(self, model, parameter_vector, comm, V):
+        """Freeze the basis V (taken over) at the model's current state (the solve's warm start) and design.
+        Collective."""
         if self._frozen is not None:
             for name in ('V', 'mean', 'S'):
                 if self._frozen[name] is not None:
                     self._frozen[name].destroy()
-        V = self.pod.basis.copy()
         mean = None if self.pod.mean is None else self.pod.mean.copy()
         model.set_up_solver()
         S = self.residual_weight(model)
@@ -1677,7 +1906,7 @@ class ReducedOrderModel:
             self.adjoint = None
 
     def _reuse_key(self):
-        return self._changes, self.rb_size, self.adjoint_rb_size
+        return self._changes, self.rb_size, self.adjoint_rb_size, self.mode_derivatives
 
     def reusable_result(self, parameter_vector):
         """
@@ -1700,7 +1929,9 @@ class ReducedOrderModel:
     def solve(self, model, parameter_vector):
         """
         The ROM solution at parameter_vector, starting from the model's
-        current u_vec (projected onto the basis); u_vec holds it afterwards.
+        current u_vec (with mode_derivatives from the first-order prediction
+        of the nearest snapshot), projected onto the basis; u_vec holds it
+        afterwards.
         Returns a ROMResult, or None when there are fewer than min_snapshots
         snapshots. When the solution is accepted, `adjoint` is its adjoint;
         any earlier one is discarded first. Collective.
@@ -1727,7 +1958,12 @@ class ReducedOrderModel:
             return self._solve_frozen_basis(model, parameter_vector, comm, t0)
         concatenate = self.adjoint_snapshots == 'concatenate' and self.n_adjoint_snapshots > 0
         n_adjoint = self.rb_size // 2 if concatenate else 0
-        self._build_state_basis(model, parameter_vector, self.rb_size - n_adjoint)
+        changes = self._snapshot_changes(parameter_vector)
+        n_derivative = self.rb_size // 2 if changes is not None else 0
+        sensitivity_modes = changes is not None and self.derivative_directions == 'sensitivity_modes'
+        self._build_state_basis(model, parameter_vector, self.rb_size - n_adjoint - n_derivative,
+                                snapshot_changes=None if sensitivity_modes else changes,
+                                n_mode_derivatives=0 if sensitivity_modes else n_derivative)
         if self.pod.basis is None or self.pod.basis.getSize()[1] == 0:
             PETSc.Sys.Print("ROM: empty POD basis; skipping the ROM solve")
             return None
@@ -1757,6 +1993,16 @@ class ReducedOrderModel:
                 self.orthonormality = self._orthonormality(comm, self._concatenated_basis.getDenseArray(),
                                                            self.pod.basis.getSize()[1],
                                                            adjoint_basis.getDenseArray())
+        elif changes is not None:
+            with _PROF.phase("rom:basis"):
+                derivatives = self.pod.basis_derivatives if not sensitivity_modes else self._sensitivity_modes(
+                    comm, self.pod.basis, self._last_sensitivities, self.rb_size - self.pod.basis.getSize()[1])
+                self._concatenated_basis = self._concatenate(comm, self.pod.basis, derivatives)
+            PETSc.Sys.Print("ROM basis: {} state + {} {} ({} snapshots with sensitivities) -> {} columns".format(
+                self.pod.basis.getSize()[1], derivatives.shape[1],
+                "modes of the last sensitivities" if sensitivity_modes else "derivative directions", len(changes),
+                self._concatenated_basis.getSize()[1]))
+            self._set_first_order_start(model, changes)
         V = self.basis
 
         model.set_up_solver()
@@ -1776,8 +2022,12 @@ class ReducedOrderModel:
             solver = self.make_solver(HybridLSPGSolver, V, S, self.pod.mean, comm, trial_update=trial_update,
                                       **hybrid_kw)
         else:
-            solver = self.make_solver(GalerkinSolver if self.test_space == 'galerkin' else LSPGSolver, V, S,
-                                      self.pod.mean, comm)
+            hr = self.jacobian_hyper_reduction
+            solver = None if hr is None else hr.lspg_solver(model, self, V, S, comm)
+            hyper_reduced = solver is not None
+            if not hyper_reduced:
+                solver = self.make_solver(GalerkinSolver if self.test_space == 'galerkin' else LSPGSolver, V, S,
+                                          self.pod.mean, comm)
         self.paired_updates = []
         try:
             result = self.run_passes(model, solver, t0)
@@ -1807,6 +2057,9 @@ class ReducedOrderModel:
         if hybrid:
             self.adjoint = HybridLSPGAdjoint(V, S, comm, parameter_vector, result.solution,
                                              accepted=result.accepted, **hybrid_kw)
+            return result
+        if hyper_reduced:
+            self.adjoint = hr.lspg_adjoint(V, S, comm, parameter_vector, result)
             return result
         self.adjoint = LSPGAdjoint(V, S, comm, parameter_vector, result.solution,
                                    accepted=result.accepted, adjoint_basis=adjoint_basis, dual_weight=dual_weight,
@@ -1886,15 +2139,47 @@ class ReducedOrderModel:
         if self._freeze_requested or self._frozen is None:
             if not self._freeze_requested:
                 PETSc.Sys.Print("ROM: test_space='frozen' without a freeze request; freezing at this design")
-            self._build_state_basis(model, parameter_vector, self.rb_size)
-            if self.pod.basis is None or self.pod.basis.getSize()[1] == 0:
+            sensitivities = self._snapshot_sensitivities.get(self._design_key(parameter_vector))
+            n_derivative = 0 if sensitivities is None else self.rb_size // 2
+            pod_modes = n_derivative > 0 and self.derivative_directions == 'pod_modes'
+            changes = None
+            if pod_modes:
+                designs = [mu.tobytes() for mu in self.pod.snapshot_matrix.snapshot_list_parameters]
+                changes = {i: self._snapshot_sensitivities[mu] for i, mu in enumerate(designs)
+                           if mu in self._snapshot_sensitivities}
+            self._build_state_basis(model, parameter_vector, self.rb_size - n_derivative, snapshot_changes=changes,
+                                    n_mode_derivatives=n_derivative)
+            if self.pod.basis is None or (self.pod.basis.getSize()[1] == 0 and sensitivities is None):
                 PETSc.Sys.Print("ROM: empty POD basis; skipping the ROM solve")
                 return None
             self._basis_settings = self._settings_of_last_basis()
-            self._freeze(model, parameter_vector, comm)
+            V, n_state = self.pod.basis, self.pod.basis.getSize()[1]
+            if sensitivities is None:
+                V = V.copy()
+            else:
+                # the slots the state basis cannot fill go to the derivatives
+                k, n_p = self.rb_size - n_state, sensitivities.shape[1]
+                if pod_modes:
+                    P, self.pod.basis_derivatives = self.pod.basis_derivatives, None
+                    P = P * np.repeat(self._steps(n_p), P.shape[1] // n_p)
+                    source = "{} derivatives of the POD basis".format(P.shape[1])
+                    P = self._modes_outside(comm, V, P, k)
+                else:
+                    P = self._sensitivity_modes(comm, V, sensitivities, k)
+                    source = "the center's {} sensitivities".format(n_p)
+                V = self._concatenate(comm, V, P)
+                PETSc.Sys.Print("ROM basis: {} state + {} modes of {}".format(n_state, V.getSize()[1] - n_state, source))
+            self._freeze(model, parameter_vector, comm, V)
             if self.jacobian_hyper_reduction is not None:
                 self.jacobian_hyper_reduction.freeze(model, self, self._frozen)
         frozen = self._frozen
+        center = frozen['design']
+        key = self._design_key(center)
+        sensitivities = self._snapshot_sensitivities.get(key)
+        if sensitivities is not None:
+            i = [mu.tobytes() for mu in self.pod.snapshot_matrix.snapshot_list_parameters].index(key)
+            self._set_first_order_start(
+                model, {i: sensitivities @ (np.asarray(parameter_vector, dtype=float) - center)})
         S = frozen['S'].copy()
         hr = self.jacobian_hyper_reduction
         solver = None if hr is None else hr.frozen_solver(self, frozen, S, comm)
@@ -1907,7 +2192,7 @@ class ReducedOrderModel:
             raise
         self.last_solver = solver
         self.adjoint = FrozenTestAdjoint(frozen['V'], S, comm, parameter_vector, result.solution,
-                                         accepted=result.accepted, T=frozen['T'], duals=frozen['duals'])
+                                         accepted=result.accepted, T=solver.T, duals=frozen['duals'])
         return result
 
     def _orthonormality(self, comm, V, n_state, Psi):
@@ -1961,7 +2246,7 @@ class ReducedOrderModel:
         self._combined_adjoint_basis = petsc_dense_from_local_block(comm, Q)
         return self._combined_adjoint_basis
 
-    def _build_state_basis(self, model, parameter_vector, rb_size):
+    def _build_state_basis(self, model, parameter_vector, rb_size, **kwargs):
         with _PROF.phase("rom:basis"):
             self.pod.construct_basis(rb_size=rb_size,
                                      local_parametervector=np.asarray(parameter_vector, dtype=float),
@@ -1970,9 +2255,9 @@ class ReducedOrderModel:
                                      n_nonzero_weights=self.n_nonzero_weights,
                                      cubic_cutoff=self.cubic_cutoff,
                                      layout_vec=model.u_vec.x.petsc_vec,
-                                     warm_start=model.u_vec.x.petsc_vec)
+                                     warm_start=model.u_vec.x.petsc_vec, **kwargs)
 
-    # an adjoint direction is dropped from the concatenated basis when less than this fraction of
+    # an adjoint (or derivative) direction is dropped from the concatenated basis when less than this fraction of
     # it (in the W-norm) lies outside the span of the state basis
     CONCATENATION_RTOL = 1e-8
 
@@ -2082,7 +2367,8 @@ class ReducedOrderModel:
         Gram-Schmidt passes, for round-off) and then W-orthonormalized, so that both blocks
         are orthonormal and mutually orthogonal (V^T W V = I, which the restriction
         a = V^T W (u - mean) needs). Adjoint directions with no part outside the state basis
-        (CONCATENATION_RTOL) are dropped.
+        (CONCATENATION_RTOL) are dropped. The derivative directions of mode_derivatives are
+        appended the same way.
         """
         Vs = V_state.getDenseArray()
         if V_adjoint is None:
@@ -2207,3 +2493,4 @@ class ReducedOrderModel:
                 obj.destroy()
         self.adjoint_pod = self.W_dual = self._concatenated_basis = self._combined_adjoint_basis = None
         self.adjoint_pods = {}
+        self._snapshot_sensitivities = {}

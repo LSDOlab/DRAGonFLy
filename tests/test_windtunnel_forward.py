@@ -285,12 +285,14 @@ def test_failed_warm_start_is_solved_again(in_tmp_dir, mode):
     u, converged, _ = wt.solve_forward()
     assert wt.sim_model.max_newton_iterations == 2
     assert wt.sim_model.ptc_settings == settings and wt.sim_model.ptc_warm_start
+    rank0 = wt.mesh.mesh.comm.rank == 0          # (the data store is kept on rank 0)
     if mode is None:
-        assert not converged and wt.fom_restarts == 0 and wt.data_store.fom_restarts == []
+        assert not converged and wt.fom_restarts == 0 and (not rank0 or wt.data_store.fom_restarts == [])
         return
     assert converged and wt.fom_restarts == 1
-    (record,) = wt.data_store.fom_restarts
-    assert record[1] == mode and record[3]
+    if rank0:
+        (record,) = wt.data_store.fom_restarts
+        assert record[1] == mode and record[3]
     # the retry's first step: the first CFL after the failed attempt's 2 steps
     first_retry_cfl = seen[2]
     assert first_retry_cfl == (wt.fom_restart_cfl0 if mode == "warm" else 5.0), seen[:4]

@@ -40,7 +40,7 @@ L, D and the two moments; the fuel model and the geometry are exact CSDL):
   around the center. The ROM's calibrated relative error estimate (its residual) is reported but does not cut
   the step (--error-estimate diagnostic; 'bound' cuts it back to q <= delta as in Algorithm 1). The full-order model at the result decides by the ratio rho of the actual to the predicted decrease
   of the L1 merit whether it becomes the next center; every converged full-order solve, accepted or rejected,
-  is also a snapshot of the state basis and of the MDEIM (the log prints the counts after each). Only an
+  is also a snapshot of the state basis (the log prints the counts after each). Only an
   accepted trial point gets its full-order adjoints, once accepted (--trial-adjoints accepted): a rejected one needs
   only its values, and its adjoints took ~35% of test5's time. The lift
   equality goes to SLSQP as an equality. The merit weight starts at --merit-weight (2) and moves toward 1.5 x
@@ -66,11 +66,18 @@ L, D and the two moments; the fuel model and the geometry are exact CSDL):
   steps were 0.03-0.1, 8 of 16 rejections came right after a tripling and the steps of 0.25 failed badly. A trial point's full-order solve gets at most 60
   pseudo-transient steps (--trial-max-steps); a failed one sets the box to 0.25 times its step
   (--radius-shrink-failed).
-- --hyper-reduction mdeim (the default) gives the ROM's Newton loop the Jacobian of an MDEIM
-  (core/hyper_reduction.py, HyperReductionComparison drive='mdeim'), trained on the Jacobians of the
-  full-order Newton iterates and rebuilt at every center like the ROM's basis. The residual and the frozen
-  test basis stay exact, so the ROM's solutions and adjoints are those without it; each Newton iteration
-  assembles the Jacobian on a few dozen sampled cells instead of on the whole mesh.
+- --hyper-reduction ecsw (the default) samples the ROM's equations on a few cells with nonnegative weights
+  (energy-conserving sampling and weighting, Farhat et al.; core/hyper_reduction.py, HyperReductionComparison
+  drive='ecsw'). The weights are fitted once per center, to the frozen test basis there, until their relative
+  misfit is below --ecsw-tol; the number of cells follows from that. Every ROM solve until the next center
+  assembles the residual and the Jacobian on those cells only. This changes the ROM's solution away from the
+  center, unlike an MDEIM; the adjoints are the exact ones of the sampled equations, and the outputs' correction
+  with the center's adjoints still reads the residual of the whole mesh. The default 1e-3 is a conservative
+  choice for the first runs in 3D; in the airfoil runs 3e-3 was the best of 1e-2, 3e-3 and 1e-3 (reports/ecsw).
+- --hyper-reduction mdeim gives the ROM's Newton loop the Jacobian of an MDEIM (drive='mdeim') instead, trained
+  on the Jacobians of the full-order Newton iterates and rebuilt at every center like the ROM's basis. The
+  residual and the frozen test basis stay exact, so the ROM's solutions and adjoints are those without it. It
+  stores whole Jacobians (see Memory).
 
 The local_weighted basis weights the snapshots by their distance to the center. The shape variables and alpha
 have very different units and influence, so a total-derivative probe (utils/dv_sensitivity.py) reads the
@@ -106,13 +113,16 @@ the warp added to the basis. --warp-rom-tol optionally also limits the estimated
 The seeding costs ~50 + 2 x 43 + 10 ~ 150 warps on the first evaluation (--warp-rom-seed-one-sided: ~100); the
 wall rows stay exact either way, and the warp summary at the end gives the counts and times.
 
-    OMP_NUM_THREADS=1 mpirun -n 8 python wing_opt_rans_pod.py [--hyper-reduction {mdeim,none}] [--rb-size 20]
-        [--mesh-warp {full,rom}] [--warp-err-tol 5e-4]
+    OMP_NUM_THREADS=1 mpirun -n 8 python wing_opt_rans_pod.py [--hyper-reduction {ecsw,mdeim,none}] [--ecsw-tol 1e-3]
+        [--rb-size 20] [--mesh-warp {full,rom}] [--warp-err-tol 5e-4]
 
 The trust-region iterations are stored in data_store.trust_region_iterations, and the DataStore in
 Result_dicts/TRRB_<suffix>.npy (also when the run stops early).
 
-Memory. An MDEIM snapshot is the whole Jacobian, vec(S A): the condensed RANS Jacobian couples every cell to the
+Memory. ECSW stores no Jacobian: its training matrix has one column per cell and k (k + 1) / 2 + 1 rows for k basis
+vectors (six times as many below 14 vectors), at most ~0.8 GB over all ranks on the L3 grid up to 30 vectors, and
+exists during the fit only.
+With --hyper-reduction mdeim a snapshot is the whole Jacobian, vec(S A): the condensed RANS Jacobian couples every cell to the
 cells two facets away (25 for an interior hex), ~900 nonzeros per cell, ~1.6e8 on the L3 grid (estimated), so
 ~1.3 GB per snapshot over all ranks. The stored basis holds --mdeim-max-rank of them (twice that while a snapshot
 is added), the harvest buffer --mdeim-snapshots-per-solve + 1, and building the operators one more (plus its
@@ -294,13 +304,19 @@ if __name__ == '__main__':
                         help="the state basis built at every center: local weighted about the center (default) "
                              "or the global POD basis of the snapshots")
     parser.add_argument("--rb-size", type=int, default=20, help="state basis vectors, at most (default 20)")
-    parser.add_argument("--hyper-reduction", choices=["mdeim", "none"], default="mdeim",
-                        help="the Jacobian of the ROM's Newton loop from an MDEIM (default) or exact")
-    parser.add_argument("--mdeim-modes", type=int, default=4, help="MDEIM basis width (default 4)")
+    parser.add_argument("--hyper-reduction", choices=["ecsw", "mdeim", "none"], default="ecsw",
+                        help="the ROM's equations on a few weighted cells, fitted at every center (ecsw, default), on "
+                             "all cells with the Jacobian of the Newton loop from an MDEIM (mdeim), or on all cells "
+                             "with the exact Jacobian (none)")
+    parser.add_argument("--ecsw-tol", type=float, default=1e-3,
+                        help="--hyper-reduction ecsw: relative misfit of the cell weights (default 1e-3); a smaller one "
+                             "takes more cells")
+    parser.add_argument("--mdeim-modes", type=int, default=4, help="--hyper-reduction mdeim: basis width (default 4)")
     parser.add_argument("--mdeim-max-rank", type=int, default=6,
-                        help="MDEIM stored snapshot rank (default 6; memory, see the module docstring)")
+                        help="--hyper-reduction mdeim: stored snapshot rank (default 6; memory, see the module docstring)")
     parser.add_argument("--mdeim-snapshots-per-solve", type=int, default=1,
-                        help="Newton Jacobians harvested per full-order solve, besides the converged one (default 1)")
+                        help="--hyper-reduction mdeim: Newton Jacobians harvested per full-order solve, besides the "
+                             "converged one (default 1)")
     parser.add_argument("--delta0", type=float, default=0.1,
                         help="initial trust region: the ROM's estimated relative error (default 0.1)")
     parser.add_argument("--radius-scaling", choices=["gradient", "uniform"], default="uniform",
@@ -468,11 +484,16 @@ if __name__ == '__main__':
     rom = ReducedOrderModel(rb_size=args.rb_size, basis_mode=args.basis, max_rank=80, eta_threshold=0.0,
                             min_snapshots=1, test_space='frozen', **weighting)
 
-    # The MDEIM driving the ROM's Newton loop; its basis follows the ROM's (local_weighted about the center).
-    # The memory of its Jacobian-sized snapshots sets n_modes, max_rank and the harvest (module docstring)
-    hyper_reduction = HyperReductionComparison(
-        methods=("mdeim",), drive="mdeim", mdeim_n_modes=args.mdeim_modes, mdeim_max_rank=args.mdeim_max_rank,
-        mdeim_max_snapshots_per_solve=args.mdeim_snapshots_per_solve) if args.hyper_reduction == "mdeim" else None
+    # The hyper-reduction driving the ROM's Newton loop (module docstring): the ECSW cell weights, fitted at every
+    # center, or the MDEIM, whose basis follows the ROM's (local_weighted about the center) and whose
+    # Jacobian-sized snapshots limit n_modes, max_rank and the harvest
+    hyper_reduction = None
+    if args.hyper_reduction == "ecsw":
+        hyper_reduction = HyperReductionComparison(methods=("ecsw",), drive="ecsw", ecsw_tol=args.ecsw_tol)
+    elif args.hyper_reduction == "mdeim":
+        hyper_reduction = HyperReductionComparison(
+            methods=("mdeim",), drive="mdeim", mdeim_n_modes=args.mdeim_modes, mdeim_max_rank=args.mdeim_max_rank,
+            mdeim_max_snapshots_per_solve=args.mdeim_snapshots_per_solve)
 
     mesh_warp_kwargs = make_mesh_warp_kwargs(args)
     PETSc.Sys.Print("Mesh warp: {}, err_tol {:.0e}".format(
@@ -485,7 +506,7 @@ if __name__ == '__main__':
                                           poly_order=poly_o, gamma=1.4,
                                           filename_suffix="wing_opt_rans_fuelburn_trrb_frozen_{}{}{}{}_L3mesh_p=0_M=0_77_backup".format(
                                               args.basis, args.rb_size,
-                                              "_mdeim" if hyper_reduction is not None else "",
+                                              "" if hyper_reduction is None else "_" + args.hyper_reduction,
                                               "_romwarp" if args.mesh_warp == "rom" else "")
                                           + "_warptol{:.0e}".format(args.warp_err_tol),
                                           asm_overlap=1, ilu_levels=2,
@@ -494,7 +515,7 @@ if __name__ == '__main__':
                                           reduced_order_model=rom,
                                           # no comparison of the ROM adjoints with full-order ones (it would
                                           # cost a full-order adjoint per output row of every ROM gradient);
-                                          # the phase breakdown (assembly, linear solves, ROM, MDEIM) of every
+                                          # the phase breakdown (assembly, linear solves, ROM, hyper-reduction) of every
                                           # solve is stored in the DataStore
                                           compute_all_adjoint_errors=False,
                                           profile_phases=True,
@@ -799,8 +820,9 @@ if __name__ == '__main__':
                                    data_store_file=data_store_file if args.write_every_iteration else None,
                                    printer=PETSc.Sys.Print)
 
-    PETSc.Sys.Print("Solving optimization problem (TR-RB, frozen {} ROM of {} vectors, {} Jacobian)...".format(
-        args.basis, args.rb_size, "MDEIM" if hyper_reduction is not None else "exact"))
+    PETSc.Sys.Print("Solving optimization problem (TR-RB, frozen {} ROM of {} vectors, {})...".format(
+        args.basis, args.rb_size, {"ecsw": "ECSW cells, misfit {:.0e}".format(args.ecsw_tol),
+                                   "mdeim": "MDEIM Jacobian", "none": "exact Jacobian"}[args.hyper_reduction]))
     try:
         trrb.solve()
         PETSc.Sys.Print("Trust-region iterations:\n" + trrb.summary())

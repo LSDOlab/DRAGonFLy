@@ -253,6 +253,9 @@ class DataStore():
                 setattr(self, name, [])
         self.DEIM_outputs = {}
         self.MDEIM_outputs = {}
+        # drive='ecsw', one per freeze: (eval_idx, {driving, misfit, sampled_cells, assembled_cells,
+        # total_cells, offline_walltime})
+        self.ecsw_operator_info = []
 
         # Number of DoFs in simulation
         self.fe_dofs = 0

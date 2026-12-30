@@ -112,6 +112,43 @@ def tsqr(comm, X_local):
     return Q1 @ Q2[rank * k:(rank + 1) * k, :], R
 
 
+def svd_mode_derivatives(base_svd, G, k_max):
+    """
+    The derivatives of the leading k_max left singular vectors ("modes") of a
+    snapshot matrix X for a given change dX of it, by the method of snapshots
+    (Hay, Borggaard and Pelletier, J. Fluid Mech. 629, 2009). X is given as
+    X = Q K with Q orthonormal and K small, `base_svd` = (U, s, VT) is the SVD
+    of K (positive singular values only) and G = Q^T dX.
+
+    Returns (A, C), the small factors of the mode derivatives:
+    dU = dX A + Q C.
+
+    Adapted from test_compute_SVD_derivatives_petsc of project-sandbox
+    (ROMs/fenicsx-RMshell-plate-thickness-opt-ROM/POD_utils.py). With
+    B = X^T X and lam_k = s_k^2, that solves for the change of the right
+    singular vectors and forms the modes' from it::
+
+        (B - lam_k I) dv_k = -(dB - dlam_k I) v_k,   dv_k . v_k = 0
+        du_k = (dX v_k + X dv_k) / s_k - u_k dlam_k / (2 lam_k)
+
+    Here the system is solved in the eigenbasis of B, the right singular
+    vectors in VT: B itself would square the condition number of X, and the
+    singular values of weighted snapshots span many decades.
+    """
+    U, s, VT = base_svd
+    F = U.T @ G @ VT.T
+    C = np.zeros((s.shape[0], k_max))
+    for k in range(k_max):
+        # v_j^T dB v_k, and dv_k in the basis v_j; equal singular values have no
+        # derivative along each other
+        dB_k = s[k] * F[k, :] + s * F[:, k]
+        gap = (s[k] - s) * (s[k] + s)
+        dv_k = np.divide(dB_k, gap, out=np.zeros_like(gap), where=gap != 0.0)
+        C[:, k] = s * dv_k / s[k]
+        C[k, k] = -F[k, k] / s[k]
+    return VT[:k_max].T / s[:k_max], U @ C
+
+
 class DiagonalWeight:
     """
     A diagonal inner-product weight W = diag(w) with the `.mult(x, y)` that
@@ -199,6 +236,14 @@ def basis_size_floor(accepted_distnorm, rb_size, spread, margin_scale=1e-3):
     if larger.size:
         floor = max(floor, larger[0])
     return floor
+
+
+def cubic_weight_slopes(parameter_distnorm, min_dist, dist_hat):
+    """dw/dd of cubic_weights at fixed min_dist and dist_hat, zero beyond dist_hat."""
+    t = (parameter_distnorm - min_dist) / (dist_hat - min_dist)
+    slopes = 6.0 * t * (t - 1.0) / (dist_hat - min_dist)
+    slopes[parameter_distnorm > dist_hat] = 0.
+    return slopes
 
 
 def cubic_weights(parameter_distnorm, min_dist, dist_hat):

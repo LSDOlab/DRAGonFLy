@@ -206,9 +206,10 @@ records which method each design used.
 With a `reduced_order_model`, the stored sensitivities replace the full-order adjoints: a design the full-order model
 solved is answered from them, and a design whose ROM solution was accepted keeps the ROM's own adjoint. The options
 that need the full-order adjoints themselves raise `NotImplementedError` in forward mode: `adjoint_snapshots` and
-`test_space='frozen'` of the ROM (the setup of `examples/wing_opt_rans_pod.py`), `hyper_reduction`, and
+`test_space='frozen'` of the ROM without `mode_derivatives`, the `hyper_reduction` comparison (not `drive='mdeim'`), and
 `compute_all_adjoint_errors`. `examples/wing_opt_rans.py --derivative-mode forward` runs the full-order optimization
-with it.
+with it. `ReducedOrderModel(mode_derivatives=True)` also builds its basis from the sensitivities: see "Mode
+derivatives" in [Reduced-order modeling](reduced_order_modeling.md).
 
 ## Forward analysis (no shape variables)
 Leave out the shape parameterization: `set_up_sim()` then builds no FFD block and no mesh warper

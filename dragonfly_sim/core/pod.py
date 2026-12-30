@@ -22,6 +22,11 @@ warm-start solution of the current solve. Since the snapshots exist only as
 their SVD S = U Sigma VT, c is taken in the span of U, c = U g, and
 subtracting it from every weighted column is the rank-one update
 Sigma VT diag(w) - g (1^T diag(w)) of the small factor: only that changes.
+
+The local_weighted basis also has a derivative (construct_basis
+snapshot_changes, PODBasis.basis_derivatives): how its modes and its offset
+change when each snapshot x_i moves by a given dx_i, e.g. along its
+sensitivities towards the current design, dx_i = du/dmu (mu - mu_i).
 """
 import warnings
 from copy import deepcopy
@@ -36,7 +41,8 @@ from petsc4py import PETSc
 from dragonfly_sim.utils.pod_utils import (petsc_dense_from_local_block,
                                            petsc_small_mat_from_numpy, petsc_small_vec_from_numpy,
                                            petsc_small_mat_to_numpy, cubic_dist_hat,
-                                           cubic_dist_hat_fixed, basis_size_floor, cubic_weights)
+                                           cubic_dist_hat_fixed, basis_size_floor, cubic_weights,
+                                           cubic_weight_slopes, svd_mode_derivatives)
 
 
 class SnapshotMatrix:
@@ -634,11 +640,17 @@ class PODBasis:
         self.mean = None
         self.companion_basis = None   # L basis (companion snapshots only)
         self.companion_mean = None    # L mean (companion snapshots and centering only)
+        # construct_basis(snapshot_changes=...): this rank's rows of the derivatives of the offset
+        # (first column, with centering) and of the leading modes; else None
+        self.basis_derivatives = None
         # ||u0 - U U^T W u0||_W / ||u0||_W of the last warm-start centring
         self.warm_start_span_residual = None
         # the local_weighted weights of the last basis, one per accepted snapshot
-        # (column of VT), summing to 1; None after a global (or one-snapshot) basis
-        self.snapshot_weights = None
+        # (column of VT), summing to 1, and the distances they come from (None with given weights);
+        # None after a global (or one-snapshot) basis
+        self.snapshot_weights = self.snapshot_distances = None
+        # with snapshot_changes: the weights' derivative term (_local_weighted_snapshot_weights)
+        self.snapshot_weight_slopes = None
 
     @property
     def subtract_mean(self):
@@ -646,15 +658,16 @@ class PODBasis:
 
     def _warm_start_projection(self, warm_start, U, Sig_np, VT_np):
         """
-        g = U^T W u0: the coordinates in U of the W-orthogonal projection of
-        `warm_start` (a Vec in the state layout) onto the snapshot span, the
+        (g, x), g = U^T W u0: the coordinates in U of the W-orthogonal projection
+        of `warm_start` (a Vec in the state layout) onto the snapshot span, the
         offset U g. One projection onto U is the only full-order work.
 
-        The snapshot least-squares fit of the warm start, the minimum-norm x
-        with (Sigma VT) x = g (so S x = U g), is only logged: x grows like
-        g / sigma_min when the warm start is not a well-scaled combination of
-        the snapshots, and centring through it loses ~eps cond(Sigma) in
-        relative accuracy; through g it does not depend on Sigma. Collective.
+        x is the snapshot least-squares fit of the warm start, the minimum-norm
+        x with (Sigma VT) x = g (so S x = U g), for the log and for the offset's
+        derivative (basis_derivatives) only: x grows like g / sigma_min when the
+        warm start is not a well-scaled combination of the snapshots, and
+        centring through it loses ~eps cond(Sigma) in relative accuracy; through
+        g it does not depend on Sigma. Collective.
         """
         sm = self.snapshot_matrix
         U_local = U.getDenseArray()
@@ -681,7 +694,7 @@ class PODBasis:
             PETSc.Sys.Print("WARNING: the warm start lies outside the snapshot span (relative W-norm "
                             "residual {:.3e} > {:.1e}); the offset is its projection onto the span".format(
                                 resid, self.WARM_START_SPAN_TOL))
-        return g
+        return g, x
 
     def _set_basis_from_product(self, U_local, M):
         """
@@ -725,7 +738,7 @@ class PODBasis:
 
     def _local_weighted_snapshot_weights(self, local_parametervector, weightfunction,
                                          parameter_weights, n_nonzero_weights, rb_size,
-                                         cubic_cutoff=None):
+                                         cubic_cutoff=None, with_slopes=False):
         """
         Partition-of-unity weights over the accepted snapshots (one per column
         of VT), from the distances between their parameter vectors and
@@ -733,13 +746,18 @@ class PODBasis:
         part in the distance weighting like accepted ones, and their weight is
         then redistributed onto the accepted snapshots that reconstruct them.
 
+        with_slopes: also set snapshot_weight_slopes, (sum - w) / sum^2 dw/dd with the raw
+        weights w and their slopes in the distance d (the distance range and support fixed):
+        the weights' derivative as project-sandbox's POD.construct_POD_basis takes it. The
+        duplicate-parameter snapshots then take no part.
+
         Returns (weights, distances of the accepted snapshots).
         """
         sm = self.snapshot_matrix
         sm.construct_snapshot_parameter_array()
         n_snapshots = sm.n_snapshots
         rejected = sm.rejected_snapshot_parameters
-        n_rej = len(rejected)
+        n_rej = 0 if with_slopes else len(rejected)
         params = sm.snapshot_parameter_array
         if n_rej > 0:
             params = np.vstack([params, np.vstack(rejected)])
@@ -758,6 +776,7 @@ class PODBasis:
             PETSc.Sys.Print("All snapshots are equidistant from the query point (distance {:.6e}); "
                             "using uniform snapshot weights.".format(min_dist))
             snapshot_weights = np.ones_like(parameter_distnorm)
+            slopes = np.zeros_like(parameter_distnorm)
         elif weightfunction == "Cubic":
             if cubic_cutoff is not None:
                 # c sets the support radius, but never below the radius that
@@ -775,16 +794,20 @@ class PODBasis:
                 k_target = rb_size if n_nonzero_weights is None else n_nonzero_weights
                 dist_hat = cubic_dist_hat(parameter_distnorm, min_dist, max_dist, k_target)
             snapshot_weights = cubic_weights(parameter_distnorm, min_dist, dist_hat)
+            slopes = cubic_weight_slopes(parameter_distnorm, min_dist, dist_hat)
         elif weightfunction == "Linear":
             avg_dist = (3 * min_dist + max_dist) / 4
             snapshot_weights = avg_dist / (avg_dist - min_dist) - parameter_distnorm / (avg_dist - min_dist)
             snapshot_weights[snapshot_weights < 0.] = 0.
+            slopes = np.where(snapshot_weights > 0., -1.0 / (avg_dist - min_dist), 0.)
         elif weightfunction == "Quadratic":
             denominator = max_dist**2 - min_dist**2
             snapshot_weights = max_dist**2 / denominator - parameter_distnorm**2 / denominator
+            slopes = -2.0 * parameter_distnorm / denominator
         elif weightfunction == "InverseDistance":
             inv = 1.0 / parameter_distnorm**2
             snapshot_weights = inv / inv.max()
+            slopes = -2.0 * snapshot_weights / parameter_distnorm
         else:
             raise ValueError("weightfunction must be one of {}, got {!r}".format(
                 self.WEIGHT_FUNCTIONS, weightfunction))
@@ -799,12 +822,14 @@ class PODBasis:
             # push an accepted snapshot's total below zero
             w_acc[w_acc < 0.] = 0.
 
+        if with_slopes:
+            self.snapshot_weight_slopes = (w_acc.sum() - w_acc) / w_acc.sum()**2 * slopes
         return w_acc / np.sum(w_acc), parameter_distnorm[:n_snapshots]
 
     def construct_basis(self, rb_size=10, local_parametervector=None, parameter_weights=None,
                         weightfunction='Cubic', n_nonzero_weights=None, cubic_cutoff=None,
                         return_distance_norms=False, layout_vec=None, warm_start=None,
-                        snapshot_weights=None):
+                        snapshot_weights=None, snapshot_changes=None, n_mode_derivatives=0):
         """
         (Re)build self.basis from the current snapshot SVD; with no snapshots
         self.basis becomes None.
@@ -833,6 +858,12 @@ class PODBasis:
                                  (one per column of VT, nonnegative): e.g. those
                                  of another basis over the same designs
                                  (core/hyper_reduction.py)
+          snapshot_changes       {snapshot index (column of VT): this rank's rows
+                                 of its change dx_i}: also compute the basis
+                                 derivatives, up to n_mode_derivatives columns
+                                 (_set_basis_derivatives). Changes along several
+                                 directions (rows x directions each) give the
+                                 derivatives along every one of them
 
         `layout_vec` (the state vector) guards the one invariant the reduced
         solve depends on: the basis rows are distributed exactly like it.
@@ -853,6 +884,7 @@ class PODBasis:
                     obj.destroy()
             self.basis = self.companion_basis = None
             self.mean = None
+            self.basis_derivatives = None
             self._destroy_companion_mean()
             return None
 
@@ -862,12 +894,16 @@ class PODBasis:
             self.mean.destroy()
             self.mean = None
         self._destroy_companion_mean()
+        self.basis_derivatives = None
         parameter_distnorm = None
-        self.snapshot_weights = None
+        self.snapshot_weights = self.snapshot_weight_slopes = self.snapshot_distances = None
         if self.basis_mode == 'global' or n_snapshots < 2:
             # bounded by the rank, not n_snapshots: a rank-deficient snapshot
             # adds a column to R/VT but none to U
             self._set_basis_from_product(U.getDenseArray(), np.eye(basis_rank)[:, :min(basis_rank, rb_size)])
+            if snapshot_changes is not None:
+                # a single snapshot: no offset and no weights, its change is the only derivative
+                self.basis_derivatives = np.column_stack(list(snapshot_changes.values()))
         else:
             if snapshot_weights is not None:
                 weights = np.asarray(snapshot_weights, dtype=float).ravel()
@@ -880,8 +916,10 @@ class PODBasis:
                     raise ValueError("the local_weighted basis needs local_parametervector")
                 weights, parameter_distnorm = self._local_weighted_snapshot_weights(
                     local_parametervector, weightfunction, parameter_weights, n_nonzero_weights, rb_size,
-                    cubic_cutoff=cubic_cutoff)
-            self.snapshot_weights = weights.copy()
+                    cubic_cutoff=cubic_cutoff,
+                    with_slopes=snapshot_changes is not None
+                    and np.ndim(next(iter(snapshot_changes.values()))) == 1)
+            self.snapshot_weights, self.snapshot_distances = weights.copy(), parameter_distnorm
             PETSc.Sys.Print("snapshot weights: {}".format(weights))
 
             # diagonal weight matrix restricted to the columns above 1e-10
@@ -894,6 +932,7 @@ class PODBasis:
             VT_np = VT.getDenseArray()
             # the weighted snapshots in U coordinates: S diag(w) = U K
             K = Sig_np[:, None] * (VT_np @ weight_mat)
+            offset_coefficients = None      # x of the offset c = S x
             if self.centering is not None:
                 # the offset c = U g_c lies in the snapshot span, and subtracting it
                 # from every weighted column is the rank-1 update K - g_c (1^T diag(w))
@@ -906,11 +945,12 @@ class PODBasis:
                 if self.centering == 'warm_start':
                     if warm_start is None:
                         raise ValueError("centering='warm_start' needs the warm_start solution")
-                    g_c = self._warm_start_projection(warm_start, U, Sig_np, VT_np)
+                    g_c, x = self._warm_start_projection(warm_start, U, Sig_np, VT_np)
                 else:
                     x = weights * state if self.mean_weighting == 'snapshot_weights' else state.copy()
                     x = x / max(x.sum(), 1e-300)
                     g_c = Sig_np * (VT_np @ x)
+                offset_coefficients = x
                 self.mean = U.createVecLeft()
                 self.mean.getArray()[:] = U.getDenseArray() @ g_c
                 self.mean.assemble()
@@ -931,7 +971,7 @@ class PODBasis:
 
             # SVD of K: small (rank x num_cols), replicated, so dense scipy
             t0 = perf_counter()
-            U_tilde_np, sig_tilde, _ = sp_la.svd(K, full_matrices=False)
+            U_tilde_np, sig_tilde, VT_tilde_np = sp_la.svd(K, full_matrices=False)
             t1 = perf_counter()
 
             # Centring removes a direction whenever the offset is an affine
@@ -944,6 +984,23 @@ class PODBasis:
             # so the intermediate never exceeds rb_size columns
             k = min(rb_size, n_rank)
             self._set_basis_from_product(U.getDenseArray(), U_tilde_np[:, :k])
+            if snapshot_changes is not None:
+                # the centred, weighted snapshots are S M, M = diag(w) - x (1^T diag(w)), and M changes
+                # with the weights: dM, and dx for the weighted mean
+                M, dM, x, dx = weight_mat, np.zeros_like(weight_mat), offset_coefficients, None
+                if self.snapshot_weight_slopes is not None:
+                    dM[valid_idxs, np.arange(num_cols)] = self.snapshot_weight_slopes[valid_idxs]
+                if x is not None:
+                    dx = np.zeros_like(x)
+                    if self.centering == 'mean' and self.mean_weighting == 'snapshot_weights':
+                        dw = dM.sum(axis=1) * state
+                        dx = (dw - x * dw.sum()) / (weights @ state)
+                    M = M - np.outer(x, centred_weights)
+                    dM = dM - np.outer(x, state @ dM) - np.outer(dx, centred_weights)
+                self._set_basis_derivatives(
+                    U, (U_tilde_np[:, :n_rank], sig_tilde[:n_rank], VT_tilde_np[:n_rank]), M, x,
+                    Sig_np[:, None] * (VT_np @ dM), None if dx is None else Sig_np * (VT_np @ dx),
+                    snapshot_changes, n_mode_derivatives)
             PETSc.Sys.Print("local_weighted basis{}: {} of {} snapshots carry nonzero weight -> {} basis "
                             "vectors (rb_size = {}, numerical rank {}); small SVD time {}".format(
                                 "" if self.centering is None else ", centred ({})".format(self.centering),
@@ -951,6 +1008,61 @@ class PODBasis:
 
         PETSc.Sys.Print("Computed POD basis: {} rows (global) x {} columns".format(*self.basis.getSize()))
         return parameter_distnorm if return_distance_norms else None
+
+    def _set_basis_derivatives(self, U, small_svd, M, x, SdM, Sdx, snapshot_changes, n_columns):
+        """
+        Set self.basis_derivatives (this rank's rows): the derivative of the local
+        reduced space c + span(V) when every snapshot x_i moves by dx_i
+        (`snapshot_changes`), at most n_columns columns::
+
+          dc = dS x + S dx                the offset c = S x (with centering), then
+          du_k, k = 1, 2, ...             the modes of the weighted snapshots S M, whose
+                                          change is dS M + S dM (svd_mode_derivatives)
+
+        dS = [dx_i], zero for the snapshots without a change; SdM and Sdx are the
+        coordinates in U of the parts due to the weights (snapshot_weight_slopes).
+        Those lie in the span of the snapshots: they matter only to a truncated
+        state basis, as one of full rank holds them already. The offset's
+        derivative cannot be left out: with a warm start that is a snapshot, that
+        snapshot is no column of the centred snapshots any more, so neither is its
+        change.
+
+        With changes along several directions, dx_i of shape (rows, directions), the
+        columns of all directions side by side, at most n_columns each, with every
+        du_k times its singular value: the size of what mode k adds to the snapshots,
+        so that the derivatives can be compared (ReducedOrderModel keeps the leading
+        modes of them). The weights' change is then left out. Collective.
+        """
+        if np.ndim(next(iter(snapshot_changes.values()))) == 2:
+            blocks, first_mode = [], 0 if x is None else 1
+            for j in range(next(iter(snapshot_changes.values())).shape[1]):
+                self._set_basis_derivatives(U, small_svd, M, x, SdM, Sdx,
+                                            {i: dx_i[:, j] for i, dx_i in snapshot_changes.items()}, n_columns)
+                modes = self.basis_derivatives[:, first_mode:]
+                modes *= small_svd[1][:modes.shape[1]]
+                blocks.append(self.basis_derivatives)
+            self.basis_derivatives = np.column_stack(blocks)
+            return
+        rows = sorted(snapshot_changes)
+        dS = np.column_stack([snapshot_changes[i] for i in rows])
+        M = M[rows]
+        U_local = U.getDenseArray()
+        # U^T W dS
+        dx, G = U.createVecLeft(), np.zeros((U_local.shape[1], len(rows)))
+        for i in range(len(rows)):
+            dx.getArray()[:] = dS[:, i]
+            Wdx, owns = self.snapshot_matrix._apply_W(dx)
+            G[:, i] = U_local.T @ Wdx.getArray(readonly=True)
+            if owns:
+                Wdx.destroy()
+        dx.destroy()
+        G = self.comm.allreduce(G, op=MPI.SUM)
+        columns = [] if x is None else [(dS @ x[rows] + U_local @ Sdx)[:, None]]
+        k = min(n_columns - len(columns), small_svd[1].shape[0])
+        if k > 0:
+            A, C = svd_mode_derivatives(small_svd, G @ M + SdM, k)
+            columns.append(dS @ (M @ A) + U_local @ (SdM @ A + C))
+        self.basis_derivatives = np.column_stack(columns)
 
     # ------------------------------------------------------------------
     # Projection onto the current basis, and its companion image
@@ -1028,7 +1140,7 @@ class PODBasis:
         for obj in (self.basis, self.companion_basis):
             if obj is not None:
                 obj.destroy()
-        self.basis = self.companion_basis = None
+        self.basis = self.companion_basis = self.basis_derivatives = None
         if self.mean is not None:
             self.mean.destroy()
             self.mean = None

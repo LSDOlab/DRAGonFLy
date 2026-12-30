@@ -24,7 +24,7 @@ from petsc4py import PETSc
 
 from dragonfly_sim.core.pod import SnapshotMatrix, PODBasis, resolve_centering
 from dragonfly_sim.utils.pod_utils import (cubic_dist_hat, cubic_dist_hat_fixed, cubic_weights,
-                                           basis_size_floor, DiagonalWeight)
+                                           basis_size_floor, svd_mode_derivatives, DiagonalWeight)
 from dragonfly_sim.utils.petsc_utils import set_petsc_vec_array
 
 
@@ -944,6 +944,179 @@ class TestPODCentering:
         finally:
             pod.destroy()
             template.destroy()
+
+
+def _hay_reference(X, Xdot, k_max):
+    """dU of the leading left singular vectors of X = U S V^T as project-sandbox computes them
+    (test_compute_SVD_derivatives_petsc, tall X; Hay et al. 2009, method of snapshots)."""
+    U, s, VT = np.linalg.svd(X, full_matrices=False)
+    B, dB = X.T @ X, Xdot.T @ X
+    dB = dB + dB.T
+    dU = np.zeros((X.shape[0], k_max))
+    for k in range(k_max):
+        v, lam = VT[k], s[k]**2
+        dlam = v @ dB @ v
+        s_k = np.linalg.solve(B - lam * np.eye(B.shape[0]), -(dB - dlam * np.eye(B.shape[0])) @ v)
+        dv = s_k - (s_k @ v) * v
+        dU[:, k] = (Xdot @ v + X @ dv) / s[k] - 0.5 * U[:, k] * dlam / lam
+    return dU
+
+
+class TestBasisDerivatives:
+    """
+    svd_mode_derivatives and PODBasis.basis_derivatives, the derivatives of the
+    offset and of the modes of the local_weighted basis when the snapshots change
+    and their weights change along snapshot_weight_slopes.
+    """
+    N_DOFS = 40
+    QUERY = np.array([0.4, -0.3])
+    SEED = 20261222
+
+    @pytest.mark.verification
+    def test_mode_derivatives_match_the_method_of_snapshots(self):
+        """The small factors against the reference implementation on the full matrices."""
+        rng = np.random.default_rng(self.SEED)
+        Q = np.linalg.qr(rng.standard_normal((self.N_DOFS, 6)))[0]
+        K, dX = rng.standard_normal((6, 5)), rng.standard_normal((self.N_DOFS, 5))
+        base = np.linalg.svd(K, full_matrices=False)
+        A, C = svd_mode_derivatives(base, Q.T @ dX, 4)
+        dU, ref = dX @ A + Q @ C, _hay_reference(Q @ K, dX, 4)
+        # the two SVDs may differ in the signs of the vectors
+        signs = np.sign(np.sum((Q @ base[0][:, :4]) * np.linalg.svd(Q @ K, full_matrices=False)[0][:, :4], axis=0))
+        assert dU * signs == pytest.approx(ref, rel=1e-9, abs=1e-9)
+
+    def _build(self, s, centering, weightfunction, X, dX, parameters, w_dofs, moving, warm, weights=None):
+        """(V, offset, basis_derivatives, weights, weight slopes) at the query point, replicated, with the
+        snapshots `moving` changed to x_i + s dx_i; `weights` instead of the distance weighting."""
+        comm = MPI.COMM_WORLD
+        template = dense_vec(comm, self.N_DOFS)
+        rstart, rend = template.getOwnershipRange()
+        w_vec = template.duplicate()
+        set_petsc_vec_array(w_vec, w_dofs[rstart:rend])
+        pod = PODBasis(comm, self.N_DOFS, basis_mode='local_weighted', IP_matrix=DiagonalWeight(w_vec),
+                       centering=centering)
+        try:
+            for j in range(X.shape[1]):
+                step = s if j in moving else 0.0
+                set_petsc_vec_array(template, (X[:, j] + step * dX[:, j])[rstart:rend])
+                pod.snapshot_matrix.process_and_append_to_snapshot_lists(template, parameters[j])
+            set_petsc_vec_array(template, (X[:, warm] + s * dX[:, warm])[rstart:rend])
+            pod.construct_basis(rb_size=4, local_parametervector=self.QUERY, weightfunction=weightfunction,
+                                layout_vec=template, warm_start=template, snapshot_weights=weights,
+                                snapshot_changes={j: dX[rstart:rend, j] for j in moving}, n_mode_derivatives=4)
+            gather = lambda a: np.concatenate(comm.allgather(a.copy()))
+            return (gather(pod.basis.getDenseArray()), None if pod.mean is None else gather(pod.mean.getArray()),
+                    gather(pod.basis_derivatives), pod.snapshot_weights, pod.snapshot_weight_slopes)
+        finally:
+            pod.destroy()
+            w_vec.destroy()
+            template.destroy()
+
+    @pytest.mark.verification
+    @pytest.mark.parametrize("weightfunction", ["Cubic", "InverseDistance"])
+    @pytest.mark.parametrize("centering", [None, "mean", "warm_start"])
+    def test_basis_derivatives_match_finite_differences(self, centering, weightfunction):
+        """Against central differences of the basis itself, built from the changed snapshots and weights.
+        One snapshot, the nearest to the query point, has no change of its own, only its weight's."""
+        rng = np.random.default_rng(self.SEED)
+        n = 6
+        X, dX = rng.standard_normal((self.N_DOFS, n)), rng.standard_normal((self.N_DOFS, n))
+        w_dofs = 10.0 ** rng.uniform(-1.0, 1.0, self.N_DOFS)
+        parameters = rng.standard_normal((n, 2))
+        still = int(np.argmin(np.linalg.norm(parameters - self.QUERY, axis=1)))
+        moving = [j for j in range(n) if j != still]
+        warm = moving[int(np.argmin(np.linalg.norm(parameters[moving] - self.QUERY, axis=1)))]
+        args = (centering, weightfunction, X, dX, parameters, w_dofs, moving, warm)
+        V, offset, derivatives, weights, slopes = self._build(0.0, *args)
+        assert np.argmax(weights) == still and np.count_nonzero(weights) >= 4
+        assert np.abs(slopes).max() > 0.1 * weights.max()
+
+        h = 1e-5
+        Vp, cp = self._build(h, *args, weights=weights + h * slopes)[:2]
+        Vm, cm = self._build(-h, *args, weights=weights - h * slopes)[:2]
+        gram = lambda A, B: np.sum(A * (w_dofs[:, None] * B), axis=0)
+        fd = (Vp * np.sign(gram(V, Vp)) - Vm * np.sign(gram(V, Vm))) / (2.0 * h)
+        if centering is not None:
+            assert derivatives[:, 0] == pytest.approx((cp - cm) / (2.0 * h), rel=1e-7, abs=1e-7)
+            derivatives = derivatives[:, 1:]
+        k = derivatives.shape[1]
+        # the slots: 4 in all, one for the offset; a snapshot as warm start leaves 3 modes for
+        # the cubic weights' 4 snapshots
+        assert k == (4 if centering is None else 3)
+        for i in range(k):
+            assert np.linalg.norm(derivatives[:, i] - fd[:, i]) < 1e-6 * np.linalg.norm(fd[:, i])
+
+    @pytest.mark.verification
+    @pytest.mark.parametrize("centering", [None, 'mean', 'warm_start'])
+    def test_basis_derivatives_along_several_directions(self, centering):
+        """Changes along two directions give the offset's and the modes' derivatives along each, with the weights fixed
+        and every mode's times its singular value."""
+        rng = np.random.default_rng(self.SEED)
+        n, comm = 5, MPI.COMM_WORLD
+        X, dX = rng.standard_normal((self.N_DOFS, n)), rng.standard_normal((2, self.N_DOFS, n))
+        parameters, weights = rng.standard_normal((n, 2)), rng.uniform(0.2, 1.0, n)
+        template = dense_vec(comm, self.N_DOFS)
+        rstart, rend = template.getOwnershipRange()
+
+        def derivatives(changes):
+            pod = PODBasis(comm, self.N_DOFS, basis_mode='local_weighted', centering=centering)
+            try:
+                for j in range(n):
+                    set_petsc_vec_array(template, X[rstart:rend, j])
+                    pod.snapshot_matrix.process_and_append_to_snapshot_lists(template, parameters[j])
+                set_petsc_vec_array(template, X[rstart:rend, 0])
+                pod.construct_basis(rb_size=4, layout_vec=template, snapshot_weights=weights, warm_start=template,
+                                    snapshot_changes=changes, n_mode_derivatives=3)
+                return pod.basis_derivatives
+            finally:
+                pod.destroy()
+        each = [derivatives({j: dX[d, rstart:rend, j] for j in range(n)}) for d in range(2)]
+        both = derivatives({j: dX[:, rstart:rend, j].T.copy() for j in range(n)})
+        template.destroy()
+        w = weights / weights.sum()
+        c = 0.0 if centering is None else X[:, 0] if centering == 'warm_start' else X @ w
+        s = np.linalg.svd((X - np.reshape(c, (-1, 1)) * (centering is not None)) * w, compute_uv=False)
+        scale = s[:3] if centering is None else np.r_[1.0, s[:2]]
+        assert both.shape[1] == 6 and both == pytest.approx(np.column_stack(each) * np.r_[scale, scale], abs=1e-10)
+
+
+    @pytest.mark.verification
+    @pytest.mark.parametrize("weightfunction", PODBasis.WEIGHT_FUNCTIONS)
+    def test_weight_slopes(self, weightfunction):
+        """snapshot_weight_slopes is (sum - w) / sum^2 dw/dd: the slopes dw/dd of the raw weights, whose
+        largest value is 1, against project-sandbox's 4 x 4 polynomial system for the cubic and against their
+        closed forms otherwise."""
+        rng = np.random.default_rng(self.SEED)
+        d = np.sort(rng.uniform(0.5, 3.0, 6))
+        parameters = np.column_stack([self.QUERY[0] + d, np.full(6, self.QUERY[1])])
+        template = dense_vec(MPI.COMM_WORLD, self.N_DOFS)
+        pod = PODBasis(MPI.COMM_WORLD, self.N_DOFS, basis_mode='local_weighted')
+        try:
+            rstart, rend = template.getOwnershipRange()
+            for p in parameters:
+                set_petsc_vec_array(template, rng.standard_normal(self.N_DOFS)[rstart:rend])
+                pod.snapshot_matrix.process_and_append_to_snapshot_lists(template, p)
+            weights, _ = pod._local_weighted_snapshot_weights(self.QUERY, weightfunction, None, None, 6,
+                                                              cubic_cutoff=0.0, with_slopes=True)
+            slopes = pod.snapshot_weight_slopes
+        finally:
+            pod.destroy()
+            template.destroy()
+        lo, hi = d.min(), d.max()
+        if weightfunction == 'Cubic':
+            hat = basis_size_floor(d, 6, hi - lo)
+            A = [[x**3, x**2, x, 1.0] for x in (lo, hat)] + [[3 * x**2, 2 * x, 1.0, 0.0] for x in (lo, hat)]
+            c = np.linalg.solve(A, [1.0, 0.0, 0.0, 0.0])
+            w, dw = np.polyval(c, d), 3 * c[0] * d**2 + 2 * c[1] * d + c[2]
+        elif weightfunction == 'Linear':
+            avg = (3 * lo + hi) / 4
+            w, dw = np.maximum((avg - d) / (avg - lo), 0.0), np.where(d < avg, -1.0 / (avg - lo), 0.0)
+        elif weightfunction == 'Quadratic':
+            w, dw = (hi**2 - d**2) / (hi**2 - lo**2), -2 * d / (hi**2 - lo**2)
+        else:
+            w, dw = lo**2 / d**2, -2 * lo**2 / d**3
+        assert weights == pytest.approx(w / w.sum(), abs=1e-10)
+        assert slopes == pytest.approx((w.sum() - w) / w.sum()**2 * dw, abs=1e-9)
 
 
 class TestCompanion:

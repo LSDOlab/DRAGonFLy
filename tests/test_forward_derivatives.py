@@ -78,7 +78,7 @@ def close_writers(wt):
                 w.writer.close()
 
 
-def build(mode, physics="euler", shape=False, **wt_kwargs):
+def build(mode, physics="euler", shape=False, record_rom_residual_gradient=False, **wt_kwargs):
     """The csdl graph alpha (+ FFD shape variables) -> D (objective), L and
     M_pitch (constraints), with the windtunnel (given wt_kwargs) in derivative
     mode `mode`. Returns (simulator, windtunnel, outputs, design variables)."""
@@ -92,6 +92,7 @@ def build(mode, physics="euler", shape=False, **wt_kwargs):
         kwargs.update(model_class=model_class, model_kwargs=model_kwargs)
     ffd = FFDShapeParameterization([5, 3], [2, 2], layers=[ControlPointMotions({1: 0.01})]) if shape else None
     wt = DG_windtunnel_model(positive_square(8) if shape else jittered_square(8), BC, ffd, **kwargs)
+    wt.record_rom_residual_gradient = record_rom_residual_gradient
     wt.euler_residual_conv_limit = 1e-12
     wt.max_newton_iterations = 400
     wt.write_mesh_deformation = False
@@ -252,6 +253,299 @@ def test_shape_totals_with_a_reduced_order_model(in_tmp_dir):
         assert kinds["forward"] == ["stored_fwd"] * 9 + ["rom"] * 3
     for forward, reverse in zip(results["forward"], results["reverse"]):
         assert_totals_close(forward, reverse, 1e-7)
+
+
+def test_sensitivities_give_the_rom_mode_derivatives(in_tmp_dir):
+    """ReducedOrderModel(mode_derivatives=True): the sensitivities solved for the totals of the three
+    designs of the full-order model reach the ROM, whose basis then holds the mode derivatives. At a
+    fourth design, off the span of the three in 16 parameters, the ROM of the same rb_size and from the
+    same warm start is far closer to the full-order solution than without them, for LSPG (measured: state
+    error 3.3e-6 against 4.8e-3, eta 2.1e-8 against 2.2e-5) and for the Galerkin equations."""
+    rom = ReducedOrderModel(rb_size=6, basis_mode="local_weighted", eta_threshold=1e-30, mode_derivatives=True)
+    sim, wt, outputs, dvs = build("forward", "euler", shape=True, reduced_order_model=rom)
+    p0, a0 = [np.array(sim[d]) for d in dvs]
+    rng = np.random.default_rng(3)
+    steps = 0.1 * np.abs(p0).max() * rng.standard_normal((4,) + p0.shape)
+    states = []
+    for i, step in enumerate(steps[:3]):
+        sim[dvs[0]], sim[dvs[1]] = p0 + step, a0 + 1e-3 * i
+        totals(sim, outputs, dvs)
+        assert not wt.last_solve_rom_accepted
+        assert len(rom._snapshot_sensitivities) == rom.n_snapshots == i + 1
+        states.append(wt.sim_model.u_vec.x.petsc_vec.getArray().copy())
+    warm_start = wt.previous_solution.copy()
+
+    # the fourth design, with and without the mode derivatives, then with the full-order model
+    rom.eta_threshold = 1.0
+    sim[dvs[0]], sim[dvs[1]] = p0 + steps[3], a0 - 5e-4
+    results = {}
+    for test_space in ("lspg", "galerkin"):
+        rom.test_space = rom.adjoint_solve = test_space
+        for mode_derivatives in (False, True):
+            rom.mode_derivatives = mode_derivatives
+            wt.previous_solution = warm_start.copy()
+            sim.run()
+            assert wt.last_solve_rom_accepted
+            assert (rom.basis.getSize()[1] > rom.pod.basis.getSize()[1]) == mode_derivatives
+            results[test_space, mode_derivatives] = wt.last_rom_result
+    rom.eta_threshold = 1e-30
+    sim.run()
+    assert not wt.last_solve_rom_accepted
+    u = wt.sim_model.u_vec.x.petsc_vec.getArray()
+    error = {key: np.sqrt(COMM.allreduce(np.sum((r.solution - u)**2), op=MPI.SUM)) for key, r in results.items()}
+    print("state errors {}, eta {}".format(error, {key: r.eta for key, r in results.items()}))
+    for test_space in ("lspg", "galerkin"):
+        assert error[test_space, True] < 1e-2 * error[test_space, False]
+        assert results[test_space, True].eta < 1e-2 * results[test_space, False].eta
+    # nothing is stored for a design without a derivative evaluation
+    assert rom.n_snapshots == 4 and len(rom._snapshot_sensitivities) == 3
+    # the solve starts from the nearest snapshot plus its first-order change, or from the snapshot itself
+    # when that change gives a negative density or pressure somewhere
+    changes = rom._snapshot_changes(wt._fom_design[0])
+    i = int(np.argmax(rom.pod.snapshot_weights))
+    for factor, start in ((1.0, states[i] + changes[i]), (1e5, states[i])):
+        rom._set_first_order_start(wt.sim_model, {k: factor * dx for k, dx in changes.items()})
+        np.testing.assert_allclose(wt.sim_model.u_vec.x.petsc_vec.getArray(), start, rtol=1e-9, atol=1e-12)
+    close_writers(wt)
+
+
+def test_sensitivity_gradients(in_tmp_dir):
+    """ReducedOrderModel(sensitivity_gradients=True): the totals at an accepted ROM solution take the stored state
+    sensitivities of the nearest snapshot. At a snapshot's own design they are the full-order totals, close to it
+    they are near them, and no reduced adjoint is solved; also with an MDEIM driving the ROM."""
+    rom = ReducedOrderModel(rb_size=6, basis_mode="local_weighted", eta_threshold=1e-30, mode_derivatives=True,
+                            sensitivity_gradients=True)
+    hr = HyperReductionComparison(methods=("mdeim",), drive="mdeim", mdeim_n_modes=4)
+    sim, wt, outputs, dvs = build("forward", "euler", shape=True, reduced_order_model=rom, hyper_reduction=hr)
+    p0, a0 = [np.array(sim[d]) for d in dvs]
+    step = 0.1 * np.abs(p0).max() * np.random.default_rng(3).standard_normal((2,) + p0.shape)
+    full_order = []
+    for i in range(2):
+        sim[dvs[0]], sim[dvs[1]] = p0 + step[i], a0 + 1e-3 * i
+        full_order.append(totals(sim, outputs, dvs))
+        assert not wt.last_solve_rom_accepted
+    rom.eta_threshold = np.inf
+    for i in (0, 1):
+        for change, tol in ((0.0, 1e-6), (1e-3, 1e-2)):
+            sim[dvs[0]], sim[dvs[1]] = p0 + (1.0 + change) * step[i], a0 + 1e-3 * i
+            reduced = totals(sim, outputs, dvs)
+            assert wt.last_solve_rom_accepted
+            assert_totals_close(reduced, full_order[i], tol)
+    kinds = COMM.bcast([k for _, k, _ in wt.data_store.adjoint_solves] if COMM.rank == 0 else None, root=0)
+    assert set(kinds) == {"stored_fwd"}
+    close_writers(wt)
+
+
+@pytest.mark.parametrize("test_space, mdeim", [("lspg", False), ("lspg", True), ("galerkin", False)])
+def test_reduced_sensitivity_gradients(in_tmp_dir, test_space, mdeim):
+    """ReducedOrderModel(sensitivity_gradients='reduced'): the totals at an accepted ROM solution from the ROM's
+    tangent equations are those of its reduced adjoint, whose transposed system they are."""
+    rom = ReducedOrderModel(rb_size=6, basis_mode="local_weighted", centering=None, eta_threshold=1e-30,
+                            mode_derivatives=True, sensitivity_gradients="reduced", test_space=test_space)
+    hr = HyperReductionComparison(methods=("mdeim",), drive="mdeim", mdeim_n_modes=4) if mdeim else None
+    sim, wt, outputs, dvs = build("forward", "euler", shape=True, reduced_order_model=rom, hyper_reduction=hr)
+    p0, a0 = [np.array(sim[d]) for d in dvs]
+    step = 0.1 * np.abs(p0).max() * np.random.default_rng(3).standard_normal((3,) + p0.shape)
+    for i in range(2):
+        sim[dvs[0]], sim[dvs[1]] = p0 + step[i], a0 + 1e-3 * i
+        totals(sim, outputs, dvs)
+        assert not wt.last_solve_rom_accepted
+    n_solves = COMM.bcast(len(wt.data_store.forward_sensitivity_solves), root=0)
+    rom.eta_threshold = np.inf
+    sim[dvs[0]], sim[dvs[1]] = p0 + step[2], a0
+    J = {}
+    for gradients in ("reduced", False):
+        rom.sensitivity_gradients = gradients
+        J[gradients] = totals(sim, outputs, dvs)
+        assert wt.last_solve_rom_accepted
+    assert_totals_close(J["reduced"], J[False], 1e-9)
+    # no full-order tangent solve, and nothing of the reduced ones is stored with the snapshots
+    assert COMM.bcast(len(wt.data_store.forward_sensitivity_solves), root=0) == n_solves == 2
+    assert len(rom._snapshot_sensitivities) == 2
+    close_writers(wt)
+
+
+def test_full_order_sensitivity_gradients(in_tmp_dir):
+    """ReducedOrderModel(sensitivity_gradients='full'): the totals at an accepted ROM solution from the full-order adjoints
+    there. At a snapshot's design they are the full-order totals, away from it closer to them than those of the nearest
+    snapshot. One adjoint per output and no block solve there; the designs of the full-order model keep the forward mode."""
+    rom = ReducedOrderModel(rb_size=6, basis_mode="local_weighted", centering=None, eta_threshold=1e-30,
+                            mode_derivatives=True, sensitivity_gradients="full")
+    sim, wt, outputs, dvs = build("forward", "euler", shape=True, reduced_order_model=rom)
+    def solves():
+        """(block solves, full-order adjoints) so far"""
+        store = wt.data_store
+        return COMM.bcast((len(store.forward_sensitivity_solves), sum(k == "fom" for _, k, _ in store.adjoint_solves)), root=0)
+
+    p0, a0 = [np.array(sim[d]) for d in dvs]
+    step = 0.1 * np.abs(p0).max() * np.random.default_rng(3).standard_normal((2,) + p0.shape)
+    for i in range(2):
+        sim[dvs[0]], sim[dvs[1]] = p0 + step[i], a0 + 1e-3 * i
+        full_order = totals(sim, outputs, dvs)
+        assert not wt.last_solve_rom_accepted
+    assert solves() == (2, 0)
+    rom.eta_threshold = np.inf
+    wt._fom_design = None                       # the ROM solves the last snapshot's design again
+    assert_totals_close(totals(sim, outputs, dvs), full_order, 1e-6)
+    assert wt.last_solve_rom_accepted and solves() == (2, len(outputs))
+
+    sim[dvs[0]] = p0 + 1.2 * step[1]
+    J = {}
+    for gradients in ("full", "nearest"):
+        rom.sensitivity_gradients = gradients
+        J[gradients] = totals(sim, outputs, dvs)
+        assert wt.last_solve_rom_accepted
+    assert solves() == (2, 2 * len(outputs)) and len(rom._snapshot_sensitivities) == 2
+    rom.eta_threshold = 1e-30
+    exact = totals(sim, outputs, dvs)
+    assert not wt.last_solve_rom_accepted and solves() == (3, 2 * len(outputs))
+    error = {g: max(np.linalg.norm(J[g][k] - exact[k]) / np.linalg.norm(exact[k]) for k in exact) for g in J}
+    assert error["full"] < 0.1 * error["nearest"], error
+    close_writers(wt)
+
+
+def test_full_order_gradients_with_a_states_only_basis(in_tmp_dir):
+    """sensitivity_gradients='full' without mode_derivatives, in reverse mode: the totals at an accepted ROM solution come
+    from full-order adjoints there, not from the ROM's own adjoint, and are closer to the full-order model's."""
+    with pytest.raises(ValueError, match="mode_derivatives"):
+        ReducedOrderModel(basis_mode="local_weighted", sensitivity_gradients="nearest")
+    rom = ReducedOrderModel(rb_size=6, basis_mode="local_weighted", centering=None, eta_threshold=1e-30,
+                            sensitivity_gradients="full")
+    sim, wt, outputs, dvs = build("reverse", "euler", shape=True, reduced_order_model=rom)
+
+    def solves():
+        kinds = [kind for _, kind, _ in wt.data_store.adjoint_solves]
+        return COMM.bcast((kinds.count("fom"), kinds.count("rom")), root=0)
+
+    p0, a0 = [np.array(sim[d]) for d in dvs]
+    step = 0.1 * np.abs(p0).max() * np.random.default_rng(3).standard_normal((2,) + p0.shape)
+    n = len(outputs)
+    for i in range(2):
+        sim[dvs[0]], sim[dvs[1]] = p0 + step[i], a0 + 1e-3 * i
+        totals(sim, outputs, dvs)
+        assert not wt.last_solve_rom_accepted
+    assert solves() == (2 * n, 0)
+    rom.eta_threshold = np.inf
+    sim[dvs[0]] = p0 + 1.2 * step[1]
+    J = {}
+    for gradients in ("full", False):
+        rom.sensitivity_gradients = gradients
+        J[gradients] = totals(sim, outputs, dvs)
+        assert wt.last_solve_rom_accepted
+    assert solves() == (3 * n, n)
+    rom.eta_threshold = 1e-30
+    exact = totals(sim, outputs, dvs)
+    assert not wt.last_solve_rom_accepted
+    error = {g: max(np.linalg.norm(J[g][k] - exact[k]) / np.linalg.norm(exact[k]) for k in exact) for g in J}
+    assert error["full"] < 0.5 * error[False], error
+    close_writers(wt)
+
+
+def test_frozen_rom_with_the_centers_sensitivities(in_tmp_dir):
+    """test_space='frozen' with mode_derivatives, in forward mode and with an MDEIM: at the center the frozen ROM's
+    totals, from its own adjoint, are the full-order ones, since its basis holds the center's sensitivities; away
+    from it they are the derivatives of its values, and record_rom_residual_gradient gives that of its residual."""
+    rom = ReducedOrderModel(rb_size=40, basis_mode="local_weighted", eta_threshold=0.0, min_snapshots=1,
+                            test_space="frozen", mode_derivatives=True)
+    hr = HyperReductionComparison(methods=("mdeim",), drive="mdeim", mdeim_n_modes=4)
+    sim, wt, outputs, dvs = build("forward", "euler", shape=True, reduced_order_model=rom, hyper_reduction=hr)
+    p0, a0 = [np.array(sim[d]) for d in dvs]
+    step = 0.1 * np.abs(p0).max() * np.random.default_rng(3).standard_normal((2,) + p0.shape)
+    for i in range(2):
+        sim[dvs[0]], sim[dvs[1]] = p0 + step[i], a0 + 1e-3 * i
+        full_order = totals(sim, outputs, dvs)
+        assert not wt.last_solve_rom_accepted
+    rom.eta_threshold = np.inf
+    rom.request_freeze()
+    wt._fom_design = None
+    assert_totals_close(totals(sim, outputs, dvs), full_order, 1e-6)
+    assert wt.last_solve_rom_accepted
+
+    design = p0 + 1.05 * step[1]
+    sim[dvs[0]], sim[dvs[1]] = design, a0
+    wt.record_rom_residual_gradient = True
+    J = totals(sim, outputs, dvs)
+    parameters, residual_gradient = wt.last_rom_residual_gradient
+    assert np.allclose(parameters, np.concatenate([design.ravel(), np.ravel(a0)]))
+    d, h, values, etas = np.random.default_rng(4).standard_normal(p0.shape) * np.abs(p0).max(), 1e-4, [], []
+    for sign in (1.0, -1.0):
+        sim[dvs[0]] = design + sign * h * d
+        sim.run()
+        assert wt.last_solve_rom_accepted and wt.last_rom_residual_gradient is None
+        values.append([np.array(sim[o]).ravel()[0] for o in outputs])
+        etas.append(wt.last_rom_result.eta)
+    fd, exact = (etas[0]**2 - etas[1]**2) / (4.0 * h), residual_gradient[:d.size] @ d.ravel()
+    assert etas[0] > 1e-8 and abs(fd - exact) < 1e-3 * abs(fd), (fd, exact, etas)
+    for k, o in enumerate(outputs):
+        fd, exact = (values[0][k] - values[1][k]) / (2.0 * h), J[o.name, dvs[0].name] @ d.ravel()
+        assert abs(fd - exact) < 1e-4 * max(abs(exact), 1e-3 * np.linalg.norm(J[o.name, dvs[0].name]) * np.linalg.norm(d)), (fd, exact)
+    close_writers(wt)
+
+
+def test_residual_gradient_in_reverse_mode(in_tmp_dir):
+    """record_rom_residual_gradient, set before the graph is built, with a frozen ROM on states only and adjoints: the
+    derivative of its residual, for the shape and alpha."""
+    rom = ReducedOrderModel(rb_size=4, basis_mode="local_weighted", eta_threshold=0.0, min_snapshots=1, test_space="frozen")
+    sim, wt, outputs, dvs = build("reverse", "euler", shape=True, reduced_order_model=rom, record_rom_residual_gradient=True)
+    x0, rng = [np.array(sim[d]) for d in dvs], np.random.default_rng(3)
+    sizes = [0.1 * np.abs(x0[0]).max(), 1e-3]
+    for _ in range(2):
+        for d, x, s in zip(dvs, x0, sizes):
+            sim[d] = x + s * rng.standard_normal(x.shape)
+        totals(sim, outputs, dvs)
+        assert not wt.last_solve_rom_accepted and wt.last_rom_residual_gradient is None
+    rom.eta_threshold = np.inf
+    rom.request_freeze()
+    wt._fom_design = None
+    sim.run()
+    design = [np.array(sim[d]) + s * rng.standard_normal(np.shape(sim[d])) for d, s in zip(dvs, sizes)]
+    for d, x in zip(dvs, design):
+        sim[d] = x
+    totals(sim, outputs, dvs)
+    gradient = np.split(wt.last_rom_residual_gradient[1], [design[0].size])
+    for d, x, g, s in zip(dvs, design, gradient, sizes):
+        direction, h, etas = s * rng.standard_normal(x.shape), 1e-3, []
+        for sign in (1.0, -1.0):
+            sim[d] = x + sign * h * direction
+            sim.run()
+            etas.append(wt.last_rom_result.eta)
+        sim[d] = x
+        fd, exact = (etas[0]**2 - etas[1]**2) / (4.0 * h), g @ direction.ravel()
+        assert wt.last_solve_rom_accepted and etas[0] > 1e-8 and abs(fd - exact) < 1e-3 * abs(fd), (d.name, fd, exact, etas)
+    close_writers(wt)
+
+
+def test_residual_gradient_with_a_rebuilt_basis(in_tmp_dir):
+    """record_rom_residual_gradient with mode_derivatives and sensitivity_gradients='nearest': the basis moves with the
+    design, so the state's change is taken from the nearest snapshot's sensitivities. That is first-order accurate: right in
+    sign and size in every direction (with the basis held fixed it is off by a factor of over 100 across the step)."""
+    rom = ReducedOrderModel(rb_size=6, basis_mode="local_weighted", centering=None, eta_threshold=1e-30, min_snapshots=1,
+                            mode_derivatives=True, sensitivity_gradients="nearest")
+    sim, wt, outputs, dvs = build("forward", "euler", shape=True, reduced_order_model=rom)
+    p0, rng = np.array(sim[dvs[0]]), np.random.default_rng(3)
+    totals(sim, outputs, dvs)
+    rom.eta_threshold = np.inf
+    step = 0.1 * np.abs(p0).max() * rng.standard_normal(p0.shape)
+    sim[dvs[0]], wt.record_rom_residual_gradient = p0 + step, True
+    totals(sim, outputs, dvs)
+    assert wt.last_solve_rom_accepted
+    gradient, h = wt.last_rom_residual_gradient[1], 1e-3
+    for d in (step, np.abs(step).max() * rng.standard_normal(p0.shape)):
+        etas = []
+        for sign in (1.0, -1.0):
+            sim[dvs[0]] = p0 + step + sign * h * d
+            sim.run()
+            etas.append(wt.last_rom_result.eta)
+        fd = (etas[0]**2 - etas[1]**2) / (4.0 * h)
+        assert 0.5 < gradient[:d.size] @ d.ravel() / fd < 2.0
+    close_writers(wt)
+
+
+def test_mode_derivatives_need_forward_mode(in_tmp_dir):
+    rom = ReducedOrderModel(basis_mode="local_weighted", mode_derivatives=True)
+    with pytest.raises(ValueError, match="derivative_mode='forward'"):
+        DG_windtunnel_model(jittered_square(4), BC, None, mesh_inner_bdry_function=bottom_wall,
+                            derivative_mode='reverse', reduced_order_model=rom)
 
 
 # --------------------------------------------------------------------------

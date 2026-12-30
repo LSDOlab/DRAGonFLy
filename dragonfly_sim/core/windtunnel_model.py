@@ -176,9 +176,11 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         the ROM and FOM, and are recorded against them in data_store (the DEIM_* / MDEIM_*
         records); the optimizer's solutions and adjoints are unchanged. A diagnostic: it adds
         their solves and harvesting to every evaluation (and to its 'forward' phase record).
-        With drive='mdeim' (a frozen ROM only) there is no comparison: the MDEIM, trained the
-        same way, gives the ROM's Newton loop its Jacobian, and what it built at each freeze
-        is recorded in data_store.mdeim_operator_info.
+        With drive='mdeim' (test_space 'frozen' or 'lspg') there is no comparison: the MDEIM,
+        trained the same way, gives the ROM's Newton loop its Jacobian, and what it built
+        after each full-order solve is recorded in data_store.mdeim_operator_info. With
+        drive='ecsw' (test_space 'frozen') the ROM's equations are sampled on a few cells,
+        whose weights are fitted at every freeze (data_store.ecsw_operator_info).
 
         mesh_warp_rom: the on/off switch of the reduced-order mesh warp (default
         off; core/meshwarping_rom.py): IDWarp_jax projects each design's surface
@@ -236,11 +238,14 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         Both give the same derivatives (to the linear solver tolerance), and
         csdl's own reverse mode drives both: 'forward' is invisible to it.
         With a reduced_order_model, forward mode replaces the full-order adjoints:
-        a design whose accepted solution is the ROM's keeps the ROM's own adjoint.
+        a design whose accepted solution is the ROM's keeps the ROM's own adjoint
+        (or, with its sensitivity_gradients, takes the nearest snapshot's sensitivities, those of its own
+        reduced tangent equations, or the full-order adjoints at its solution).
         What needs the full-order adjoints themselves is not available in forward
         mode and raises NotImplementedError: the ROM's adjoint_snapshots and
-        test_space='frozen' (its frozen duals), hyper_reduction and
-        compute_all_adjoint_errors.
+        test_space='frozen' (its frozen duals; allowed with mode_derivatives, then
+        without a dual), the hyper_reduction comparison (not
+        drive='mdeim') and compute_all_adjoint_errors.
 
         fom_restart: what to do when a full-order solve that started from the
         previous solution (the warm start) does not converge; it is solved once
@@ -269,14 +274,23 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             rom = reduced_order_model
             needs_adjoints = [name for name, used in (
                 ("the ROM's adjoint_snapshots", rom is not None and rom.adjoint_snapshots is not None),
-                ("the ROM's test_space='frozen'", rom is not None and rom.test_space == 'frozen'),
-                ("hyper_reduction", hyper_reduction is not None),
+                ("the ROM's test_space='frozen' without mode_derivatives",
+                 rom is not None and rom.test_space == 'frozen' and not rom.mode_derivatives),
+                ("the hyper_reduction comparison", hyper_reduction is not None and hyper_reduction.drive is None),
                 ("compute_all_adjoint_errors", compute_all_adjoint_errors)) if used]
             if needs_adjoints:
                 raise NotImplementedError(
                     "derivative_mode='forward' solves no full-order adjoint, which {} need(s): use "
                     "derivative_mode='reverse'".format(" and ".join(needs_adjoints)))
+        elif reduced_order_model is not None and reduced_order_model.mode_derivatives:
+            raise ValueError("the ROM's mode_derivatives are built from the forward sensitivities of the state: "
+                             "use derivative_mode='forward'")
         self.derivative_mode = derivative_mode
+        # whether a derivative evaluation at an accepted ROM solution also records the gradient of the ROM's squared
+        # relative residual (_record_rom_residual_gradient), for TrustRegionReducedBasis estimate_mode='penalty'. In
+        # reverse mode with a shape parameterization it must be set before deform_mesh()
+        self.record_rom_residual_gradient = False
+        self.last_rom_residual_gradient = None
 
         self.mesh_warp_rom = bool(mesh_warp_rom)
         self.mesh_warp_rom_options = dict(mesh_warp_rom_options or {})
@@ -721,8 +735,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             raise RuntimeError("deform_mesh needs a shape parameterization")
         shape = self.shape_parameterization
         motions = self.mesh_warper.evaluate(shape.wall_displacement(), shape.parameter_vector())
-        if self.derivative_mode == 'forward':
-            # what the forward sensitivities seed the flow with: dW/dp, as a
+        if self.derivative_mode == 'forward' or self.record_rom_residual_gradient:
+            # what the tangent right-hand sides seed the flow with: dW/dp, as a
             # numerical function outside the graph, and the warp's forward
             # derivative; both compiled now, not inside a csdl callback
             self._wall_jacobian_fn = shape.wall_displacement_jacobian_function()
@@ -1004,7 +1018,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
 
         Without a reduced-order model this is the full-order (FOM) solve from
         the warm start. With one, the ROM is tried first (once it holds enough
-        snapshots), from the warm start projected onto the basis, and its
+        snapshots), from the warm start projected onto the basis (with
+        mode_derivatives from a first-order prediction instead), and its
         solution is accepted when eta = ||R||/||u|| < eta_threshold; the ROM
         then holds the adjoint of that solution (rom.adjoint), which
         apply_inverse_jacobian uses. Otherwise the FOM solves from the warm
@@ -1032,6 +1047,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         # _dual_output_corrections, for error-aware optimizers (utils/trust_region_reduced_basis.py)
         self.last_rom_result = None
         self.rom_output_estimates = None
+        self.last_rom_residual_gradient = None
         rom = self.reduced_order_model
         if rom is None:
             return self._run_fom_solve()
@@ -1075,8 +1091,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
             self.last_solve_rom_accepted = True
             return rom_result.solution, True
 
-        # the hyper-reduction comparison trains on the Jacobians of a FOM solve of a new design
-        harvest = self.hyper_reduction is not None and not repeat
+        # the hyper-reduction trains on the Jacobians of a FOM solve of a new design
+        harvest = self.hyper_reduction is not None and self.hyper_reduction.harvests and not repeat
         solution_fom, fom_converged = self._run_fom_solve(
             harvest_basis=(rom.basis if rom_result is not None else None) if harvest else False)
         if rom_forces is not None and fom_converged:
@@ -1136,7 +1152,7 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         here: an indicator, with an unknown constant.
         """
         adjoint = self.reduced_order_model.adjoint
-        if adjoint is not None and getattr(adjoint, "frozen_dual", False):
+        if adjoint is not None and getattr(adjoint, "frozen_dual", False) and adjoint.duals:
             self._frozen_dual_corrections(adjoint, solution)
             return
         if adjoint is None or not getattr(adjoint, "dual_corrected", False):
@@ -1602,7 +1618,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                 self._rom_adjoint_shadow_failed = True
                 d_residuals['u_vec'] = np.full_like(np.asarray(d_outputs['u_vec'], dtype=float), np.nan)
             return
-        if adjoint is not None and adjoint.accepted and adjoint.matches(parameter_vector, u_vec):
+        if adjoint is not None and adjoint.accepted and rom.sensitivity_gradients != 'full' and \
+                adjoint.matches(parameter_vector, u_vec):
             # The accepted solution is the ROM's: the adjoint of its
             # projected (LSPG) equations, lifted to the full state, which
             # compute_jacvec_product then uses like the full-order one
@@ -1625,7 +1642,8 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                                          parameter_vector, psi_fom, d_residuals['u_vec'])
             return
 
-        # the full-order adjoint is the optimizer's, as without a ROM
+        # the full-order adjoint is the optimizer's, as without a ROM (sensitivity_gradients='full': also at
+        # the ROM's solution)
         self._fom_adjoint(input_vals, u_vec, alpha, mesh_node_motions, d_outputs, d_residuals,
                           pre_apply_inverse_jacobian_time)
         self._add_adjoint_snapshot(parameter_vector, d_residuals['u_vec'])
@@ -2555,6 +2573,10 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         else:
             raise ValueError("mode must be 'fwd' or 'rev', got {!r}".format(mode))
 
+        if mode == 'rev' and self.record_rom_residual_gradient and self.last_rom_residual_gradient is None \
+                and self._at_rom_solution(input_vals, u_vec):
+            self._record_rom_residual_gradient(input_vals, u_vec)
+
         PETSc.Sys.Print("DG_windtunnel_model compute_jacvec_product done")
 
         post_compute_jacvec_product_time = perf_counter()
@@ -2625,14 +2647,23 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         """Whether csdl's reverse request at this state is answered from the
         stored forward sensitivities: always in forward mode, except by the
         adjoint of a reduced model -- of the ROM solution accepted at this
-        state, or inside rom_adjoint_shadow(). Collective."""
+        state (unless the ROM has sensitivity_gradients: then by the nearest
+        snapshot's sensitivities or by the ROM's reduced ones, or, with 'full',
+        by the full-order adjoint at the ROM solution), or inside
+        rom_adjoint_shadow(). Collective."""
         if self.derivative_mode != 'forward' or self._rom_adjoint_shadow:
             return False
+        return not self._at_rom_solution(input_vals, u_vec) or \
+            self.reduced_order_model.sensitivity_gradients == 'reduced' or \
+            self.reduced_order_model.nearest_sensitivities() is not None
+
+    def _at_rom_solution(self, input_vals, u_vec):
+        """Whether this state is the ROM solution accepted at this design. Collective."""
         adjoint = None if self.reduced_order_model is None else self.reduced_order_model.adjoint
         if adjoint is None or not adjoint.accepted:
-            return True
+            return False
         shape_parameters = input_vals['shape_parameters'] if 'shape_parameters' in input_vals else None
-        return not adjoint.matches(self._parameter_vector(shape_parameters, input_vals['alpha'][0]), u_vec)
+        return adjoint.matches(self._parameter_vector(shape_parameters, input_vals['alpha'][0]), u_vec)
 
     def _forward_state_key(self, input_vals, u_vec):
         """What the tangent operator and the sensitivities depend on: the state,
@@ -3108,8 +3139,19 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         dW/dp from the shape parameterization (deform_mesh's
         wall_displacement_jacobian_function) and dX/dW from the mesh warper's
         forward derivative. Computed once per state and kept until the next
-        flow solve, so every output row of the design reuses it. Collective.
+        flow solve, so every output row of the design reuses it. At an accepted
+        ROM solution (sensitivity_gradients) it is instead the stored S of the
+        nearest snapshot, and nothing is solved, or ('reduced') the ROM's own S from
+        the same right-hand sides (_reduced_sensitivities). Collective.
         """
+        at_rom = self._at_rom_solution(input_vals, u_vec)
+        if at_rom and self.reduced_order_model.sensitivity_gradients != 'reduced':
+            layout, n_p = [], 0
+            if 'shape_parameters' in input_vals:
+                shape_parameters = np.asarray(input_vals['shape_parameters'])
+                n_p = shape_parameters.size
+                layout.append(('shape_parameters', slice(0, n_p), shape_parameters.shape))
+            return self.reduced_order_model.nearest_sensitivities(), layout + [('alpha', slice(n_p, n_p + 1), (1,))]
         state_key = self._forward_state_key(input_vals, u_vec)
         cache = self._forward_cache
         if (cache is not None and cache.get('S') is not None
@@ -3118,39 +3160,10 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
 
         pre_time = perf_counter()
         mesh_node_motions = input_vals['mesh_node_motions'] if 'mesh_node_motions' in input_vals else None
-        alpha = input_vals['alpha'][0]
-        phase = dict(wall_jacobian=0.0, idwarp_jvp=0.0, rhs_dRdx=0.0, rhs_dRdalpha=0.0)
-
-        columns, layout = [], []
-        if mesh_node_motions is not None:
-            if self._wall_jacobian_fn is None:
-                raise RuntimeError("derivative_mode='forward' with a shape parameterization needs the "
-                                   "mesh node motions of deform_mesh()")
-            shape_parameters = np.asarray(input_vals['shape_parameters'], dtype=np.float64)
-            t0 = perf_counter()
-            with _PROF.phase("mesh:wall_jacobian"):
-                W, dW_dp = self._wall_jacobian_fn(shape_parameters)
-            phase['wall_jacobian'] += perf_counter() - t0
-            t0 = perf_counter()
-            dX_dp = self.mesh_warper.jacvec_forward(W, dW_dp.T.reshape((-1,) + W.shape), shape_parameters)
-            phase['idwarp_jvp'] += perf_counter() - t0
-            t0 = perf_counter()
-            with _PROF.phase("assemble:tangent_rhs"):
-                dr_dxmesh, destroy = self._dR_dx_operator(u_vec, alpha, mesh_node_motions)
-                columns += [-self._dR_dx_apply(dr_dxmesh, dX) for dX in dX_dp]
-                if destroy:
-                    destroy_chained_operator(dr_dxmesh)
-            del dX_dp
-            phase['rhs_dRdx'] += perf_counter() - t0
-            layout.append(('shape_parameters', slice(0, dW_dp.shape[1]), shape_parameters.shape))
-        n_p = len(columns)
-        t0 = perf_counter()
-        with _PROF.phase("assemble:tangent_rhs"):
-            columns.append(-self._dR_dalpha_local(u_vec, alpha, mesh_node_motions))
-        phase['rhs_dRdalpha'] += perf_counter() - t0
-        layout.append(('alpha', slice(n_p, n_p + 1), (1,)))
-        B = np.column_stack(columns)
+        B, layout, phase = self._tangent_right_hand_sides(input_vals, u_vec)
         rhs_time = perf_counter() - pre_time
+        if at_rom:
+            return self._reduced_sensitivities(B, layout, state_key, rhs_time)
 
         warm = self._forward_warm
         X0 = warm if (self.forward_warm_start and warm is not None and warm.shape == B.shape) else None
@@ -3187,7 +3200,84 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
                             iterations, sum(iterations), walltime, rhs_time, phase['idwarp_jvp'],
                             phase['rhs_dRdx'], phase['wall_jacobian'], phase['rhs_dRdalpha'],
                             phase['linear_solve'], phase['pc_setup']))
+        self._add_snapshot_sensitivities(input_vals, S)
         return S, layout
+
+    def _reduced_sensitivities(self, B, layout, state_key, rhs_time):
+        """sensitivity_gradients='reduced': du/dq at the accepted ROM solution from the ROM's tangent
+        equations (LSPGAdjoint.tangent) with the right-hand sides B; kept like the full-order S until the
+        next flow solve, but neither a ROM snapshot nor an initial guess. Collective."""
+        t0 = perf_counter()
+        with _PROF.phase("rom:tangent"):
+            S = self.reduced_order_model.adjoint.tangent(self.sim_model, B)
+        self._forward_cache = {'key': state_key, 'ksp': None, 'S': S, 'layout': layout}
+        PETSc.Sys.Print("reduced forward sensitivities: {} right-hand sides {:.2f} s, reduced solve {:.2f} s".format(
+            B.shape[1], rhs_time, perf_counter() - t0))
+        return S, layout
+
+    def _record_rom_residual_gradient(self, input_vals, u_vec):
+        """record_rom_residual_gradient: last_rom_residual_gradient = (parameter vector, d(eta^2 / 2)/d(it)) at the
+        accepted ROM solution, eta its relative residual (LSPGAdjoint.residual_gradient, with the state's change that the
+        output gradients use: with sensitivity_gradients='nearest' the nearest snapshot's). Collective."""
+        t0 = perf_counter()
+        adjoint = self.reduced_order_model.adjoint
+        self._linearize(input_vals, u_vec)
+        with _PROF.phase("rom:residual_gradient"):
+            B = self._tangent_right_hand_sides(input_vals, u_vec)[0]
+            self._linearize(input_vals, u_vec)
+            self.last_rom_residual_gradient = (adjoint.parameter_vector.copy(),
+                                               adjoint.residual_gradient(
+                                                   self.sim_model, B, self.reduced_order_model.nearest_sensitivities()))
+        self._record_derivative_time("rom_residual_gradient", perf_counter() - t0)
+        PETSc.Sys.Print("ROM residual gradient: |d(eta^2/2)| = {:.3e} at eta {:.3e}, {:.2f} s".format(
+            np.linalg.norm(self.last_rom_residual_gradient[1]), self.last_rom_result.eta, perf_counter() - t0))
+
+    def _tangent_right_hand_sides(self, input_vals, u_vec):
+        """(B, layout, phase times): the right-hand sides -dR/dq of the tangent system at the model's
+        state, one column per design input (_forward_sensitivities). Collective."""
+        mesh_node_motions = input_vals['mesh_node_motions'] if 'mesh_node_motions' in input_vals else None
+        alpha = input_vals['alpha'][0]
+        phase = dict(wall_jacobian=0.0, idwarp_jvp=0.0, rhs_dRdx=0.0, rhs_dRdalpha=0.0)
+
+        columns, layout = [], []
+        if mesh_node_motions is not None:
+            if self._wall_jacobian_fn is None:
+                raise RuntimeError("the tangent right-hand sides with a shape parameterization need the mesh node motions "
+                                   "of deform_mesh() (in reverse mode: with record_rom_residual_gradient set before)")
+            shape_parameters = np.asarray(input_vals['shape_parameters'], dtype=np.float64)
+            t0 = perf_counter()
+            with _PROF.phase("mesh:wall_jacobian"):
+                W, dW_dp = self._wall_jacobian_fn(shape_parameters)
+            phase['wall_jacobian'] += perf_counter() - t0
+            t0 = perf_counter()
+            dX_dp = self.mesh_warper.jacvec_forward(W, dW_dp.T.reshape((-1,) + W.shape), shape_parameters)
+            phase['idwarp_jvp'] += perf_counter() - t0
+            t0 = perf_counter()
+            with _PROF.phase("assemble:tangent_rhs"):
+                dr_dxmesh, destroy = self._dR_dx_operator(u_vec, alpha, mesh_node_motions)
+                columns += [-self._dR_dx_apply(dr_dxmesh, dX) for dX in dX_dp]
+                if destroy:
+                    destroy_chained_operator(dr_dxmesh)
+            del dX_dp
+            phase['rhs_dRdx'] += perf_counter() - t0
+            layout.append(('shape_parameters', slice(0, dW_dp.shape[1]), shape_parameters.shape))
+        n_p = len(columns)
+        t0 = perf_counter()
+        with _PROF.phase("assemble:tangent_rhs"):
+            columns.append(-self._dR_dalpha_local(u_vec, alpha, mesh_node_motions))
+        phase['rhs_dRdalpha'] += perf_counter() - t0
+        layout.append(('alpha', slice(n_p, n_p + 1), (1,)))
+        return np.column_stack(columns), layout, phase
+
+    def _add_snapshot_sensitivities(self, input_vals, S):
+        """The forward sensitivities S of a design the FOM solved and converged, whose state
+        snapshot the ROM holds, for the ROM's mode_derivatives."""
+        rom, fom = self.reduced_order_model, self._fom_design
+        if rom is None or not rom.mode_derivatives or fom is None or not fom[1]:
+            return
+        shape_parameters = input_vals['shape_parameters'] if 'shape_parameters' in input_vals else None
+        if np.array_equal(self._parameter_vector(shape_parameters, input_vals['alpha'][0]), fom[0]):
+            rom.add_snapshot_sensitivities(fom[0], S)
 
     def _stored_sensitivity_products(self, input_vals, u_vec, d_inputs, g):
         """d_inputs[q] = -S_q^T g for csdl's reverse request with cotangent g

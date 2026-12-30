@@ -256,11 +256,19 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         its own converged solution (no Newton steps, no second snapshot), and its derivatives are the adjoint solves
         and the frozen duals of the new center. A rejected trial point needs only its values (rho, the calibration,
         the snapshot); on the STW its adjoints took ~35% of the run time.
-    estimate_mode : 'bound' or 'diagnostic'
+    estimate_mode : 'bound', 'penalty', 'constraint' or 'diagnostic'
         constraints='sqp': 'bound' (Algorithm 1) cuts the step back to q <= delta and stops when delta falls
-        below delta_min; 'diagnostic' keeps calibrating and reporting the estimate and delta but lets rho and
-        the box alone set the step. On the STW the calibrated effectivity of the residual indicator swung
-        between 2e3 and 9e3, so the cut-back was close to arbitrary.
+        below delta_min. 'penalty' (indicator='residual') adds |l_k| q^2 / (2 delta)
+        to the subproblem's objective instead, q = effectivity x eta the calibrated relative error of the model and
+        l_k the merit at the center: a soft trust region in the ROM's residual, which the subproblem's optimizer sees
+        in values and gradients. It is zero with a zero gradient at the center, where the ROM is exact, so the model
+        stays first-order consistent there; rho compares the full-order decrease with the model's without the term.
+        delta is an error the term should start to oppose, near the merit decrease of a step (0.01), and delta_max
+        keeps it there; a merit that goes to 0 needs a delta that may grow. 'constraint' (the same requirements)
+        gives the subproblem's optimizer q <= delta as a nonlinear constraint, after Zahr and Farhat (IJNME 2015),
+        and the step has to satisfy it (to LIMIT_TOL). 'diagnostic' keeps calibrating and
+        reporting the estimate and delta but lets rho and the box alone set the step. On the STW the calibrated
+        effectivity of the residual indicator swung between 2e3 and 9e3, so the cut-back was close to arbitrary.
     data_store_file : str or None
         Write the DataStore after every iteration, as TrustRegionModelManagement.
     """
@@ -268,6 +276,9 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
     MAX_AL_UPDATES = 5
     # constraints='sqp': SLSQP solves per subproblem in successively smaller boxes, at most 1 + this
     MAX_BOX_SHRINKS = 3
+    # estimate_mode='constraint': a step may exceed delta by this fraction (an SQP iterate approaches a curved
+    # constraint from outside)
+    LIMIT_TOL = 0.05
 
     def __init__(self, prob, windtunnel, indicator='ncd', output_names=None, output_scales=None, delta0=0.1,
                  beta1=0.5, beta2=0.95, eta_rho=0.75, kappa=0.5, kappa_arm=1e-4, tau_sub=1e-8, tau_foc=1e-4,
@@ -345,8 +356,17 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         if trial_max_steps is not None and int(trial_max_steps) < 1:
             raise ValueError("trial_max_steps must be positive, got {!r}".format(trial_max_steps))
         self.trial_max_steps = None if trial_max_steps is None else int(trial_max_steps)
-        if estimate_mode not in ('bound', 'diagnostic'):
-            raise ValueError("estimate_mode must be 'bound' or 'diagnostic', got {!r}".format(estimate_mode))
+        if estimate_mode not in ('bound', 'penalty', 'constraint', 'diagnostic'):
+            raise ValueError("estimate_mode must be 'bound', 'penalty', 'constraint' or 'diagnostic', got {!r}".format(
+                estimate_mode))
+        if estimate_mode in ('penalty', 'constraint'):
+            if constraints != 'sqp' or indicator != 'residual':
+                raise ValueError("estimate_mode={!r} needs constraints='sqp' and indicator='residual'".format(estimate_mode))
+            if getattr(windtunnel, 'derivative_mode', 'forward') != 'forward' and \
+                    not getattr(windtunnel, 'record_rom_residual_gradient', False):
+                raise ValueError("estimate_mode={!r} needs a windtunnel model with derivative_mode='forward', or with "
+                                 "record_rom_residual_gradient set before its graph is built".format(estimate_mode))
+            windtunnel.record_rom_residual_gradient = True
         self.estimate_mode = estimate_mode
         if trial_adjoints not in ('always', 'accepted'):
             raise ValueError("trial_adjoints must be 'always' or 'accepted', got {!r}".format(trial_adjoints))
@@ -368,6 +388,9 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         p = prob
         constrained = getattr(p, "constrained", False)
         self.al = AugmentedLagrangian(p.c_lower if constrained else [], p.c_upper if constrained else [], penalty0)
+        if hasattr(self.rom, 'set_parameter_steps'):
+            # the box is the same in every scaled variable
+            self.rom.set_parameter_steps(1.0 / np.asarray(getattr(p, 'x_scaler', 1.0), dtype=float))
         # observed / raw estimate at the full-order trial points (calibration)
         self.ratios = []
         self.effectivity = 1.0
@@ -535,9 +558,30 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
             out['estimate'] = hit['estimate']
         else:
             out['estimate'] = self._raw_estimate(out, out['l'])
+        if self.estimate_mode in ('penalty', 'constraint'):
+            out['eta'] = float(self.windtunnel.last_rom_result.eta) if out['rom'] else np.nan
+            if derivatives and out['rom']:
+                out['residual_gradient'] = self._residual_gradient(x)
         out['x'] = np.array(x, dtype=float)
         self._cache[key] = out
         return out
+
+    def _residual_gradient(self, x):
+        """estimate_mode='penalty' or 'constraint': d(eta^2 / 2)/dx in the scaled design variables x, from the windtunnel's in its
+        parameter vector, whose entries have to be the design variables, unscaled and in their order."""
+        p = self.prob
+        parameters, gradient = self.windtunnel.last_rom_residual_gradient
+        scaler = np.asarray(getattr(p, 'x_scaler', 1.0), dtype=float)
+        if parameters.size != np.size(x) or not np.allclose(
+                (parameters + getattr(p, 'x_adder', 0.0)) * scaler, x, rtol=1e-8, atol=1e-8):
+            raise ValueError("estimate_mode={!r}: the flow model's parameters are not the design variables".format(
+                self.estimate_mode))
+        return gradient / scaler
+
+    def _penalty(self, out, delta, l_k, derivatives):
+        """estimate_mode='penalty': (|l_k| q^2 / (2 delta), its gradient or None), q = effectivity x eta."""
+        factor = abs(l_k) * self.effectivity**2 / delta
+        return factor * 0.5 * out['eta']**2, factor * out['residual_gradient'] if derivatives else None
 
     def _q(self, m):
         """The calibrated relative error estimate of a model evaluation (inf where there is none)."""
@@ -556,7 +600,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         if getattr(self.rom, 'test_space', None) == 'frozen' or getattr(self.rom, 'freeze_basis', False):
             # the ROM (or its basis) is frozen at this center by its first evaluation
             # (ReducedOrderModel.request_freeze)
-            self.rom.request_freeze()
+            self.rom.request_freeze(1.0 / np.asarray(getattr(self.prob, 'x_scaler', 1.0), dtype=float))
         m0 = self._rom_model(x_k, True, center)
         if m0 is None or m0['grad'] is None or not np.all(np.isfinite(m0['grad'])):
             return dict(x=x_k.copy(), m=m0, m0=m0, agc=None, iterations=0,
@@ -621,16 +665,27 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
 
     def _sqp_model(self, x, derivatives, center, x_k, correction):
         """constraints='sqp': the ROM's values (and gradients) at x, first-order corrected at x_k, with its L1
-        merit 'l' and raw estimate; raises _ModelFailed where the ROM fails."""
+        merit 'l' and raw estimate; raises _ModelFailed where the ROM fails. With estimate_mode='penalty' f and l include
+        the residual term 'penalty'; with 'constraint' 'margin' = 1 - (q / delta)^2, with its gradient 'd_margin'."""
         out = self._rom_model(x, derivatives, center)
         if out is None or not (np.isfinite(out['f']) and np.all(np.isfinite(out['c']))) or (
                 derivatives and not (np.all(np.isfinite(out['g'])) and np.all(np.isfinite(out['J'])))):
             raise _ModelFailed()
         s = np.asarray(x, dtype=float) - x_k
-        m = dict(x=out['x'], f=out['f'] + correction['f0'] + correction['g'] @ s,
+        penalty, d_penalty = 0.0, 0.0
+        if self.estimate_mode in ('penalty', 'constraint') and not out['rom']:
+            raise _ModelFailed()            # the full-order model solved it: not a value of this model
+        if self.estimate_mode == 'penalty':
+            penalty, d_penalty = self._penalty(out, self._subproblem_delta, self.merit(center['f'], center['c']), derivatives)
+        m = dict(x=out['x'], penalty=penalty, f=penalty + out['f'] + correction['f0'] + correction['g'] @ s,
                  c=out['c'] + correction['c0'] + correction['J'] @ s, estimate=out['estimate'])
         if derivatives:
-            m['g'], m['J'] = out['g'] + correction['g'], out['J'] + correction['J']
+            m['g'], m['J'] = out['g'] + correction['g'] + d_penalty, out['J'] + correction['J']
+        if self.estimate_mode == 'constraint':
+            factor = (self.effectivity / self._subproblem_delta)**2
+            m['margin'] = 1.0 - factor * out['eta']**2
+            if derivatives:
+                m['d_margin'] = -2.0 * factor * out['residual_gradient']
         m['l'] = self.merit(m['f'], m['c'])
         return m
 
@@ -670,8 +725,27 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
 
     def _in_trust_region(self, m, delta):
         """constraints='sqp': whether a model evaluation is inside the error-estimate trust region (always, with
-        estimate_mode='diagnostic')."""
-        return self.estimate_mode == 'diagnostic' or self._q(m) <= delta
+        estimate_mode='diagnostic' or 'penalty')."""
+        if self.estimate_mode == 'constraint':
+            return self._q(m) <= (1.0 + self.LIMIT_TOL) * delta
+        return self.estimate_mode != 'bound' or self._q(m) <= delta
+
+    def _updated_region(self, delta, radius, step, rho, outcome):
+        """constraints='sqp': (delta, box radius) after an iteration whose step was 'accepted' or 'rejected' on rho,
+        whose full-order solve 'failed', or that found 'no step'."""
+        if outcome == 'no step':
+            # the model was not tested against the full-order model: delta stays, the box shrinks (not below radius_min)
+            return delta, max(self.radius_shrink * radius, self.radius_min)
+        if outcome == 'failed':
+            return delta * self.beta1, self.radius_shrink_failed * step
+        if outcome == 'rejected':
+            return delta * self.beta1, self.radius_shrink * step
+        # delta as in Algorithm 1; the box on its own threshold (radius_expand_rho)
+        if rho >= self.eta_rho:
+            delta = min(delta / self.beta1, self.delta_max)
+        if rho >= self.radius_expand_rho and step >= 0.99 * radius:
+            radius = min(self.radius_expand * radius, self.radius_max)
+        return delta, radius
 
     @contextlib.contextmanager
     def _trial_limits(self):
@@ -710,6 +784,9 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                             fun=lambda x: np.concatenate([(model(x, False)['c'] - p.c_lower)[lo],
                                                           (p.c_upper - model(x, False)['c'])[hi]]),
                             jac=lambda x: np.vstack([model(x, True)['J'][lo], -model(x, True)['J'][hi]])))
+        if self.estimate_mode == 'constraint':
+            out.append(dict(type='ineq', fun=lambda x: model(x, False)['margin'],
+                            jac=lambda x: model(x, True)['d_margin']))
         return out
 
     def _kkt(self, x, center):
@@ -818,6 +895,13 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
             t *= self.kappa
         return None
 
+    def _minimize_in_box(self, model, x_k, box_lower, box_upper, constraints):
+        """constraints='sqp': one minimization of the model from x_k within the box and the constraints (SciPy form),
+        by SLSQP. Returns SciPy's result (x, nit, success, message). A subclass can use another optimizer."""
+        return minimize(lambda x: model(x, False)['f'], x_k, jac=lambda x: model(x, True)['g'], method='SLSQP',
+                        bounds=list(zip(box_lower, box_upper)), constraints=constraints,
+                        options=dict(maxiter=self.subproblem_maxiter, ftol=self.ftol))
+
     def _sqp_subproblem(self, x_k, center, delta, radius):
         """constraints='sqp' (module docstring): SLSQP on the corrected ROM within the box of the given radius,
         then cut back to q <= delta; the step is that point if its model merit is below the center's, else SLSQP
@@ -827,14 +911,18 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
         uncut (the step is SLSQP's converged result within the box and the trust region), stationary (no step,
         and SLSQP converged within the box: the center is a stationary point of the model) and message."""
         self._cache = {}
+        self._subproblem_delta = delta
         p = self.prob
         lower, upper = self._bounds()
         if getattr(self.rom, 'test_space', None) == 'frozen' or getattr(self.rom, 'freeze_basis', False):
-            self.rom.request_freeze()
+            self.rom.request_freeze(1.0 / np.asarray(getattr(self.prob, 'x_scaler', 1.0), dtype=float))
         at = self._rom_model(x_k, True, center)
         if at is None or not np.all(np.isfinite(at['g'])):
             return dict(x=x_k.copy(), m=None, iterations=0, radius=radius, stationary=False, uncut=False,
                         message="the model evaluation at the center failed")
+        if self.estimate_mode == 'constraint':
+            # the ROM's residual at the center is the full-order solve's: a smaller limit has no feasible point
+            self._subproblem_delta = delta = max(delta, 2.0 * self._q(at))
         correction = dict(f0=center['f'] - at['f'], c0=center['c'] - at['c'], g=center['g'] - at['g'],
                           J=center['J'] - at['J'])
         self.printer("TR-RB: first-order correction at the center: value {:.3e} (objective), {} (constraints); "
@@ -858,9 +946,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
             box_lower, box_upper = np.maximum(lower, x_k - radius * weights), np.minimum(upper, x_k + radius * weights)
             success = False
             try:
-                result = minimize(lambda x: model(x, False)['f'], x_k, jac=lambda x: model(x, True)['g'],
-                                  method='SLSQP', bounds=list(zip(box_lower, box_upper)), constraints=constraints,
-                                  options=dict(maxiter=self.subproblem_maxiter, ftol=self.ftol))
+                result = self._minimize_in_box(model, x_k, box_lower, box_upper, constraints)
                 x_s, note = np.clip(result.x, box_lower, box_upper), str(result.message)
                 iterations += int(result.nit)
                 success = bool(result.success)
@@ -945,7 +1031,9 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                             if self.max_subproblem_evaluations is not None else ""),
                          self.radius_expand, self.radius_expand_rho, self.radius_shrink, self.radius_shrink_failed,
                          self.radius_max,
-                         "cuts the step to q <= delta" if self.estimate_mode == 'bound' else "diagnostic only",
+                         {'bound': "cuts the step to q <= delta", 'diagnostic': "diagnostic only",
+                          'penalty': "a residual term in the subproblem's objective",
+                          'constraint': "q <= delta as a constraint of the subproblem"}[self.estimate_mode],
                          self.trial_max_steps if self.trial_max_steps is not None else "the model's",
                          "at every trial point" if self.trial_adjoints == 'always' else "at accepted points only",
                          self.tau_foc, self.feasibility_tol))
@@ -981,7 +1069,12 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
             # after the subproblem: its multipliers may have raised the merit weight
             phi_k = self.merit(center['f'], center['c'])
             if m_t is not None:
+                penalty = m_t.pop('penalty', 0.0)       # part of the subproblem, not of the model
+                m_t['f'] -= penalty
                 m_t['l'] = self.merit(m_t['f'], m_t['c'])
+                if self.estimate_mode == 'penalty':
+                    self.printer("TR-RB: the residual term at the subproblem's result: {:.3e} (estimated error {:.3e}, "
+                                 "delta {:.3e})".format(penalty, self.effectivity * m_t['estimate'], delta))
             step = self._box_step(x_t - x_k) if x_t.size else 0.0
             base = dict(iteration=k, delta=delta, radius=radius, merit=phi_k, violation=violation,
                         subproblem_iterations=sub['iterations'], evaluations=self._counts['evals'],
@@ -998,10 +1091,8 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                     radius = radius_k
                     self._set_radius_weights(center)
                     continue
-                # the model was not tested against the full-order model: delta stays, the box shrinks (not below
-                # radius_min)
                 no_step += 1
-                radius = max(self.radius_shrink * radius, self.radius_min)
+                delta, radius = self._updated_region(delta, radius, step, np.nan, 'no step')
                 self._record_trrb(base, kind="no step", accepted=False)
                 self.printer("TR-RB: iteration {}: no step ({}); box radius -> {:.3e}; first-order residual {:.3e}, "
                              "violation {:.3e}".format(k, sub['message'], radius, self.kkt['residual'], violation))
@@ -1015,8 +1106,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
             trial = self._trial_full_order(x_t, center)
             phi_t = self.merit(trial['f'], trial['c'])
             if self._full_order_failed():
-                delta *= self.beta1
-                radius = self.radius_shrink_failed * step
+                delta, radius = self._updated_region(delta, radius, step, np.nan, 'failed')
                 self._record_trrb(base, kind="full-order solve failed", accepted=False, model_merit=m_t['l'],
                                   trial_merit=phi_t)
                 self.printer("TR-RB: iteration {}: the full-order solve at the step ({:.3e}) failed; rejected, "
@@ -1030,15 +1120,7 @@ class TrustRegionReducedBasis(TrustRegionModelManagement):
                     self.effectivity = max(self.ratios[-self.calibration_window:])
                 rho = (phi_k - phi_t) / pred
                 accepted = bool(np.isfinite(rho) and rho >= self.eta_accept)
-                if accepted:
-                    # delta as in Algorithm 1; the box on its own threshold (radius_expand_rho)
-                    if rho >= self.eta_rho:
-                        delta = min(delta / self.beta1, self.delta_max)
-                    if rho >= self.radius_expand_rho and step >= 0.99 * radius:
-                        radius = min(self.radius_expand * radius, self.radius_max)
-                else:
-                    delta *= self.beta1
-                    radius = self.radius_shrink * step
+                delta, radius = self._updated_region(delta, radius, step, rho, 'accepted' if accepted else 'rejected')
                 self._record_trrb(base, kind="ratio", accepted=accepted, model_merit=m_t['l'], trial_merit=phi_t,
                                   rho=rho, model_error=error, estimate=estimate_t, q=q_t,
                                   trial_violation=self.al.violation(trial['c']))

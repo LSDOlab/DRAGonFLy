@@ -7,6 +7,7 @@ The flow cases are the jittered unit square of test_windtunnel_forward.py
 with the bottom side as the body wall: slip for Euler, adiabatic no-slip
 (SA-neg RANS, pseudo-transient continuation) for RANS.
 """
+import gc
 import os
 
 import numpy as np
@@ -15,6 +16,8 @@ from mpi4py import MPI
 from petsc4py import PETSc
 import ufl
 import dolfinx
+from csdl_alpha.api import manager as csdl_manager
+from csdl_alpha.src.recorder import Namespace
 
 from dragonfly_sim.core.windtunnel_model import DG_windtunnel_model
 from dragonfly_sim.core.reduced_order_model import ReducedOrderModel, LSPGSolver
@@ -51,8 +54,25 @@ def in_tmp_dir(tmp_path):
     cwd = os.getcwd()
     os.chdir(path)
     yield
+    meshes = [wt.mesh.mesh for wt in _WINDTUNNELS]
     while _WINDTUNNELS:
-        _close_writers(_WINDTUNNELS.pop())
+        wt = _WINDTUNNELS.pop()
+        _close_writers(wt)
+        solver = getattr(wt.sim_model, "solver", None)
+        if solver is not None:
+            solver._snes.destroy()      # it holds the solver's methods: a cycle Python's collector does not see
+        del wt, solver
+    # csdl holds every graph built so far, with its model: in a list of recorders and in the default value of
+    # an argument (Namespace's nodes=[], one list for the whole process)
+    csdl_manager.constructed_recorders.clear()
+    shared_nodes = Namespace.__init__.__defaults__[0]
+    if shared_nodes:
+        shared_nodes.clear()
+    # free the models with their communicators (under MPI, PETSc queues the destroyed objects of each mesh's
+    # communicator until garbage_cleanup), or the module runs out of MPICH's 2048
+    gc.collect()
+    for mesh in meshes:
+        PETSc.garbage_cleanup(mesh.comm)
     comm.Barrier()
     os.chdir(cwd)
 
@@ -767,6 +787,233 @@ def test_relative_g_tolerance_keeps_the_first_pass_reference():
     assert solver.g0 is not None and solver.g0 > 0.0
     # the first pass of one iteration started from g0; later passes began lower
     assert solver.last_g_norm < solver.g0
+
+
+# ----------------------------------------------------------------------
+# Mode derivatives in the basis (mode_derivatives)
+# ----------------------------------------------------------------------
+def _affine_state(model, n_parameters, state_weights):
+    """(state, S): u(mu) = K^-1 f(mu) with f affine in mu; state(mu) puts K^-1 f(mu) in the model's
+    u_vec and f(mu) in its problem, S is this rank's rows of the constant du/dmu."""
+    U = np.random.default_rng(21).standard_normal((model.n, n_parameters + 1)) * state_weights[:, None]
+
+    def state(mu):
+        x = model.u_vec.x.petsc_vec
+        x.array[:] = (U[:, 0] + U[:, 1:] @ mu)[model.rs:model.re]
+        model.problem.K.mult(x, model.problem.f)
+    return state, U[model.rs:model.re, 1:]
+
+
+@pytest.mark.parametrize("centering", [None, "mean", "warm_start"])
+@pytest.mark.parametrize("test_space", ["lspg", "galerkin"])
+@pytest.mark.verification
+def test_mode_derivatives_add_the_first_order_change(centering, test_space):
+    """The state is affine in 5 parameters, so a snapshot plus its first-order change is the solution
+    at any design. Three snapshots span a plane in the design space only: their basis misses the
+    solution elsewhere, with the mode derivatives it holds it. Without sensitivities the basis is the
+    ordinary one and the solve starts from the model's state; after that it starts from the first-order
+    prediction of the nearest snapshot that has them, and the others stay in the state basis."""
+    comm = MPI.COMM_WORLD
+    model = _LinearModel(comm)
+    scales = [1.0, 10.0, 0.1]
+    state, S = _affine_state(model, 5, np.tile(scales, model.n // 3))
+    rng = np.random.default_rng(5)
+    designs, query = rng.standard_normal((3, 5)), rng.standard_normal(5)
+    designs[2] = query + 1e-2           # the nearest one, without sensitivities
+    rom = ReducedOrderModel(rb_size=6, basis_mode="local_weighted", centering=centering, test_space=test_space,
+                            state_scaling=scales, mode_derivatives=True, eta_threshold=1e-10)
+    rom.set_up(model)
+    for mu in designs:
+        state(mu)
+        rom.add_snapshot(model, mu)
+    starts, run_passes = [], rom.run_passes
+
+    def recorded(model, *args):
+        starts.append(model.u_vec.x.petsc_vec.getArray().copy())
+        return run_passes(model, *args)
+    rom.run_passes = recorded
+
+    def solve():
+        state(query)
+        exact = model.u_vec.x.petsc_vec.getArray().copy()
+        state(designs[1])               # the warm start; the right-hand side is the query's again below
+        model.problem.f.array[:] = _matvec(model.problem.K, global_array(comm, exact), model)
+        result = rom.solve(model, query)
+        error = np.linalg.norm(global_array(comm, (result.solution - exact)))
+        return result, error / np.linalg.norm(global_array(comm, exact))
+
+    result, error = solve()
+    assert rom.basis is rom.pod.basis and rom.pod.basis_derivatives is None
+    assert error > 1e-4 and not result.accepted
+
+    for mu in designs[:2]:
+        rom.add_snapshot_sensitivities(mu, S)
+        result, error = solve()
+        assert error < 1e-9 and result.accepted
+    # the first solve started from the warm start, the second from the prediction, here the solution itself
+    snapshots = []
+    for mu in [*designs[:2], query]:
+        state(mu)
+        snapshots.append(model.u_vec.x.petsc_vec.getArray().copy())
+    np.testing.assert_allclose(starts[0], snapshots[1], rtol=1e-12)
+    np.testing.assert_allclose(starts[1], snapshots[2], rtol=1e-9)
+    nearest = int(np.argmin(np.linalg.norm(designs[:2] - query, axis=1)))
+    unchanged = {i: np.zeros(S.shape[0]) for i in range(2)}
+    rom._set_first_order_start(model, unchanged)
+    np.testing.assert_allclose(model.u_vec.x.petsc_vec.getArray(), snapshots[nearest], rtol=1e-9)
+    assert np.argmax(rom.pod.snapshot_weights) == 2 and rom.pod.basis.getSize()[1] == (3 if centering is None else 2)
+    assert rom.basis.getSize()[1] == result.basis_width > rom.pod.basis.getSize()[1]
+    V, w = rom.basis.getDenseArray(), np.ones(S.shape[0]) if rom.W is None else rom.W.w.getArray()
+    gram = comm.allreduce(V.T @ (w[:, None] * V), op=MPI.SUM)
+    assert gram == pytest.approx(np.eye(V.shape[1]), abs=1e-10)
+    rom.destroy()
+
+
+@pytest.mark.parametrize("test_space", ["lspg", "galerkin"])
+@pytest.mark.verification
+def test_mode_derivatives_from_a_single_snapshot(test_space):
+    """A ROM with one snapshot (the first iteration of TR-RB): its state and its first-order change are the
+    basis, which holds the solution at any design here; at the snapshot's own design, where the change
+    vanishes, the snapshot alone is left."""
+    comm = MPI.COMM_WORLD
+    model = _LinearModel(comm)
+    state, S = _affine_state(model, 5, np.ones(model.n))
+    rng = np.random.default_rng(6)
+    mu_1, query = rng.standard_normal((2, 5))
+    rom = ReducedOrderModel(rb_size=6, basis_mode="local_weighted", test_space=test_space, state_scaling=None,
+                            min_snapshots=1, mode_derivatives=True, eta_threshold=1e-10)
+    rom.set_up(model)
+    state(mu_1)
+    rom.add_snapshot(model, mu_1)
+    rom.add_snapshot_sensitivities(mu_1, S)
+    for mu, width in ((query, 2), (mu_1, 1)):
+        state(mu)                       # leaves the right-hand side of mu
+        exact = model.u_vec.x.petsc_vec.getArray().copy()
+        model.u_vec.x.petsc_vec.array[:] = 0.0
+        result = rom.solve(model, mu)
+        assert result.basis_width == width and result.accepted
+        np.testing.assert_allclose(global_array(comm, result.solution), global_array(comm, exact), rtol=1e-8, atol=1e-9)
+    rom.destroy()
+
+
+@pytest.mark.verification
+@pytest.mark.parametrize("derivative_directions", ["sensitivity_modes", "pod_modes"])
+def test_frozen_basis_with_the_centers_sensitivities(derivative_directions):
+    """mode_derivatives with test_space='frozen': the basis frozen at the center holds its sensitivities ('pod_modes':
+    as derivatives of the offset, the center's state), so here (a state affine in 5 parameters) it holds the solution at
+    every design; with fewer slots than sensitivities it keeps their leading modes, scaled by the parameter steps of
+    request_freeze."""
+    comm = MPI.COMM_WORLD
+    model = _LinearModel(comm)
+    state, S = _affine_state(model, 5, np.ones(model.n))
+    designs = np.random.default_rng(7).standard_normal((4, 5))
+    center = designs[1]
+
+    def frozen_rom(rb_size, steps):
+        rom = ReducedOrderModel(rb_size=rb_size, basis_mode="local_weighted", test_space="frozen", min_snapshots=1,
+                                state_scaling=[1.0, 1.0, 1.0], mode_derivatives=True, eta_threshold=np.inf,
+                                derivative_directions=derivative_directions)
+        rom.set_up(model)
+        for mu in designs[:2]:
+            state(mu)
+            rom.add_snapshot(model, mu)
+            rom.add_snapshot_sensitivities(mu, S)
+        rom.request_freeze(steps)       # at the center, whose state the model holds
+        rom.solve(model, center)
+        return rom
+
+    rom = frozen_rom(12, None)
+    V = rom.basis.getDenseArray().copy()
+    for mu in designs[2:]:
+        state(mu)                       # leaves the right-hand side of mu
+        exact = global_array(comm, model.u_vec.x.petsc_vec.getArray().copy())
+        result = rom.solve(model, mu)
+        np.testing.assert_allclose(global_array(comm, result.solution), exact, rtol=1e-8, atol=1e-9)
+        assert np.array_equal(rom.basis.getDenseArray(), V)
+
+    # a center within the snapshots' tolerance of a stored design adds no snapshot; its sensitivities are that snapshot's
+    near = center + 1e-12
+    state(near)
+    rom.add_snapshot(model, near)
+    rom.add_snapshot_sensitivities(near, S)
+    assert rom.n_snapshots == 2 and len(rom._snapshot_sensitivities) == 2
+    rom.request_freeze(None)
+    rom.solve(model, near)
+    state(designs[2])
+    exact = global_array(comm, model.u_vec.x.petsc_vec.getArray().copy())
+    np.testing.assert_allclose(global_array(comm, rom.solve(model, designs[2]).solution), exact, rtol=1e-8, atol=1e-9)
+    rom.destroy()
+
+    # one state vector (the difference of the two snapshots) and one sensitivity: the one with the large step
+    rom = frozen_rom(2, [1e-6, 1e-6, 1e-6, 1.0, 1e-6])
+    V = rom.basis.getDenseArray()
+    assert rom.basis.getSize()[1] == 2
+    s = S[:, 3] / np.sqrt(comm.allreduce(S[:, 3] @ S[:, 3], op=MPI.SUM))
+    s = s - V @ comm.allreduce(V.T @ s, op=MPI.SUM)
+    assert np.sqrt(comm.allreduce(s @ s, op=MPI.SUM)) < 1e-4
+    rom.destroy()
+
+
+@pytest.mark.verification
+def test_rebuilt_basis_with_the_modes_of_the_last_sensitivities():
+    """derivative_directions='sensitivity_modes': the basis, rebuilt at every design, holds the leading modes of the
+    sensitivities added last (the trust region's center's), scaled by set_parameter_steps, next to the state modes."""
+    comm = MPI.COMM_WORLD
+    model = _LinearModel(comm)
+    state, S = _affine_state(model, 5, np.ones(model.n))
+    designs = np.random.default_rng(7).standard_normal((4, 5))
+
+    def rom_with(rb_size, sensitivities):
+        rom = ReducedOrderModel(rb_size=rb_size, basis_mode="local_weighted", min_snapshots=1,
+                                state_scaling=[1.0, 1.0, 1.0], mode_derivatives=True, eta_threshold=np.inf,
+                                derivative_directions="sensitivity_modes")
+        rom.set_up(model)
+        for mu, S_mu in zip(designs[:2], sensitivities):
+            state(mu)
+            rom.add_snapshot(model, mu)
+            rom.add_snapshot_sensitivities(mu, S_mu)
+        return rom
+
+    def missing(rom, s):
+        """The part of s / |s| outside the basis."""
+        V = rom.basis.getDenseArray()
+        s = s / np.sqrt(comm.allreduce(s @ s, op=MPI.SUM))
+        s = s - V @ comm.allreduce(V.T @ s, op=MPI.SUM)
+        return np.sqrt(comm.allreduce(s @ s, op=MPI.SUM))
+
+    # room for every sensitivity: the solution of the affine problem, at every design
+    rom = rom_with(12, [S, S])
+    for mu in designs[2:]:
+        state(mu)                       # leaves the right-hand side of mu
+        exact = global_array(comm, model.u_vec.x.petsc_vec.getArray().copy())
+        result = rom.solve(model, mu)
+        np.testing.assert_allclose(global_array(comm, result.solution), exact, rtol=1e-8, atol=1e-9)
+        assert max(missing(rom, s) for s in S.T) < 1e-8
+    rom.destroy()
+
+    # one state vector and one sensitivity: the one with the large step, of the design added last
+    rom = rom_with(2, [S[:, ::-1], S])
+    for j in (3, 0):
+        rom.set_parameter_steps(np.where(np.arange(5) == j, 1.0, 1e-6))
+        state(designs[2])
+        rom.solve(model, designs[2])
+        assert rom.basis.getSize()[1] == 2
+        assert missing(rom, S[:, j]) < 1e-4 < missing(rom, S[:, 4 - j])
+    rom.destroy()
+
+
+@pytest.mark.unit_test
+def test_mode_derivatives_options():
+    for kw in (dict(basis_mode="global"), dict(freeze_basis=True), dict(adjoint_snapshots="concatenate")):
+        with pytest.raises(ValueError, match="mode_derivatives"):
+            ReducedOrderModel(mode_derivatives=True, **dict(dict(basis_mode="local_weighted"), **kw))
+    with pytest.raises(ValueError, match="derivative_directions"):
+        ReducedOrderModel(basis_mode="local_weighted", mode_derivatives=True, derivative_directions="state")
+    model = _LinearModel(MPI.COMM_WORLD)
+    rom = _linear_rom(model, basis_mode="local_weighted", mode_derivatives=True)
+    with pytest.raises(ValueError, match="2 sensitivity columns for 1 parameters"):
+        rom.add_snapshot_sensitivities(np.array([0.0]), np.zeros((model.re - model.rs, 2)))
+    rom.destroy()
 
 
 # ----------------------------------------------------------------------

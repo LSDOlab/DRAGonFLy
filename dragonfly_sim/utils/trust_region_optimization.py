@@ -27,6 +27,7 @@ globalizing SLSQP, as a reference for the cost of the iteration (the windtunnel 
 ROM). The subproblem has then solved x_t already, and the trial's evaluation resumes from that solution.
 """
 import contextlib
+from time import perf_counter
 
 import numpy as np
 from scipy.optimize import minimize
@@ -91,6 +92,7 @@ class TrustRegionModelManagement:
         self.printer = printer
         # per iteration: dict (see _record)
         self.iterations = []
+        self._start_time = perf_counter()
         # the designs (scaled, as bytes) the full-order model solved: n_full_order counts new designs, not
         # the re-runs of a design CSDL does before its derivatives
         self._full_order_designs = set()
@@ -380,8 +382,10 @@ class TrustRegionModelManagement:
         self._store_iteration(it)
 
     def _store_iteration(self, it):
-        """Keep the record `it` of a finished iteration, and add it to the DataStore (rank 0), which is then
-        written to data_store_file if one is given, replacing the last iteration's file."""
+        """Keep the record `it` of a finished iteration, with the wall time since the optimizer was created
+        ('walltime', seconds), and add it to the DataStore (rank 0), which is then written to data_store_file if
+        one is given, replacing the last iteration's file."""
+        it['walltime'] = perf_counter() - self._start_time
         self.iterations.append(it)
         if self.windtunnel.mesh.mesh.comm.Get_rank() != 0:
             return

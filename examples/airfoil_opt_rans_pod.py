@@ -50,6 +50,11 @@ them at the ROM's solution for its adjoint only, with the trial space's offset m
 leaves the solution, its residual and the test space as they are. --adjoint-bases per_output builds an
 adjoint basis of 5 vectors (or --adjoint-rb-size) per output row instead of one for all rows, all of
 them in the basis (so the hybrid's has up to 5 + 3 * 5 columns, the dual ROM's up to 3 * 5).
+--mode-derivatives computes the optimizer's derivatives in forward mode (derivative_mode='forward': 16 tangent
+systems per design instead of three adjoints) and appends the derivatives of the POD modes towards each design,
+from those state sensitivities, to the state basis (ReducedOrderModel mode_derivatives: 5 + 5 vectors, LSPG or
+--test-space galerkin); no adjoint is solved, so it runs without adjoint snapshots, hyper-reduction and adjoint
+errors. To compare with: --adjoint-snapshots none --test-space lspg --hyper-reduction none, the state basis alone.
 --basis-mode global
 builds the POD bases, state and adjoint, from all snapshots unweighted. --total-derivatives evaluates
 the optimizer's total derivatives a second time per design with the rejected ROM's adjoint
@@ -66,6 +71,7 @@ written to SLSQP_POD_<suffix>.npy; examples/hyperreduction_comparison.py summari
     OMP_NUM_THREADS=1 mpirun -n 4 python airfoil_opt_rans_pod.py --paired-update newton
     OMP_NUM_THREADS=1 mpirun -n 4 python airfoil_opt_rans_pod.py --dual-corrected
     OMP_NUM_THREADS=1 mpirun -n 4 python airfoil_opt_rans_pod.py --dual-corrected --basis-mode global
+    OMP_NUM_THREADS=1 mpirun -n 4 python airfoil_opt_rans_pod.py --mode-derivatives
 """
 import argparse
 import os
@@ -79,6 +85,7 @@ from modopt import CSDLAlphaProblem, SLSQP
 
 from dragonfly_sim.utils.mesh_manager_utils import airfoil_inner_bdry_function
 from dragonfly_sim.utils.mesh_io_utils import load_dolfinx_mesh
+from dragonfly_sim.utils.solver_utils import hpddm_available
 from dragonfly_sim.core.windtunnel_model import DG_windtunnel_model
 from dragonfly_sim.core.RANS_model import CompressibleRANSModel
 from dragonfly_sim.core.reduced_order_model import ReducedOrderModel
@@ -135,6 +142,10 @@ if __name__ == '__main__':
                              "adjoint_solve='dual_corrected' (instead of the concatenated basis)")
     parser.add_argument("--basis-mode", choices=["local_weighted", "global"], default="local_weighted",
                         help="the POD bases' mode, state and adjoint (default local_weighted)")
+    parser.add_argument("--mode-derivatives", action="store_true",
+                        help="forward-mode derivatives, whose state sensitivities give the derivatives of the POD "
+                             "modes appended to the state basis (instead of the adjoint snapshots; no "
+                             "hyper-reduction; --test-space galerkin, else lspg)")
     parser.add_argument("--total-derivatives", action="store_true",
                         help="also evaluate the total derivatives with the ROM adjoint at every rejected design "
                              "(rom_adjoint_total_derivatives; one more evaluation per design)")
@@ -148,6 +159,11 @@ if __name__ == '__main__':
     parser.add_argument("--maxiter", type=int, default=30,
                         help="SLSQP major iterations, of all runs together when the ROM drives (default 30)")
     args = parser.parse_args()
+    if args.mode_derivatives:
+        if args.dual_corrected or args.total_derivatives or args.basis_mode == "global":
+            parser.error("--mode-derivatives goes without --dual-corrected, --total-derivatives and --basis-mode global")
+        args.adjoint_snapshots, args.hyper_reduction = "none", "none"
+        args.test_space = "galerkin" if args.test_space == "galerkin" else "lspg"
 
     mesh_path = os.path.join(args.mesh_dir, GRID_FILE.format(args.grid))
     radius = args.farfield_radius if args.farfield_radius > 0 else None
@@ -184,7 +200,8 @@ if __name__ == '__main__':
     eta_schedule = args.eta_schedule if args.eta_schedule is not None else [args.eta_threshold]
     rom = ReducedOrderModel(rb_size=10, basis_mode=args.basis_mode, eta_threshold=eta_schedule[0],
                             distance_weighting='total_derivative', cubic_cutoff=0.8,
-                            adjoint_max_rank=args.adjoint_max_rank, **adjoint_kw)
+                            adjoint_max_rank=args.adjoint_max_rank, mode_derivatives=args.mode_derivatives,
+                            **adjoint_kw)
     hr_methods = {"none": (), "deim": ("deim",), "mdeim": ("mdeim",), "both": ("deim", "mdeim")}[
         args.hyper_reduction]
     hyper_reduction = HyperReductionComparison(methods=hr_methods, deim_n_modes=100,
@@ -201,7 +218,7 @@ if __name__ == '__main__':
     elif args.test_space == "hybrid" and args.hybrid_trial == "paired":
         suffix += "_paired" + ("" if args.paired_update == "warm_start" else "_" + args.paired_update)
     if args.adjoint_snapshots == "none" and not args.dual_corrected:
-        suffix += "_state_basis"
+        suffix += "_mode_derivatives" if args.mode_derivatives else "_state_basis"
     if args.adjoint_bases == "per_output":
         suffix += "_per_output"
     if args.adjoint_rb_size is not None:
@@ -220,7 +237,8 @@ if __name__ == '__main__':
                                           model_class=CompressibleRANSModel,
                                           model_kwargs={'Re': Re, 'T_inf_dim': T_inf},
                                           reduced_order_model=rom,
-                                          compute_all_adjoint_errors=True,
+                                          compute_all_adjoint_errors=not args.mode_derivatives,
+                                          derivative_mode="forward" if args.mode_derivatives else "reverse",
                                           profile_phases=True,
                                           hyper_reduction=hyper_reduction)
     csdl_flow_model.max_newton_iterations = 400
@@ -235,6 +253,9 @@ if __name__ == '__main__':
     csdl_flow_model.adjoint_ksp_options = {"ksp_type": "dgmres", "ksp_gmres_restart": 200, "ksp_dgmres_eigen": 30,
                                            "ksp_dgmres_max_eigen": 60, "ksp_pc_side": "right",
                                            "ksp_norm_type": "unpreconditioned"}
+    if args.mode_derivatives and not hpddm_available():
+        # without HPDDM's block GMRES, the adjoint's DGMRES column by column
+        csdl_flow_model.forward_ksp_options = csdl_flow_model.adjoint_ksp_options
 
     coefficients = DG_postprocessor(csdl_flow_model.mesh, csdl_flow_model.sim_model, csdl_flow_model.WALL_TAG,
                                     moments=csdl_flow_model.moments)

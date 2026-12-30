@@ -59,6 +59,18 @@ solve's residual is exact, so its solution follows the design through the true
 Jacobian A, and with its test basis Phi~ frozen the adjoint is
 (Phi~^T A V)^T lam = V^T g, psi = Phi~ lam, linearized about the method's own
 solution. Forming Phi~^T A V costs one full Jacobian assembly per design.
+
+ECSW (Farhat et al., IJNME 2014) is the third method here, for the frozen Petrov-Galerkin ROM (test_space=
+'frozen') only, which it can drive (HyperReductionComparison drive='ecsw'); it is not a method of the comparison. It
+samples cells instead of rows or entries, with one weight z_e >= 0 per cell, most of them zero, and stores no
+Jacobian: the reduced equations T^T S R = 0 become
+
+    sum_e z_e T_e^T S_e R_e = (Z T)^T S R = 0,
+
+the frozen ROM's own equations with the test basis Z T, so its adjoint is FrozenTestAdjoint with that basis.
+Residual and Jacobian are only assembled on the cells with a weight (RestrictedJacobian), the solution therefore
+differs from the frozen ROM's. At the center T = S A V, and the weights are fitted there to the reduced Jacobian:
+with T = Q R, Q^T Z Q ~= I (ECSW.fit). The center itself (R = 0) solves the equations with any weights.
 """
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -76,6 +88,7 @@ from dragonfly_sim.core.reduced_order_model import (LSPGSolver, HybridLSPGSolver
                                                      FrozenTestSolver, hybrid_test_basis, scaled_jacobian_basis,
                                                      orthonormal_state_rows)
 from dragonfly_sim.utils.petsc_utils import set_petsc_vec_array
+from dragonfly_sim.utils.pod_utils import tsqr
 from dragonfly_sim.utils.solver_profiling import PROFILER as _PROF
 
 # the CFFI options of the Newton problems' forms (Euler_model.set_up_solver,
@@ -190,7 +203,8 @@ class RestrictedJacobian:
     over those cells and their facets only (see the module docstring for the
     condensed models). bind() sets the rows, assemble() the values at the
     model's current state (with a reconstructed gradient, G must be up to
-    date: the full residual assembly of the LSPG step updates it).
+    date: the full residual assembly of the LSPG step updates it, or
+    residual(), the same restriction of the residual).
     """
 
     def __init__(self, model):
@@ -208,9 +222,12 @@ class RestrictedJacobian:
                            jit_options=_JIT)
             forms.ufl_form(self._keys[2], lambda: ufl.derivative(rec.gg_rhs, u, ufl.TrialFunction(u.function_space)),
                            jit_options=_JIT)
+            forms.ufl_form(("hyper_reduction", "b_G"), lambda: rec.gg_rhs, jit_options=_JIT)
         else:
             self._keys = (("hyper_reduction", "J"),)
             forms.ufl_form(self._keys[0], lambda: ufl.derivative(model.F, u), jit_options=_JIT)
+        forms.ufl_form(("hyper_reduction", "R"), lambda: model.F, jit_options=_JIT)
+        self._gradient_rows = None     # the rows of G in the cells of C2 (condensed)
         self._twin = None              # the sampled cells C1
         self._closure_twin = None      # C2: C1 and its facet neighbours (condensed)
         self._mats = {}
@@ -239,6 +256,7 @@ class RestrictedJacobian:
                 self._closure_twin = forms.restrict(entity_set=closure_set)
             else:
                 self._closure_twin.rebind(closure_set)
+            self._gradient_rows = forms.dofs_for_cells(closure, space=self.model.reconstruction.G.function_space)
             self.n_closure_cells = comm.allreduce(int(closure.size), op=MPI.SUM)
 
     def assemble(self):
@@ -267,6 +285,23 @@ class RestrictedJacobian:
                 self.A.axpy(1.0, m['C'], structure=PETSc.Mat.Structure.SUBSET_NONZERO_PATTERN)
             self.A.assemble()
             return self.A
+
+    def residual(self):
+        """
+        The steady residual R (the model's F) at the current state: this rank's
+        owned rows, exact on the sampled cells and not computed elsewhere. With
+        a reconstructed gradient, G is first updated in the cells those rows
+        read (C2), which assemble() reads too; elsewhere G keeps its old values,
+        until the next full residual or gradient update. Collective.
+        """
+        with _PROF.phase("assemble:residual_sampled"):
+            if self.condensed:
+                rec, rows = self.model.reconstruction, self._gradient_rows
+                b = self._closure_twin.assemble_vector_array(("hyper_reduction", "b_G"))
+                rec.G.x.array[rows] = b[rows] * rec.inv_mass.getArray(readonly=True)[rows]
+                rec.G.x.scatter_forward()
+            r = self._twin.assemble_vector_array(("hyper_reduction", "R"))
+            return r[:self.model.u_vec.x.petsc_vec.getLocalSize()]
 
     def _destroy_mats(self):
         # the sparsity belongs to one binding
@@ -518,6 +553,7 @@ class MDEIM(DEIM):
         self._SAV = None
         self._H = None
         self._T = self._T_SAV = None
+        self._bound = None                  # the points (self._indices) the sampled Jacobian is bound to
 
     # -- sparsity and snapshots ---------------------------------------------
     @property
@@ -577,21 +613,22 @@ class MDEIM(DEIM):
             self.rjac = RestrictedJacobian(model)
         positions, self._order = self._owned_entries()
         rows = self._row_of_nz[positions]
-        self.rjac.bind(np.unique(rows).astype(np.int32))
         self._S_local = None if S is None else S.getArray(readonly=True).copy()
         self._S_entry = np.ones(positions.size) if S is None else self._S_local[rows]
-
-        # where the points are in the sampled Jacobian's (fixed) sparsity; -1 for an entry
-        # outside it, a structural zero of the steady Jacobian
-        A_s = self.rjac.assemble()
-        indptr, cols, _ = A_s.getValuesCSR()
-        target = self._cols[positions]
-        self._positions = np.full(positions.size, -1, dtype=np.int64)
-        for i, (r, c) in enumerate(zip(rows, target)):
-            lo, hi = int(indptr[r]), int(indptr[r + 1])
-            j = lo + int(np.searchsorted(cols[lo:hi], c))
-            if j < hi and cols[j] == c:
-                self._positions[i] = j
+        if self._bound is not self._indices:
+            self.rjac.bind(np.unique(rows).astype(np.int32))
+            # where the points are in the sampled Jacobian's (fixed) sparsity; -1 for an entry
+            # outside it, a structural zero of the steady Jacobian
+            A_s = self.rjac.assemble()
+            indptr, cols, _ = A_s.getValuesCSR()
+            target = self._cols[positions]
+            self._positions = np.full(positions.size, -1, dtype=np.int64)
+            for i, (r, c) in enumerate(zip(rows, target)):
+                lo, hi = int(indptr[r]), int(indptr[r + 1])
+                j = lo + int(np.searchsorted(cols[lo:hi], c))
+                if j < hi and cols[j] == c:
+                    self._positions[i] = j
+            self._bound = self._indices
 
         with _PROF.phase("rom:mdeim_offline"):
             self._build_affine_operators(V, layout)
@@ -777,6 +814,179 @@ class HyperReducedLSPGAdjoint(HybridLSPGAdjoint):
 
 
 # ----------------------------------------------------------------------
+# ECSW: sampled cells with weights
+# ----------------------------------------------------------------------
+def nonnegative_weights(comm, C, d, tol):
+    """
+    Sparse z >= 0 with ||C z - d|| <= tol ||d||, by Lawson & Hanson's nonnegative
+    least squares stopped at that misfit: C (m, n_local) holds this rank's columns
+    (one per owned cell) of a column-distributed matrix, d (m,) is the same on every
+    rank. Returns (this rank's part of z, the relative misfit). At most m entries are
+    nonzero. The misfit stays above tol if no nonnegative z reaches it. Collective.
+    """
+    norms = np.linalg.norm(C, axis=0)
+    norms[norms == 0.0] = 1.0
+    start = comm.exscan(C.shape[1], op=MPI.SUM) or 0
+    d_norm = np.linalg.norm(d)
+    # the passive set: its columns (global indices), scaled to unit norm, replicated, and their Gram matrix
+    index, A = [], np.zeros((d.size, 0))
+    G, x = np.zeros((0, 0)), np.zeros(0)
+    residual, skip = np.array(d, dtype=float), []
+
+    def least_squares(A, G):
+        try:
+            factor = sp_la.cho_factor(G + 1e-14 * np.eye(len(G)))
+        except np.linalg.LinAlgError:
+            return np.linalg.lstsq(A, d, rcond=1e-12)[0]
+        z = sp_la.cho_solve(factor, A.T @ d)
+        return z + sp_la.cho_solve(factor, A.T @ (d - A @ z))          # refined: the Gram matrix squares the condition
+
+    while np.linalg.norm(residual) > tol * d_norm and len(index) < d.size:
+        gradient = (residual @ C) / norms
+        excluded = np.asarray(index + skip, dtype=np.int64) - start
+        gradient[excluded[(excluded >= 0) & (excluded < gradient.size)]] = -np.inf
+        best = (float(gradient.max()), int(start + gradient.argmax())) if gradient.size else (-np.inf, 0)
+        ranked = comm.allgather(best)
+        owner = min(range(comm.size), key=lambda r: (-ranked[r][0], ranked[r][1]))
+        value, j = ranked[owner]
+        if not value > 1e-15 * d_norm:
+            break
+        column = comm.bcast(C[:, j - start] / norms[j - start] if comm.rank == owner else None, root=owner)
+        g = A.T @ column
+        A_new = np.column_stack([A, column])
+        G_new = np.block([[G, g[:, None]], [g[None, :], np.array([[column @ column]])]])
+        z = least_squares(A_new, G_new)
+        if z[-1] <= 0.0:                                                # dependent on the others up to round-off
+            skip.append(j)
+            continue
+        index, A, G, x, skip = index + [j], A_new, G_new, np.append(x, 0.0), []
+        while z.min() <= 0.0:
+            negative = z <= 0.0
+            x = x + np.min(x[negative] / (x[negative] - z[negative])) * (z - x)
+            keep = x > 1e-13 * x.max()
+            if keep.all():
+                keep[np.argmin(np.where(negative, x, np.inf))] = False
+            index = [i for i, k in zip(index, keep) if k]
+            A, G, x = A[:, keep], G[np.ix_(keep, keep)], x[keep]
+            z = least_squares(A, G)
+        x, residual = z, d - A @ z
+    weights = np.zeros(C.shape[1])
+    for i, value in zip(index, x):
+        if start <= i < start + C.shape[1]:
+            weights[i - start] = value / norms[i - start]
+    return weights, float(np.linalg.norm(residual) / d_norm)
+
+
+class ECSW:
+    """
+    The sampled cells and weights of a frozen ROM (module docstring): fit() from its test basis at the center, or
+    set_weights(); then ECSWFrozenTestSolver solves with it. Holds no snapshots: the training matrix, k (k + 1) / 2 + 1
+    rows by one column per cell for k basis vectors, exists during fit() only. As at most as many cells get a weight as
+    there are rows, a basis of fewer than SPLIT_BELOW vectors has the rows of every state component on its own: a few
+    vectors alone would leave a handful of cells, and a much larger error than without sampling.
+
+    tol: the relative misfit at which fit() stops adding cells.
+    """
+    name = 'ecsw'
+    SPLIT_BELOW = 14            # with 5 state components at most as many rows as 30 vectors have
+
+    def __init__(self, model, tol=1e-2):
+        self.model = model
+        self.comm = model.mesh_obj.mesh.comm
+        self.tol = tol
+        self.rjac = RestrictedJacobian(model)
+        self.row_weights = None               # z_e of each owned row's cell
+        self.misfit = None
+
+    def _cell_rows(self):
+        """(owned cells, dofs per cell) local rows of the state, ordered by cell."""
+        V = self.model.u_vec.function_space
+        bs = V.dofmap.index_map_bs
+        n = V.mesh.topology.index_map(V.mesh.topology.dim).size_local
+        return (V.dofmap.list[:n][:, :, None] * bs + np.arange(bs)).reshape(n, -1)
+
+    def training_system(self, T):
+        """
+        (C, d) of the fit for the test basis T (this rank's rows): with T = Q R, column e of C holds the entries of
+        Q_e^T Q_e on and above the diagonal, those above it times sqrt(2), over sqrt(k), and 1 / (number of cells); d
+        those of the identity and 1. So ||C z - d||^2 = ||Q^T Z Q - I||_F^2 / k + (mean weight - 1)^2. With fewer than
+        SPLIT_BELOW vectors these are the products of every state component's rows of Q, which add up to the identity
+        over the components, one component after the other. Collective.
+        """
+        Q = tsqr(self.comm, T)[0]
+        k, rows = T.shape[1], self._cell_rows()
+        n_cells = self.comm.allreduce(rows.shape[0], op=MPI.SUM)
+        bs = self.model.u_vec.function_space.dofmap.index_map_bs
+        groups = [rows[:, c::bs] for c in range(bs)] if k < self.SPLIT_BELOW else [rows]
+        n = len(groups) * k * (k + 1) // 2 + 1
+        C, d = np.empty((n, rows.shape[0])), np.zeros(n)
+        first = 0
+        for rows_c in groups:
+            for i in range(k):
+                scale = np.full(k - i, np.sqrt(2.0 / k))
+                scale[0] = np.sqrt(1.0 / k)
+                block = slice(first, first + k - i)
+                C[block] = np.einsum('ec,ecj->je', Q[:, i][rows_c], Q[:, i:][rows_c]) * scale[:, None]
+                d[first] = scale[0]
+                first += k - i
+        if len(groups) > 1:
+            d = self.comm.allreduce(C.sum(axis=1), op=MPI.SUM)          # all weights 1
+        C[-1], d[-1] = 1.0 / n_cells, 1.0
+        return C, d
+
+    def fit(self, T):
+        """Fit the weights to the test basis T of the center and bind the assembly to their cells. Collective."""
+        weights, self.misfit = nonnegative_weights(self.comm, *self.training_system(T), self.tol)
+        self.set_weights(weights)
+
+    def set_weights(self, weights):
+        """Take the cell weights `weights` (this rank's owned cells). Collective."""
+        self.row_weights = np.zeros(self.model.u_vec.x.petsc_vec.getLocalSize())
+        rows = self._cell_rows()
+        self.row_weights[rows] = np.asarray(weights, dtype=float)[:, None]
+        self.rjac.bind(rows[np.asarray(weights) > 0.0].reshape(-1))
+
+    @property
+    def n_cells(self):
+        return self.rjac.n_cells
+
+    def destroy(self):
+        self.rjac.destroy()
+
+
+class ECSWFrozenTestSolver(FrozenTestSolver):
+    """
+    FrozenTestSolver on the sampled cells of `ecsw` (an ECSW with weights): the equations (Z T)^T S R(mean + V a) = 0,
+    whose residual and Jacobian are assembled on those cells only. The line search's merit is sampled too,
+    ||Z^1/2 S R||^2 / 2. `T` is the full test basis; the solver's T is Z T, which is what FrozenTestAdjoint needs for
+    these equations.
+    """
+
+    def __init__(self, V, comm, T=None, ecsw=None, **kwargs):
+        super().__init__(V, comm, T=ecsw.row_weights[:, None] * T, **kwargs)
+        self.ecsw = ecsw
+
+    def _weighted_residual(self, model):
+        Sr = self.ecsw.rjac.residual()
+        if self.S is not None:
+            Sr = self.S.getArray(readonly=True) * Sr
+        return Sr, float(np.sqrt(self.comm.allreduce(float(self.ecsw.row_weights @ Sr**2), op=MPI.SUM)))
+
+    def _reduced_system(self, model):
+        Sr, r_norm = self._weighted_residual(model)                     # first: it updates the gradient A reads
+        A = self.ecsw.rjac.assemble()
+        with _PROF.phase("rom:project"):
+            self._AV = A.matMult(self.V) if self._AV is None else A.matMult(self.V, result=self._AV)
+            SAV = self._AV.getDenseArray()
+            if self.S is not None:
+                SAV = self.S.getArray(readonly=True)[:, None] * SAV
+            H = self.comm.allreduce(self.T.T @ SAV, op=MPI.SUM)
+            g = self.comm.allreduce(self.T.T @ Sr, op=MPI.SUM)
+            self._merit_gradient = self.comm.allreduce(SAV.T @ (self.ecsw.row_weights * Sr), op=MPI.SUM)
+        return H, g, r_norm
+
+
+# ----------------------------------------------------------------------
 # The comparison driver
 # ----------------------------------------------------------------------
 @dataclass
@@ -812,9 +1022,11 @@ class HyperReductionComparison:
                                         solution, the sampled assembly's
                                         exactness and the approximation error
                                         (full Jacobian assemblies; diagnostic)
-      drive                             None, or 'mdeim': no comparison; the
-                                        method drives the ROM's own solves
-                                        instead (test_space='frozen' only)
+      drive                             None, or 'mdeim' or 'ecsw' (methods then holds
+                                        only that): no comparison; the method drives
+                                        the ROM's own solves instead (test_space
+                                        'frozen', 'mdeim' also 'lspg')
+      ecsw_tol                          the relative misfit of the ECSW weights
 
     The defaults are those of the project-sandbox windtunnel model.
 
@@ -825,22 +1037,36 @@ class HyperReductionComparison:
     freeze takes its step from them (frozen_solver). The residual and the test
     basis stay exact, so the solution and adjoint are the frozen ROM's; what
     changes is the cost and the convergence of the Newton loop.
+
+    With test_space='lspg', whose basis is rebuilt at every design, the MDEIM basis
+    and its points are rebuilt after every full-order solve (the first ROM solve that
+    follows, in a trust region its center), and the operators on every new basis
+    (lspg_solver). There S A V is the test basis too, so the solution is that of the
+    test basis from the approximate Jacobian (HyperReducedLSPG), and its adjoint the
+    one consistent with it (HyperReducedLSPGAdjoint).
+
+    drive='ecsw' (test_space='frozen') samples the frozen ROM's equations themselves: at every freeze the cell
+    weights are fitted to its test basis (ECSW.fit), and the solves until the next freeze assemble residual and
+    Jacobian on the cells with a weight (ECSWFrozenTestSolver). Their solution differs from the frozen ROM's, their
+    adjoint is the one of the sampled equations. No Jacobian is harvested or stored.
     """
 
     def __init__(self, methods=METHODS, deim_n_modes=100, deim_n_points=None, deim_max_rank=None,
                  deim_max_snapshots_per_solve=10, mdeim_n_modes=10, mdeim_n_points=None, mdeim_max_rank=15,
                  mdeim_max_snapshots_per_solve=4, min_snapshot_norm=None, qr_rank_tol=1e-10, validate=False,
-                 drive=None):
+                 drive=None, ecsw_tol=1e-2):
         methods = tuple(methods)
-        if not methods or any(m not in METHODS for m in methods):
+        if drive not in (None, 'mdeim', 'ecsw') or (drive is not None and methods != (drive,)):
+            raise ValueError("drive must be None, or 'mdeim' or 'ecsw' with methods=(drive,), got drive={!r}, "
+                             "methods={}".format(drive, methods))
+        if drive is None and (not methods or any(m not in METHODS for m in methods)):
             raise ValueError("methods must be a nonempty subset of {}, got {}".format(METHODS, methods))
-        if drive not in (None, 'mdeim') or (drive is not None and methods != (drive,)):
-            raise ValueError("drive must be None or 'mdeim' with methods=('mdeim',), got drive={!r}, methods={}".format(
-                drive, methods))
         self.methods = methods
         self.drive = drive
-        # drive: the operators of the current freeze are usable, and what they are (freeze)
+        # drive: the operators of the current freeze (test_space='lspg': the MDEIM basis and points) are
+        # usable, and what they are (freeze, lspg_solver)
         self._driving = False
+        self._stale = True                  # test_space='lspg': snapshots were added since the basis was built
         self._freeze_info = None
         self.deim_n_modes, self.deim_n_points, self.deim_max_rank = deim_n_modes, deim_n_points, deim_max_rank
         self.mdeim_n_modes, self.mdeim_n_points, self.mdeim_max_rank = mdeim_n_modes, mdeim_n_points, mdeim_max_rank
@@ -849,6 +1075,7 @@ class HyperReductionComparison:
         self.min_snapshot_norm = min_snapshot_norm
         self.qr_rank_tol = qr_rank_tol
         self.validate = validate
+        self.ecsw_tol, self.ecsw = ecsw_tol, None
         self.models = {}
         self.comm = None
         self._buffers = {m: [] for m in methods}
@@ -869,9 +1096,12 @@ class HyperReductionComparison:
     def set_up(self, model, rom):
         """Build the DEIM/MDEIM of `model`, following the bases of `rom` (with drive, attached
         to it as its jacobian_hyper_reduction)."""
-        if self.drive is not None and rom.test_space != 'frozen':
-            raise ValueError("drive='{}' needs a ROM with test_space='frozen', got {!r}".format(
-                self.drive, rom.test_space))
+        if self.drive == 'ecsw' and rom.test_space != 'frozen':
+            raise ValueError("drive='ecsw' needs a ROM with test_space='frozen', got {!r}".format(rom.test_space))
+        if self.drive is not None and not (rom.test_space == 'frozen' or (
+                rom.test_space == 'lspg' and rom.adjoint_snapshots is None and not rom.freeze_basis)):
+            raise ValueError("drive='{}' needs a ROM with test_space='frozen', or 'lspg' without adjoint_snapshots "
+                             "and freeze_basis, got {!r}".format(self.drive, rom.test_space))
         self.destroy()
         self.comm = model.mesh_obj.mesh.comm
         kw = dict(basis_mode=rom.basis_mode, qr_rank_tol=self.qr_rank_tol, min_snapshot_norm=self.min_snapshot_norm)
@@ -883,10 +1113,19 @@ class HyperReductionComparison:
                                          max_rank=self.mdeim_max_rank, **kw)
         if self.drive is not None:
             rom.jacobian_hyper_reduction = self
+        if self.drive == 'ecsw':
+            self.ecsw = ECSW(model, tol=self.ecsw_tol)
+            PETSc.Sys.Print("Hyper-reduction driving the ROM's Newton loop: ECSW (misfit {:.0e})".format(self.ecsw_tol))
+            return
         PETSc.Sys.Print("Hyper-reduction {}: {}; bases follow the ROM's ({})".format(
             "comparison" if self.drive is None else "driving the ROM's Newton loop",
             ", ".join("{} ({} modes)".format(n.upper(), h.n_modes) for n, h in self.models.items()),
             rom.basis_mode))
+
+    @property
+    def harvests(self):
+        """Whether it is trained on the Jacobians of the full-order solves (ECSW is not)."""
+        return self.drive != 'ecsw'
 
     # -- harvesting the full-order Jacobians -----------------------------------
     def _sink(self, A):
@@ -981,6 +1220,7 @@ class HyperReductionComparison:
             PETSc.Sys.Print("{} snapshots: {} of {} added a direction; {} stored, rank {}".format(
                 name.upper(), added, offered, hr.n_snapshots, hr.snapshot_matrix.rank))
         self.discard_buffers()
+        self._stale = True
         return counts
 
     def discard_buffers(self):
@@ -1080,7 +1320,7 @@ class HyperReductionComparison:
         self._compared_key = key
         return results
 
-    # -- driving the frozen ROM (drive) ------------------------------------------
+    # -- driving the ROM (drive) ------------------------------------------
     def freeze(self, model, rom, frozen):
         """
         The operators of the ROM's freeze `frozen` (its dict of V, mean, S, T),
@@ -1089,6 +1329,8 @@ class HyperReductionComparison:
         snapshot or with a failure, the solves until the next freeze take
         the exact Jacobian. Collective.
         """
+        if self.drive == 'ecsw':
+            return self._freeze_ecsw(model, frozen)
         name = self.drive
         hr = self.models[name]
         hr.release()
@@ -1098,7 +1340,7 @@ class HyperReductionComparison:
         # sampled entries, a chord Newton
         if hr.n_snapshots < 1:
             PETSc.Sys.Print("{}: no snapshot stored; the ROM solves take the exact Jacobian until the next "
-                            "freeze".format(name.upper()))
+                            "{}".format(name.upper(), "freeze" if frozen['T'] is not None else "full-order solve"))
             self._freeze_info = dict(driving=False, n_snapshots=hr.n_snapshots)
             return False
         try:
@@ -1111,7 +1353,7 @@ class HyperReductionComparison:
             model.update_derived_fields()
             hr.prepare(model, frozen['V'], frozen['S'], test_basis=frozen['T'])
         except ValueError as exc:
-            PETSc.Sys.Print("{}: no operators at this freeze ({}); the ROM solves take the exact Jacobian".format(
+            PETSc.Sys.Print("{}: no operators here ({}); the ROM solves take the exact Jacobian".format(
                 name.upper(), exc))
             hr.release()
             self._freeze_info = dict(driving=False, n_snapshots=hr.n_snapshots)
@@ -1122,7 +1364,7 @@ class HyperReductionComparison:
             assembled_cells=hr.rjac.n_closure_cells,
             total_cells=model.mesh_obj.mesh.topology.index_map(model.mesh_obj.mesh.topology.dim).size_global,
             conditioning=hr.conditioning(), n_snapshots=hr.n_snapshots, offline_walltime=offline)
-        PETSc.Sys.Print("{} drives the frozen ROM: {} modes, {} points on {} of {} cells ({} assembled), "
+        PETSc.Sys.Print("{} drives the ROM: {} modes, {} points on {} of {} cells ({} assembled), "
                         "conditioning {:.3e}, {} snapshots; offline wall time {:.3f}".format(
                             name.upper(), hr.n_basis_modes, hr.indices.size, hr.rjac.n_cells,
                             self._freeze_info['total_cells'], hr.rjac.n_closure_cells,
@@ -1130,16 +1372,57 @@ class HyperReductionComparison:
         self._driving = True
         return True
 
+    def _freeze_ecsw(self, model, frozen):
+        """freeze() of drive='ecsw': the cell weights for the frozen test basis; the exact equations if no
+        nonnegative weights reach the misfit."""
+        ecsw, t0 = self.ecsw, perf_counter()
+        with _PROF.phase("rom:ecsw_fit"):
+            ecsw.fit(frozen['T'])
+        self._driving = ecsw.misfit <= ecsw.tol
+        info = self._freeze_info = dict(
+            driving=self._driving, misfit=ecsw.misfit, sampled_cells=ecsw.n_cells,
+            assembled_cells=ecsw.rjac.n_closure_cells,
+            total_cells=model.mesh_obj.mesh.topology.index_map(model.mesh_obj.mesh.topology.dim).size_global,
+            offline_walltime=perf_counter() - t0)
+        PETSc.Sys.Print("ECSW {}: {} of {} cells ({} assembled), misfit {:.3e}; offline wall time {:.3f}".format(
+            "drives the ROM" if self._driving else "misses its misfit, the ROM solves take all cells until the next freeze",
+            info['sampled_cells'], info['total_cells'], info['assembled_cells'], info['misfit'], info['offline_walltime']))
+        return self._driving
+
     def frozen_solver(self, rom, frozen, S, comm):
         """The Newton loop of a frozen ROM solve (rom.make_solver) on the operators of
         the last freeze; None when it has none (the ROM then takes the exact Jacobian)."""
         if not self._driving:
             return None
+        if self.drive == 'ecsw':
+            return rom.make_solver(ECSWFrozenTestSolver, frozen['V'], S, frozen['mean'], comm, T=frozen['T'],
+                                   ecsw=self.ecsw)
         return rom.make_solver(HyperReducedFrozenTestSolver, frozen['V'], S, frozen['mean'], comm, T=frozen['T'],
                                operator=self.models[self.drive])
 
+    def lspg_solver(self, model, rom, V, S, comm):
+        """The Newton loop (HyperReducedLSPG) of an LSPG solve of `rom` on its basis V, the design's, with the
+        residual weight S: the operators on V, after the MDEIM basis and points when snapshots were added since
+        the last (freeze, at this design and state). None without them: the exact Jacobian. Collective."""
+        hr = self.models[self.drive]
+        if self._stale:
+            self.freeze(model, rom, dict(V=V, S=S, T=None))
+            self._stale = False
+        elif self._driving:
+            model.update_derived_fields()
+            hr.prepare(model, V, S)
+        if not self._driving:
+            return None
+        return rom.make_solver(HyperReducedLSPG, V, S, rom.pod.mean, comm, operator=hr)
+
+    def lspg_adjoint(self, V, S, comm, parameter_vector, result):
+        """The adjoint of the lspg_solver solve with ROMResult `result` (owns S)."""
+        adjoint = HyperReducedLSPGAdjoint(self.models[self.drive], V, S, comm, parameter_vector, result.solution)
+        adjoint.accepted = result.accepted
+        return adjoint
+
     def pop_freeze_info(self):
-        """What the last freeze built (a dict, see freeze), once; None if nothing froze since."""
+        """What the last freeze built (a dict, see freeze), once; None if nothing was built since."""
         info, self._freeze_info = self._freeze_info, None
         return info
 
@@ -1195,11 +1478,14 @@ class HyperReductionComparison:
         self._solutions = {}
         self.design = None
         self._compared_key = None
-        self._driving = False
+        self._driving, self._stale = False, True
 
     def destroy(self):
         self._release_operators()
         for hr in self.models.values():
             hr.destroy()
         self.models = {}
+        if self.ecsw is not None:
+            self.ecsw.destroy()
+            self.ecsw = None
         self.discard_buffers()

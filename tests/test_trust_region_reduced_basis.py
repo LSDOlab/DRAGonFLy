@@ -84,6 +84,7 @@ class _EnrichedRosenbrock(csdl.CustomExplicitOperation):
         outputs['c'] = x[0] + x[1] + ec
         wt.last_solve_rom_accepted = self.accepted
         wt.last_rom_result = SimpleNamespace(eta=self._distance(x)[0]) if self.accepted else None
+        wt.last_rom_residual_gradient = None
         wt.previous_solution = x.copy()
         wt.eval_idx += 1
         self.log.append((x.copy(), self.accepted))
@@ -93,6 +94,9 @@ class _EnrichedRosenbrock(csdl.CustomExplicitOperation):
             raise ValueError("apply_inverse_jacobian residual norm is too high")
         x = np.asarray(inputs['x'], dtype=float)
         _, gf, _, gc = self._error(x) if self.accepted else (0.0, 0.0, 0.0, 0.0)
+        if self.accepted:
+            eta, v = self._distance(x)
+            self.windtunnel.last_rom_residual_gradient = (x.copy(), eta * 2.0 * v)
         derivatives['f', 'x'] = (exact_gradient(x) + gf)[None, :]
         derivatives['c', 'x'] = (np.array([1.0, 1.0]) + gc)[None, :]
 
@@ -141,6 +145,8 @@ def test_trust_region_reduced_basis_writes_the_data_store_after_every_iteration(
                                    data_store_file="trrb.npy", printer=lambda *a: None)
     trrb.solve()
     _check_writes(counts, len(trrb.iterations))
+    times = [it['walltime'] for it in data_store.trust_region_iterations]
+    assert len(times) == len(trrb.iterations) and times[0] > 0.0 and np.all(np.diff(times) > 0.0)
 
 
 @pytest.mark.unit_test
@@ -597,6 +603,86 @@ def test_diagnostic_error_estimate_does_not_cut_the_step(monkeypatch, constraine
 
 
 @pytest.mark.unit_test
+@pytest.mark.parametrize("constrained", [False, True])
+def test_residual_term_in_the_subproblem_converges_to_the_full_order_optimum(monkeypatch, constrained):
+    """estimate_mode='penalty': the residual term keeps the first step's residual below the one without it, its
+    gradient is the derivative of its value, the center stays first-order exact, and the run converges to the
+    full-order optimum. The term is relative to the center's merit, which goes to 0 here without the constraint:
+    delta has to grow with the good steps (delta_max), or the term slows the last iterations down."""
+    cons = [dict(type='ineq', fun=lambda x: C_UPPER - x[0] - x[1])] if constrained else []
+    reference = minimize(exact, [-1.2, 1.0], jac=exact_gradient, method='SLSQP', bounds=[(-2.0, 2.0)] * 2,
+                         constraints=cons, options=dict(ftol=1e-14, maxiter=500)).x
+    first_q = {}
+    for mode in ('diagnostic', 'penalty'):
+        prob, op, windtunnel = _problem(monkeypatch, constrained)
+        trrb = TrustRegionReducedBasis(prob, windtunnel, indicator='residual', delta0=1e-2,
+                                       tau_foc=SQP_TAU_FOC, feasibility_tol=1e-9, max_iterations=60,
+                                       max_full_order=200, max_subproblem_iterations=50, constraints='sqp', ftol=1e-14,
+                                       estimate_mode=mode)
+        checked = []
+        if mode == 'penalty':
+            subproblem = trrb._sqp_subproblem
+
+            def with_gradient_check(x_k, center, delta, radius):
+                sub = subproblem(x_k, center, delta, radius)
+                if not checked:
+                    model = trrb._sqp_ctx['model']
+                    at = model(x_k, True)
+                    assert at['penalty'] == 0.0
+                    assert np.allclose(at['g'], center['g'], atol=1e-10)
+                    x, h = x_k + np.array([0.03, -0.02]), 1e-6
+                    m = model(x, True)
+                    assert m['penalty'] > 0.0
+                    fd = [(model(x + h * e, False)['f'] - model(x - h * e, False)['f']) / (2.0 * h) for e in np.eye(2)]
+                    assert np.allclose(m['g'], fd, rtol=1e-6), (m['g'], fd)
+                    checked.append(True)
+                return sub
+            trrb._sqp_subproblem = with_gradient_check
+        x_final = trrb.solve()
+        print(trrb.summary())
+        assert trrb.reason == "converged", trrb.reason
+        assert np.allclose(x_final, reference, atol=1e-5), (x_final, reference)
+        assert not any("cut to" in it['message'] for it in trrb.iterations)
+        first_q[mode] = trrb.iterations[0]['q']
+        assert checked or mode == 'diagnostic'
+    assert first_q['penalty'] < 0.8 * first_q['diagnostic'], first_q
+
+
+@pytest.mark.unit_test
+@pytest.mark.parametrize("constrained", [False, True])
+def test_residual_limit_as_a_constraint_of_the_subproblem(monkeypatch, constrained):
+    """estimate_mode='constraint': the steps reach the limit on the ROM's error and stay within it without a cut-back, the
+    constraint's gradient is the derivative of its value, and the run converges to the full-order optimum."""
+    cons = [dict(type='ineq', fun=lambda x: C_UPPER - x[0] - x[1])] if constrained else []
+    reference = minimize(exact, [-1.2, 1.0], jac=exact_gradient, method='SLSQP', bounds=[(-2.0, 2.0)] * 2,
+                         constraints=cons, options=dict(ftol=1e-14, maxiter=500)).x
+    prob, op, windtunnel = _problem(monkeypatch, constrained)
+    trrb = TrustRegionReducedBasis(prob, windtunnel, indicator='residual', delta0=1e-2, tau_foc=SQP_TAU_FOC,
+                                   feasibility_tol=1e-9, max_iterations=60, max_full_order=200, max_subproblem_iterations=50,
+                                   constraints='sqp', ftol=1e-14, estimate_mode='constraint')
+    subproblem, checked = trrb._sqp_subproblem, []
+
+    def with_gradient_check(x_k, center, delta, radius):
+        sub = subproblem(x_k, center, delta, radius)
+        if not checked:
+            model = trrb._sqp_ctx['model']
+            assert model(x_k, True)['margin'] == 1.0
+            x, h = x_k + np.array([0.03, -0.02]), 1e-6
+            m = model(x, True)
+            fd = [(model(x + h * e, False)['margin'] - model(x - h * e, False)['margin']) / (2.0 * h) for e in np.eye(2)]
+            assert np.allclose(m['d_margin'], fd, rtol=1e-6), (m['d_margin'], fd)
+            checked.append(True)
+        return sub
+    trrb._sqp_subproblem = with_gradient_check
+    x_final = trrb.solve()
+    print(trrb.summary())
+    assert checked and trrb.reason == "converged", trrb.reason
+    assert np.allclose(x_final, reference, atol=1e-5), (x_final, reference)
+    ratios = [it['q'] / it['delta'] for it in trrb.iterations if 'q' in it]
+    assert max(ratios) <= 1.0 + trrb.LIMIT_TOL and ratios[0] > 0.95, ratios
+
+
+@pytest.mark.unit_test
 def test_trial_solves_get_the_pseudo_step_limit_and_a_failure_shrinks_the_box(monkeypatch):
     """trial_max_steps applies to the trial points' full-order solves only (the start keeps the model's limit,
     which is restored after each trial); a failed trial solve sets the box to radius_shrink_failed x the step."""
@@ -630,6 +716,11 @@ def test_estimate_and_trial_option_validation(monkeypatch):
     prob, _, windtunnel = _problem(monkeypatch, True)
     with pytest.raises(ValueError, match="estimate_mode"):
         TrustRegionReducedBasis(prob, windtunnel, indicator='residual', constraints='sqp', estimate_mode='off')
+    with pytest.raises(ValueError, match="estimate_mode='penalty'"):
+        TrustRegionReducedBasis(prob, windtunnel, indicator='residual', estimate_mode='penalty')
+    windtunnel.derivative_mode = 'reverse'
+    with pytest.raises(ValueError, match="record_rom_residual_gradient"):
+        TrustRegionReducedBasis(prob, windtunnel, indicator='residual', constraints='sqp', estimate_mode='constraint')
     with pytest.raises(ValueError, match="radius_shrink_failed"):
         TrustRegionReducedBasis(prob, windtunnel, indicator='residual', constraints='sqp', radius_shrink_failed=2.0)
     with pytest.raises(ValueError, match="trial_max_steps"):

@@ -1,8 +1,8 @@
 """
-core/hyper_reduction.py: the sampled Jacobian assembly (exact on its rows, for
-the plain and the condensed-gradient models), DEIM and MDEIM, the
-hyper-reduced LSPG solve and adjoint, and the comparison beside the ROM in
-DG_windtunnel_model.
+core/hyper_reduction.py: the sampled Jacobian and residual assembly (exact on
+their rows, for the plain and the condensed-gradient models), DEIM and MDEIM, the
+hyper-reduced LSPG solve and adjoint, the sampled cells and weights of ECSW, and the
+comparison beside the ROM in DG_windtunnel_model.
 
 The flow cases are those of test_reduced_order_model.py. Every test is
 communicator-agnostic (test_parallel.py runs this module on 3 ranks, where the
@@ -15,10 +15,12 @@ from petsc4py import PETSc
 
 from dragonfly_sim.core.hyper_reduction import (RestrictedJacobian, DEIM, MDEIM, HyperReducedLSPG,
                                                 HyperReducedLSPGAdjoint, HyperReducedFrozenTestSolver,
-                                                HyperReductionComparison, greedy_deim_indices, design_weights)
-from dragonfly_sim.core.reduced_order_model import ReducedOrderModel, LSPGSolver, LSPGAdjoint, FrozenTestSolver
+                                                HyperReductionComparison, greedy_deim_indices, design_weights,
+                                                ECSW, ECSWFrozenTestSolver, nonnegative_weights)
+from dragonfly_sim.core.reduced_order_model import (ReducedOrderModel, LSPGSolver, LSPGAdjoint, FrozenTestSolver,
+                                                    FrozenTestAdjoint, scaled_jacobian_basis)
 from dragonfly_sim.core.MUSCL_Euler_model import MUSCLEulerModel
-from dragonfly_sim.utils.pod_utils import petsc_dense_from_local_block
+from dragonfly_sim.utils.pod_utils import petsc_dense_from_local_block, tsqr
 
 from test_reduced_order_model import in_tmp_dir, make_windtunnel, global_array, ALPHAS  # noqa: F401
 
@@ -100,6 +102,39 @@ def test_restricted_jacobian_rows_are_exact(in_tmp_dir, kind):
     assert np.all(np.isin(assembled, allowed))
     n_cells = msh.topology.index_map(msh.topology.dim).size_global
     assert comm.allreduce(int(ring.size), op=MPI.SUM) < n_cells
+    rj.destroy()
+
+
+@pytest.mark.parametrize("kind", ["euler", "muscl", "rans"])
+@pytest.mark.unit_test
+def test_restricted_residual_rows_are_exact(in_tmp_dir, kind):
+    """The sampled rows of RestrictedJacobian.residual equal those of the Newton problem's steady residual, at a
+    state the reconstructed gradient was not updated for; assemble() after it needs no other gradient update."""
+    wt = _windtunnel(kind)
+    m = wt.sim_model
+    comm = m.mesh_obj.mesh.comm
+    wt.solve_forward(np.radians(2.0))
+    rows = _owned_rows_of_cells(m, 13)
+    rj = RestrictedJacobian(m)
+    rj.bind(rows)
+    x = m.u_vec.x.petsc_vec
+    x.array[:] *= 1.0 + 1e-2 * np.sin(np.arange(*x.getOwnershipRange()))
+    m.u_vec.x.scatter_forward()
+    sampled = np.array(rj.residual())[rows]
+    A_s = _row_values(rj.assemble(), rows)
+    m.set_up_solver()
+    r = m.problem._b.duplicate()
+    with m.steady_residual():
+        m.problem.F(x, r)
+    full = r.getArray(readonly=True)
+    scale = comm.allreduce(np.abs(full).max(initial=0.0), op=MPI.MAX)
+    assert scale > 1e-3                                       # far from converged
+    assert comm.allreduce(np.abs(sampled - full[rows]).max(initial=0.0), op=MPI.MAX) <= 1e-12 * scale
+    A = _row_values(_steady_jacobian(m), rows)
+    scale = comm.allreduce(max((abs(v) for v in A.values()), default=0.0), op=MPI.MAX)
+    worst = max((abs(A_s.get(key, 0.0) - v) for key, v in A.items()), default=0.0)
+    assert comm.allreduce(worst, op=MPI.MAX) <= 1e-12 * scale
+    r.destroy()
     rj.destroy()
 
 
@@ -265,14 +300,192 @@ def test_mdeim_frozen_system_is_the_frozen_solvers(in_tmp_dir, kind):
         obj.destroy()
 
 
+# ----------------------------------------------------------------------
+# ECSW
+# ----------------------------------------------------------------------
+@pytest.mark.verification
+def test_nonnegative_weights_are_the_nonnegative_least_squares_solution():
+    """Fitted to round-off, the weights are scipy's nnls solution, on any partitioning, also where no nonnegative
+    weights reach d; with a tolerance the fit stops there, with fewer nonzeros."""
+    from scipy.optimize import nnls
+    comm = MPI.COMM_WORLD
+    rng = np.random.default_rng(11)
+    m, n = 12, 200
+    C = rng.standard_normal((m, n))
+    C[:, 7] = 0.0
+    ends = np.linspace(0, n, comm.size + 1).astype(int)
+    mine = slice(ends[comm.rank], ends[comm.rank + 1])
+    for d, reachable in ((C @ np.maximum(rng.standard_normal(n), 0.0), True), (np.r_[-1.0, np.ones(m - 1)], False)):
+        if not reachable:
+            C[0] = np.abs(C[0])
+        z_ref, _ = nnls(C, d)
+        z, misfit = nonnegative_weights(comm, C[:, mine], d, 1e-13)
+        z = np.concatenate(comm.allgather(z))
+        assert z.min() >= 0.0 and np.count_nonzero(z) <= m
+        assert misfit == pytest.approx(np.linalg.norm(C @ z - d) / np.linalg.norm(d), abs=1e-12)
+        assert misfit <= np.linalg.norm(C @ z_ref - d) / np.linalg.norm(d) + 1e-10
+        assert (misfit < 1e-10) == reachable
+    d = C @ np.ones(n)
+    z, misfit = nonnegative_weights(comm, C[:, mine], d, 0.1)
+    assert misfit <= 0.1 and comm.allreduce(np.count_nonzero(z), op=MPI.SUM) < m
+
+
+def _frozen_case(kind):
+    """A frozen ROM at alpha = 2 deg by hand: (windtunnel, V, mean, S, T), V spanning the states at three other
+    angles about the center's, T = S A V there, the model at the center."""
+    rom = ReducedOrderModel(rb_size=3)
+    wt = _windtunnel(kind, rom=rom)
+    m = wt.sim_model
+    comm = m.mesh_obj.mesh.comm
+    states = [np.array(wt.solve_forward(np.radians(a), snapshot=False)[0]) for a in (1.0, 1.5, 3.0, 2.0)]
+    Q = tsqr(comm, np.column_stack([u - states[-1] for u in states[:-1]]))[0]
+    V = petsc_dense_from_local_block(comm, Q.copy())
+    mean = m.u_vec.x.petsc_vec.duplicate()
+    mean.array[:] = states[-1]
+    S = rom.residual_weight(m)
+    m.set_u_vec(states[-1])
+    m.update_derived_fields()
+    m.set_up_solver()
+    with m.steady_residual():
+        SAV, AV = scaled_jacobian_basis(m, V, S)
+    T = SAV.copy()
+    AV.destroy()
+    return wt, rom, V, mean, S, T
+
+
+def _some_weights(m, every, seed=4):
+    """Positive weights on every `every`-th cell (input numbering), the same on any partitioning."""
+    msh = m.mesh_obj.mesh
+    cell_map = msh.topology.index_map(msh.topology.dim)
+    original = msh.topology.original_cell_index[:cell_map.size_local]
+    z = np.random.default_rng(seed).uniform(0.1, 2.0, cell_map.size_global) * every
+    return np.where(original % every == 0, z[original], 0.0)
+
+
+@pytest.mark.parametrize("kind", ["euler", "muscl", "rans"])
+@pytest.mark.verification
+def test_ecsw_system_is_the_weighted_sum_over_the_cells(in_tmp_dir, kind):
+    """Away from the center, the sampled system (the residual and Jacobian assembled on the sampled cells) is that of
+    FrozenTestSolver with the test basis Z T and full assembly. The training system holds the reduced Jacobian cell by
+    cell: with weights 1 it adds up to its target; the fit reaches the tolerance on fewer cells. The rows of this small
+    basis are those of a large one, split by state component."""
+    wt, rom, V, mean, S, T = _frozen_case(kind)
+    m = wt.sim_model
+    comm = m.mesh_obj.mesh.comm
+    ecsw = ECSW(m, tol=1e-3)
+    ecsw.set_weights(_some_weights(m, 5))
+    z = ecsw.row_weights
+    plain = rom.make_solver(FrozenTestSolver, V, S, mean, comm, T=z[:, None] * T)
+    sampled = rom.make_solver(ECSWFrozenTestSolver, V, S, mean, comm, T=T, ecsw=ecsw)
+    a = 0.3 * sampled.restrict(petsc_state(m, wt, 3.0))
+    sampled.expand(a, m.u_vec)
+    H1, g1, r1 = sampled._reduced_system(m)
+    with m.steady_residual():
+        H0, g0, _ = plain._reduced_system(m)
+        Sr = plain._weighted_residual(m)[0]
+    assert np.linalg.norm(H1 - H0) <= 1e-11 * np.linalg.norm(H0)
+    assert np.linalg.norm(g1 - g0) <= 1e-10 * np.linalg.norm(g0)
+    assert r1 == pytest.approx(np.sqrt(comm.allreduce(float(z @ Sr**2), op=MPI.SUM)), rel=1e-10)
+    # the slope of the sampled merit ||Z^1/2 S R||^2 / 2
+    h, direction = 1e-6, np.array([1.0, -0.5, 0.3]) * np.linalg.norm(a)
+    phi = []
+    for sign in (1.0, -1.0):
+        sampled.expand(a + sign * h * direction, m.u_vec)
+        phi.append(0.5 * sampled._weighted_residual(m)[1]**2)
+    assert (phi[0] - phi[1]) / (2.0 * h) == pytest.approx(sampled._merit_gradient @ direction, rel=1e-5)
+
+    C, d = ecsw.training_system(T)
+    assert np.linalg.norm(comm.allreduce(C.sum(axis=1), op=MPI.SUM) - d) <= 1e-12 * np.linalg.norm(d)
+    ecsw.SPLIT_BELOW = 0
+    C1, d1 = ecsw.training_system(T)
+    del ecsw.SPLIT_BELOW
+    n, bs = d1.size - 1, m.u_vec.function_space.dofmap.index_map_bs
+    assert d.size == bs * n + 1 and n == T.shape[1] * (T.shape[1] + 1) // 2
+    np.testing.assert_allclose(C[:-1].reshape(bs, n, -1).sum(axis=0), C1[:-1], atol=1e-14)
+    np.testing.assert_allclose(d[:-1].reshape(bs, n).sum(axis=0), d1[:-1], atol=1e-12)
+    ecsw.fit(T)
+    n_cells = m.mesh_obj.mesh.topology.index_map(2).size_global
+    assert ecsw.misfit <= 1e-3 and 0 < ecsw.n_cells <= d.size < n_cells
+    H = comm.allreduce(T.T @ (ecsw.row_weights[:, None] * T), op=MPI.SUM)
+    H_full = comm.allreduce(T.T @ T, op=MPI.SUM)
+    assert np.linalg.norm(H - H_full) <= 1e-2 * np.linalg.norm(H_full)
+    for obj in (plain, sampled, ecsw, V, mean, S):
+        obj.destroy()
+
+
+def petsc_state(m, wt, alpha_deg):
+    """The model's u_vec at the full-order solution of `alpha_deg`; the angle of attack is set back to 2 deg."""
+    wt.solve_forward(np.radians(alpha_deg), snapshot=False)
+    m.set_angle_of_attack(np.radians(2.0))
+    return m.u_vec.x.petsc_vec
+
+
+@pytest.mark.parametrize("kind", ["euler", "muscl", "rans"])
+@pytest.mark.verification
+def test_ecsw_solves_return_the_center_and_have_an_exact_adjoint(in_tmp_dir, kind):
+    """With weights that are not fitted, the sampled solve at the center's design returns the center, and
+    FrozenTestAdjoint with the solver's test basis Z T is the derivative of the sampled solves away from it (finite
+    differences), of an output with and without the correction -psi_k^T R by a fixed psi_k on the full mesh."""
+    wt, rom, V, mean, S, T = _frozen_case(kind)
+    m = wt.sim_model
+    comm = m.mesh_obj.mesh.comm
+    ecsw = ECSW(m)
+    ecsw.set_weights(_some_weights(m, 5))
+    a_max = np.linalg.norm(rom.make_solver(FrozenTestSolver, V, S, mean, comm, T=T).restrict(petsc_state(m, wt, 3.0)))
+
+    def solve(alpha, a0):
+        m.set_angle_of_attack(alpha)
+        solver = rom.make_solver(ECSWFrozenTestSolver, V, S, mean, comm, T=T, ecsw=ecsw)
+        solver.expand(a0, m.u_vec)
+        solver.solve(m)
+        a = solver.restrict(m.u_vec.x.petsc_vec)
+        T_z = solver.T
+        solver.destroy()
+        return a, T_z
+
+    a, T_z = solve(np.radians(2.0), np.array([1e-2, -5e-3, 5e-3]) * a_max)
+    assert np.linalg.norm(a) <= 1e-7 * a_max
+
+    x = m.u_vec.x.petsc_vec
+    lo, hi = x.getOwnershipRange()
+    rng = np.random.default_rng(5)
+    c, psi_k = rng.standard_normal(x.getSize())[lo:hi], rng.standard_normal(x.getSize())[lo:hi]
+
+    def outputs(alpha, a0):
+        solve(alpha, a0)
+        with m.steady_residual():
+            m._assemble_physical_residual()
+        r = m.residual_vec_physical.getArray(readonly=True)
+        u = x.getArray(readonly=True)
+        return comm.allreduce(np.array([c @ u, c @ u - psi_k @ r]), op=MPI.SUM)
+
+    alpha, h = np.radians(2.2), 1e-5
+    a, _ = solve(alpha, 0.2 * a_max * np.array([0.0, 0.0, 1.0]))
+    fd = (outputs(alpha + h, a) - outputs(alpha - h, a)) / (2.0 * h)
+    solve(alpha, a)
+    u = np.array(x.getArray(readonly=True))
+    adjoint = FrozenTestAdjoint(V, S.copy(), comm, [alpha], u, T=T_z, duals={"f": psi_k})
+    dR = np.array(wt._dR_dalpha_local(u, alpha, None))
+    m.set_u_vec(u)
+    for value, dual in zip(fd, (None, {"f": 1.0})):
+        psi = adjoint.solve(m, c, dual=dual)
+        assert -comm.allreduce(float(psi @ dR), op=MPI.SUM) == pytest.approx(value, rel=1e-5)
+    for obj in (adjoint, ecsw, V, mean, S):
+        obj.destroy()
+
+
 @pytest.mark.unit_test
 def test_driving_options_are_validated():
     with pytest.raises(ValueError, match="drive must be"):
         HyperReductionComparison(drive='mdeim')
     with pytest.raises(ValueError, match="drive must be"):
         HyperReductionComparison(methods=('deim',), drive='deim')
-    hr = HyperReductionComparison(methods=('mdeim',), drive='mdeim')
-    assert hr.drive == 'mdeim'
+    with pytest.raises(ValueError, match="drive must be"):
+        HyperReductionComparison(drive='ecsw')
+    with pytest.raises(ValueError, match="methods must be"):
+        HyperReductionComparison(methods=('ecsw',))
+    for name in ('mdeim', 'ecsw'):
+        assert HyperReductionComparison(methods=(name,), drive=name).drive == name
 
 
 # ----------------------------------------------------------------------
@@ -727,8 +940,133 @@ def test_mdeim_driven_frozen_rom_has_the_frozen_roms_solution(in_tmp_dir, kind):
         for info in driving:
             assert info["sampled_cells"] <= info["assembled_cells"] < info["total_cells"]
             assert info["offline_walltime"] > 0.0
+    for kw in (dict(test_space='galerkin'), dict(freeze_basis=True), dict(adjoint_snapshots='separate')):
+        with pytest.raises(ValueError, match="test_space='frozen'"):
+            HyperReductionComparison(methods=('mdeim',), drive='mdeim').set_up(
+                wt.sim_model, ReducedOrderModel(rb_size=3, basis_mode='local_weighted', **kw))
+
+
+@pytest.mark.parametrize("kind", ["euler", "muscl", "rans"])
+@pytest.mark.verification
+def test_ecsw_driven_frozen_rom(in_tmp_dir, kind):
+    """drive='ecsw': the frozen ROM's equations sampled on cells whose weights are fitted at the freeze (recorded in
+    ecsw_operator_info). Close to the frozen ROM's solution, the solution at the center itself, and the adjoint is the
+    derivative of the sampled solve. A misfit no weights reach leaves the ROM on all cells."""
+    comm = MPI.COMM_WORLD
+    designs = (ALPHAS[2], ALPHAS[4])
+
+    def run(hyper_reduction):
+        rom = ReducedOrderModel(rb_size=3, eta_threshold=0.0, min_snapshots=1, test_space='frozen')
+        wt = _windtunnel(kind, rom=rom, hyper_reduction=hyper_reduction)
+        _run_sequence(wt, ALPHAS[:3])
+        center = np.array(wt.previous_solution, copy=True)
+        rom.eta_threshold = np.inf
+        out = []
+        rom.request_freeze()
+        for a in designs:
+            wt.previous_solution = center
+            wt._fom_design = None
+            u, _, _ = wt.solve_forward(np.radians(a))
+            wt.eval_idx += 1
+            assert wt.last_solve_rom_accepted and wt.last_rom_result.converged
+            out.append(global_array(comm, u))
+        return wt, global_array(comm, center), out
+
+    _, center, reference = run(None)
+    hr = HyperReductionComparison(methods=('ecsw',), drive='ecsw', ecsw_tol=1e-3)
+    wt, _, sampled = run(hr)
+    rom, m = wt.reduced_order_model, wt.sim_model
+    assert rom.jacobian_hyper_reduction is hr and not hr.models
+    assert np.linalg.norm(sampled[0] - center) <= 1e-7 * np.linalg.norm(center)
+    # the error of the sampling, against the change of the state it approximates
+    assert np.linalg.norm(sampled[1] - reference[1]) <= 0.05 * np.linalg.norm(reference[1] - center)
+    if comm.rank == 0:
+        (_, info), = [i for i in wt.data_store.ecsw_operator_info if i[0] == 3]
+        assert info["driving"] and info["misfit"] <= 1e-3
+        assert info["sampled_cells"] <= info["assembled_cells"] <= info["total_cells"]
+        assert not wt.data_store.mdeim_snapshots
+
+    # the adjoint at the last design, against central differences of the solve
+    a, h, S0 = np.radians(designs[-1]), 1e-5, rom._frozen['S']
+    g = np.random.default_rng(comm.rank + 1).standard_normal(m.u_vec.x.petsc_vec.getLocalSize())
+    u0 = np.array(rom.adjoint.solution)
+
+    def solve_at(alpha_):
+        m.set_angle_of_attack(alpha_)
+        m.set_u_vec(u0)
+        S = S0.copy()
+        result = rom.run_passes(m, hr.frozen_solver(rom, rom._frozen, S, comm), 0.0)
+        S.destroy()
+        return result.solution
+    psi = rom.adjoint.solve(m, g)
+    dr_dalpha = m.assemble_dRdalpha_vec(u0).getArray()[:g.size]
+    adjoint = -comm.allreduce(float(psi @ dr_dalpha), op=MPI.SUM)
+    fd = comm.allreduce(float(g @ (solve_at(a + h) - solve_at(a - h))) / (2 * h), op=MPI.SUM)
+    m.set_angle_of_attack(a)
+    assert adjoint == pytest.approx(fd, rel=1e-5)
+
+    # no weights fit better than round-off: the ROM on all cells
+    wt, _, exact = run(HyperReductionComparison(methods=('ecsw',), drive='ecsw', ecsw_tol=0.0))
+    assert np.linalg.norm(exact[1] - reference[1]) <= 1e-12 * np.linalg.norm(reference[1])
     with pytest.raises(ValueError, match="test_space='frozen'"):
-        HyperReductionComparison(methods=('mdeim',), drive='mdeim').set_up(wt.sim_model, ReducedOrderModel(rb_size=3))
+        HyperReductionComparison(methods=('ecsw',), drive='ecsw').set_up(m, ReducedOrderModel(rb_size=3))
+
+
+@pytest.mark.parametrize("kind", ["euler", "rans"])
+@pytest.mark.verification
+def test_mdeim_driven_lspg_rom(in_tmp_dir, kind):
+    """drive='mdeim' with the plain LSPG ROM, whose basis is rebuilt at every design: the MDEIM is rebuilt after
+    every full-order solve and serves the designs in between on their own bases. The solutions are close to those
+    with the exact Jacobian, and the adjoint is the derivative of the solve."""
+    comm = MPI.COMM_WORLD
+    solutions, designs = {}, (ALPHAS[2], ALPHAS[4], ALPHAS[1])
+
+    def run(hyper_reduction):
+        rom = ReducedOrderModel(rb_size=3, basis_mode='local_weighted', eta_threshold=0.0, min_snapshots=1)
+        wt = _windtunnel(kind, rom=rom, hyper_reduction=hyper_reduction)
+        _run_sequence(wt, ALPHAS[:3])
+        center = np.array(wt.previous_solution, copy=True)
+        rom.eta_threshold = np.inf
+        out = []
+        for a in designs:
+            wt.previous_solution = center
+            wt._fom_design = None
+            u, _, _ = wt.solve_forward(np.radians(a))
+            wt.eval_idx += 1
+            assert wt.last_solve_rom_accepted and wt.last_rom_result.converged
+            out.append(global_array(comm, u))
+        return wt, rom, out
+
+    _, _, reference = run(None)
+    hr = HyperReductionComparison(methods=('mdeim',), drive='mdeim', mdeim_n_modes=4)
+    wt, rom, driven = run(hr)
+    for u0, u1 in zip(reference, driven):
+        assert np.linalg.norm(u1 - u0) <= 1e-6 * np.linalg.norm(u0)
+    # built at the first ROM solve after each full-order solve: twice in the sequence, then once for three designs
+    info = comm.bcast([i["driving"] for _, i in wt.data_store.mdeim_operator_info] if comm.rank == 0 else None)
+    assert info == [True] * 3
+
+    # the adjoint at the last design, against central differences of the solve on its basis
+    m = wt.sim_model
+    a, h, V = np.radians(designs[-1]), 1e-5, rom.basis
+    g = np.random.default_rng(comm.rank + 1).standard_normal(m.u_vec.x.petsc_vec.getLocalSize())
+    u0 = np.array(rom.adjoint.solution)
+
+    def solve_at(alpha_):
+        m.set_angle_of_attack(alpha_)
+        m.set_u_vec(u0)
+        S = rom.residual_weight(m)
+        solver = hr.lspg_solver(m, rom, V, S, comm)
+        result = rom.run_passes(m, solver, 0.0)
+        S.destroy()
+        assert result.converged
+        return result.solution
+    psi = rom.adjoint.solve(m, g)
+    dr_dalpha = m.assemble_dRdalpha_vec(u0).getArray()[:g.size]
+    adjoint = -comm.allreduce(float(psi @ dr_dalpha), op=MPI.SUM)
+    fd = comm.allreduce(float(g @ (solve_at(a + h) - solve_at(a - h))) / (2 * h), op=MPI.SUM)
+    m.set_angle_of_attack(a)
+    assert rom.adjoint.accepted and abs(fd - adjoint) < 1e-4 * abs(fd), (fd, adjoint)
 
 
 @pytest.mark.unit_test

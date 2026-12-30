@@ -78,8 +78,8 @@ small factor $K = \Sigma V_s^T D$, $D$ the diagonal of snapshot weights, and an 
 $c = U g$. Subtracting it from every weighted snapshot is the rank-one update $K - g\,\mathbf{1}^T D$. For the
 mean, $g = \Sigma V_s^T x$ with the (bounded) mean weights $x$. For the warm start $u_0$, $g = U^T W u_0$, so $c$
 is the $W$-projection of $u_0$ onto the snapshot span; this projection is the only full-order work. Its
-snapshot least-squares fit $x$ (the minimum-norm solution of $\Sigma V_s^T x = g$) is logged but not used: $x$
-grows like $1/\sigma_\text{min}$ when $u_0$ is not a well-scaled combination of the snapshots, and centring
+snapshot least-squares fit $x$ (the minimum-norm solution of $\Sigma V_s^T x = g$) is logged and used only for
+the offset's derivative (below): $x$ grows like $1/\sigma_\text{min}$ when $u_0$ is not a well-scaled combination of the snapshots, and centring
 through it would lose about $\varepsilon\,\mathrm{cond}(\Sigma)$ in relative accuracy. When $c$ is an affine
 combination of the snapshots (the mean; a warm start that is a snapshot or an earlier ROM solution), the
 centred snapshots lose a direction, and the basis stops at their numerical rank. A warm start further than
@@ -115,6 +115,127 @@ attach_total_derivative_probe(sim, printer=PETSc.Sys.Print,
 Without the probe there is no information and the distance is left unweighted, also for
 `basis_mode="local_weighted"`. The same holds before the first gradient evaluation, and when the weights do not fit
 the parameter vector. The weights come from the previous design point, so they lag the basis by one evaluation.
+
+### Mode derivatives (forward mode)
+
+With `derivative_mode="forward"` the windtunnel model solves the state sensitivities $S_i = \mathrm{d}u/\mathrm{d}\mu$
+at every design the optimizer asks derivatives of. `ReducedOrderModel(mode_derivatives=True)` puts them in the basis:
+it differentiates the POD modes in the direction of the current design and appends those derivatives to the modes.
+
+```python
+rom = ReducedOrderModel(rb_size=10, basis_mode="local_weighted", mode_derivatives=True)
+model = DG_windtunnel_model(mesh, boundary_dict, shape, ..., derivative_mode="forward", reduced_order_model=rom)
+```
+
+For a solve at the design $\mu$:
+
+1. Every snapshot with sensitivities changes by $\dot u_i = S_i (\mu - \mu_i)$, its first-order change towards
+   $\mu$. Only these snapshots get a weight. Until two of them exist the basis is the ordinary one.
+2. The centred, weighted snapshots $S M$, with $M = D - x \mathbf{1}^T D$ and the offset $c = S x$, change by
+   $\dot S M + S \dot M$, and the offset by $\dot c = \dot S x$. $\dot M = \dot D - x \mathbf{1}^T \dot D$ comes from the
+   slopes of the weights in the distance. The derivatives $\dot v_k$ of the modes follow from the method of snapshots of
+   Hay, Borggaard and Pelletier {cite:p}`hay2009local` (`utils/pod_utils.svd_mode_derivatives`), in the small
+   factors: besides $\dot S$ itself it needs only $U^T W \dot S$.
+3. The basis is the state basis of $\lceil r/2 \rceil$ vectors ($r$ = `rb_size`), followed by
+   $[\dot c, \dot v_1, \dot v_2, \dots]$, $\lfloor r/2 \rfloor$ columns, normalized, orthogonalized against the
+   state basis and $W$-orthonormalized. The LSPG or Galerkin solve and its adjoint use this basis like any other.
+4. The solve starts from the first-order prediction $u_i + \dot u_i$ of the snapshot nearest to $\mu$, projected onto the
+   basis, instead of from the warm start. When the prediction has a nonpositive density or pressure, it starts from $u_i$
+   itself. If the ROM's solution is rejected, the full-order solve starts from the warm start, as always.
+
+The offset's derivative has to be included: the usual warm start is itself a snapshot, so centring removes that
+snapshot's column, and with it the change of the one snapshot that is closest to the solution.
+
+The weights' part $S \dot M$ lies in the span of the snapshots. It has no effect when the state basis holds every weighted
+snapshot, and changes the basis only when `rb_size` truncates it. On the airfoil case below, with `rb_size` 4 and 6 and
+`cubic_cutoff=0`, 10 of the solves had a truncated basis. There it multiplied the LSPG state error by 0.81 to 1.24
+(geometric mean 1.00) and the Galerkin error by 0.19 to 18 (geometric mean 1.8).
+
+The method and the split of the basis are those of the RM-shell ROM in the project sandbox
+(`ROMs/fenicsx-RMshell-plate-thickness-opt-ROM`), which does not centre the snapshots. $\dot D$ is taken as there: the slope of each
+normalized weight in its own distance, with the distance range and the support fixed, not multiplied by the change of the
+distance. It therefore depends on the scaling of the parameters.
+
+A snapshot without sensitivities (a line-search design, or a rejected trial point of a trust region) stays in the state
+basis with $\dot u_i = 0$. One snapshot with sensitivities is enough, also as the ROM's only snapshot (`min_snapshots=1`).
+
+`sensitivity_gradients=True` takes $\mathrm{d}u/\mathrm{d}\mu$ at an accepted ROM solution $u_r$ from the $S_i$ of the
+nearest snapshot instead of from the reduced adjoint: $\mathrm{d}J/\mathrm{d}\mu = \partial J/\partial\mu +
+(\partial J/\partial u)(u_r)\, S_i$. This is exact at the snapshot's design and first order in the distance from it, and
+needs no solve. In a trust region it makes the model's gradient at the center the full-order one: on the airfoil case below
+(grid 1, `rb_size=15`) the gradients of drag, lift and moment were off by $10^{-6}$ or less there, with the reduced adjoint
+by 74 to 277 %.
+
+`sensitivity_gradients='reduced'` takes $\mathrm{d}u/\mathrm{d}\mu = V\,\mathrm{d}a/\mathrm{d}\mu$ from the ROM's own tangent
+equations at $u_r$, $\Phi^T A V\,\mathrm{d}a/\mathrm{d}\mu = -\Phi^T \mathrm{d}R/\mathrm{d}\mu$, one small right-hand side per
+parameter. It is the transpose of the reduced adjoint, with $V$ and $\Phi$ frozen alike, and gives the same output derivatives,
+so it has the same errors: the basis holds each snapshot's change towards the design of the solve, not every $\mathrm{d}u/\mathrm{d}\mu_j$.
+
+`sensitivity_gradients='full'` solves the full-order adjoint equations linearized at $u_r$, so that only the state comes from
+the ROM. It costs one adjoint solve per output, as in reverse mode, and saves the flow solve. Forward sensitivities would serve
+the gradients only here: the snapshots, whose states are all full-order solutions, do not take them. Designs that the full-order
+model solves keep the forward mode, whose $S_i$ the basis needs. It needs no `mode_derivatives`: with a basis of states only,
+every design's gradients come from full-order adjoints.
+
+What to expect (the airfoil numbers were measured when snapshots without sensitivities still got no weight):
+
+- The solution is more accurate where the design space has more dimensions than there are snapshots, since each
+  snapshot then brings its first-order change along the way to $\mu$. On an Euler test case with 16 parameters, three
+  snapshots and `rb_size=6`, the state error fell from $4.8\times10^{-3}$ to $3.3\times10^{-6}$ with LSPG and from
+  $2.2\times10^{-3}$ to $7.0\times10^{-6}$ with Galerkin.
+- With a moving shock the gain is not uniform. On the 11 designs the ROM solved in 8 SLSQP iterations of
+  `examples/airfoil_opt_rans_pod.py` (`--grid 1`, 16 parameters, `rb_size=10`), against the state basis alone, the state
+  error was smaller at 8 designs with LSPG and at 10 with Galerkin; at the last design 50 and 400 times. LSPG was more
+  accurate than Galerkin at all 11. It took 86 iterations in total, 136 with the state basis.
+- LSPG minimizes the residual $\|S R\|$ over the reduced space, yet the error can grow when the derivatives are added. The
+  three losses above have two causes:
+  - Two designs (errors 2 % and 25 % larger): the residual is lower and the error higher. A small residual does not order the
+    errors of states whose shocks are both slightly misplaced.
+  - One design (2.3 times larger): the space is not an extension of the original one. At a fixed `rb_size` the derivatives
+    take half of the vectors, and snapshots without sensitivities (line-search designs) got no weight.
+
+  With the derivatives added to the full original basis instead, and the solve started from the original basis's solution,
+  the residual was lower at all 11 designs.
+- The start matters because the reduced equations have several solutions when the shock moves. At one design $\|S R\|$ is
+  $6.3\times10^{-4}$ at the local minimum reached from the warm start and $4.9\times10^{-6}$ at the one reached from the
+  prediction, and rises to $7.0\times10^{-4}$ between them. From the warm start, the state error was smaller than with the
+  state basis at only 6 designs, with LSPG and with Galerkin.
+- The prediction itself is already about as accurate as the ROM's solution: the LSPG error was within 40 % of the prediction's
+  at 9 of the 11 designs, and 2.5 and 4 times smaller at the other two. The ROM adds the residual, and with it the
+  accept/reject decision.
+- Centring hardly matters: the LSPG errors with the warm start subtracted and with nothing subtracted (`centering=None`)
+  agree to within 0.3 % for the state basis and 4 % with derivatives.
+- The reduced adjoint does not gain: the basis holds the state's change in one direction per solve, not
+  $\mathrm{d}u/\mathrm{d}\mu_j$ for each parameter. On the Euler test case the errors of the total derivatives of lift and
+  pitching moment stayed of the order of the derivatives themselves.
+- Every $S_i$ is kept: (state unknowns) $\times$ (parameters) doubles per design with derivatives, 0.25 GB for
+  $1.1\times10^6$ unknowns and 29 parameters.
+
+`mode_derivatives` needs `basis_mode="local_weighted"`, and does not combine with `adjoint_snapshots` (forward mode solves
+no adjoint) or `freeze_basis`.
+
+`derivative_directions="sensitivity_modes"` replaces the derivatives of the POD modes by the leading modes of the
+sensitivities added last, which in a trust region are the center's. The state modes are still rebuilt at every design; the
+other slots hold the same modes as in the frozen basis, next, with the parameter steps of `set_parameter_steps` (the
+trust-region driver sets them).
+
+With `test_space="frozen"` the basis serves every design of a trust region, so there is no single direction to take
+derivatives in, and at the center all changes vanish. By default the basis then holds the center's sensitivities $S_k$
+themselves:
+next to at most $\lceil r/2 \rceil$ state vectors, the other slots go to the leading modes (in the $W$ inner product) of
+the part of $S_k\,\mathrm{diag}(h)$ outside the state basis, with $h_j$ the relative step the trust region allows
+parameter $j$ (`request_freeze(parameter_steps)`). The solves start from the center's first-order prediction. The
+gradients come from the frozen ROM's own adjoint, the exact derivative of its values. With every sensitivity in the
+basis they are the full-order ones at the center, without a frozen dual.
+
+With `derivative_directions="pod_modes"` the frozen basis holds the leading modes of the derivatives of the center's POD
+basis instead: those of the offset and of every POD mode along each parameter, for the changes $S_i e_j h_j$ of all
+snapshots with sensitivities. Each mode's derivative is multiplied by its singular value, the size of what the mode adds
+to the snapshots, so that derivatives of different modes can be compared. With the warm start as the offset, the
+offset's derivatives are the center's sensitivities. This needs the sensitivities of all snapshots, not only of the center.
+
+`StagedROMOptimization` (SLSQP with the ROM inside the flow solve) also takes a frozen ROM. It freezes it at the last design
+with full-order gradients, before the next new design, so ECSW weights are fitted once per such design.
 
 ## Inner product
 
@@ -511,6 +632,39 @@ full assemblies. `examples/hyperreduction_comparison.py` summarizes a saved Data
 `examples/wing_opt_rans_pod.py --hyper-reduction both` runs the comparison in the RANS wing optimization.
 
 Note that the `forward` phase record of an evaluation then includes the comparison's solves and harvesting.
+
+### Sampled cells with weights (ECSW)
+
+MDEIM stores Jacobians, about 100 MB each on Rizzi grid 3. ECSW (energy-conserving sampling and weighting) {cite:p}`farhat2014ecsw,grimberg2021ecsw`
+stores none. It gives every cell a weight $z_e \ge 0$, zero for most cells, and assembles the residual and the Jacobian
+only on the cells that have one. It works with the frozen Petrov-Galerkin ROM (`test_space='frozen'`):
+`HyperReductionComparison(methods=('ecsw',), drive='ecsw', ecsw_tol=1e-2)` fits the weights at every freeze, and the ROM
+solves until the next freeze use them (`examples/airfoil_opt_rans_trmm.py --hyper-reduction ecsw --ecsw-tol 1e-2`). If no
+weights reach the misfit, those solves take all cells. `data_store.ecsw_operator_info` records the cells, the misfit and
+the time of every fit. The parts are `ECSW` (the fit and the sampled cells) and `ECSWFrozenTestSolver` (the Newton loop).
+
+The reduced equations $T^T S R = 0$ become
+
+$$\sum_e z_e T_e^T S_e R_e = (Z T)^T S R = 0,$$
+
+the frozen ROM's equations with the test basis $Z T$. `FrozenTestAdjoint` with that test basis is therefore the exact
+adjoint of these solves, and it needs no other change. Unlike MDEIM, ECSW changes the solution, because the residual is
+sampled too.
+
+**Fit.** At the center $T = S A V$. With $T = Q R$, the weights are fitted to $Q^T Z Q \approx I$, the reduced Jacobian in
+an orthonormal basis, and to a mean weight of 1. That is $k(k+1)/2 + 1$ rows for $k$ basis vectors and one column per
+cell, which exist during the fit only. The nonnegative least-squares solver of Lawson and Hanson adds cells until the
+relative misfit is below `tol`. It never takes more cells than there are rows, which is too few for a basis of a few
+vectors. Below 14 vectors (`ECSW.SPLIT_BELOW`) the rows of $Q^T Z Q$ are therefore split by state component $c$,
+$\sum_e z_e Q_{e,c}^T Q_{e,c} \approx \sum_e Q_{e,c}^T Q_{e,c}$, which gives as many times more rows as there are components.
+
+**At the center.** The center has $R = 0$, so it solves the sampled equations with any weights. The outputs' gradients
+there are the full-order ones for any weights in two cases: the outputs carry the correction $-\psi_k^T R$ with the
+residual of the full mesh, or the basis holds all state sensitivities of the center. If the basis holds only their
+leading modes and there is no correction, the gradients have the error of the truncated basis, with or without sampling.
+
+**Sampled residual.** `RestrictedJacobian.residual` uses the cells of the sampled Jacobian. With a reconstructed gradient,
+$G$ is first updated on $C_2$. It keeps its old values elsewhere until the next full residual.
 
 ## Reduced-order mesh warp
 
