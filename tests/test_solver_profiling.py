@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from dragonfly_sim.utils.solver_profiling import PROFILER, PhaseProfiler, default_group
+from dragonfly_sim.utils.solver_profiling import PROFILER, PhaseProfiler, default_group, log_evaluation_times
 from dragonfly_sim.core.reduced_order_model import ReducedOrderModel
 
 from cases import euler_channel_model
@@ -163,3 +163,55 @@ def test_delta_is_the_time_since_the_snapshot():
     assert delta["solve:a"][0] == pytest.approx(delta["solve:a"][1] - delta["assemble:b"][1])
     prof.configure(enabled=False)
     assert prof.delta(before) == {}
+
+
+@pytest.mark.unit_test
+def test_every_model_evaluation_of_an_optimization_logs_its_end():
+    """The lines of a small modopt problem: one per evaluation, whose times cover the whole run, in the format the
+    log analysis reads."""
+    import re
+    import csdl_alpha as csdl
+    from modopt import CSDLAlphaProblem
+
+    calls = []
+
+    class Square(csdl.CustomExplicitOperation):
+        def evaluate(self, x):
+            self.declare_input('x', x)
+            return self.create_output('y', (1,))
+
+        def compute(self, inputs, outputs):
+            calls.append('compute')
+            time.sleep(0.02)
+            outputs['y'] = inputs['x'] ** 2
+
+        def compute_derivatives(self, inputs, outputs, derivatives):
+            derivatives['y', 'x'] = np.diag(2. * inputs['x'])
+
+    recorder = csdl.Recorder(inline=True)
+    recorder.start()
+    x = csdl.Variable(name='x', value=np.array([3.]))
+    x.set_as_design_variable()
+    y = Square().evaluate(x)
+    y.set_as_objective()
+    recorder.stop()
+    sim = csdl.experimental.JaxSimulator(recorder, gpu=False)
+    lines = []
+    start = time.perf_counter()
+    log_evaluation_times(sim, printer=lines.append)
+    calls.clear()
+    problem = CSDLAlphaProblem(problem_name='square', simulator=sim)
+    problem.check_if_warm_and_run_model(np.array([2.]))
+    problem.check_if_warm_and_compute_derivatives(np.array([2.]))
+    total = time.perf_counter() - start
+
+    assert problem.f_s[0] == pytest.approx(4.) and problem.g_s[0] == pytest.approx(4.)
+    pattern = (r"Model evaluation (\d+) \((outputs|outputs and derivatives)\) finished at "
+               r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}: ([\d.]+) s, ([\d.]+) s since the start")
+    found = [re.fullmatch(pattern, line) for line in lines]
+    assert all(found) and len(found) == len(calls) == 4         # the initial design and x = 2, each run twice
+    assert [int(m.group(1)) for m in found] == [0, 1, 2, 3]
+    assert [m.group(2) for m in found] == ["outputs", "outputs and derivatives"] * 2
+    own, end = (np.array([float(m.group(i)) for m in found]) for i in (3, 4))
+    assert np.all(own >= 0.02) and np.all(np.diff(end) >= own[1:] - 2e-3)
+    assert own.sum() <= end[-1] + 2e-3 and end[-1] <= total + 1e-3

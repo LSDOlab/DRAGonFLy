@@ -286,10 +286,14 @@ def test_ptc_warm_start_needs_the_end_state_of_the_last_solve():
     model = _ptc_channel(True)
     integrator = model.time_integrator
     model.solve_system()
-    assert integrator._warm_start_cfl() is not None
+    cfl = integrator._warm_start_cfl()
+    assert cfl is not None
     model.u_vec.x.array[:] *= 1.0 + 1e-9
     model.u_vec.x.scatter_forward()
     assert integrator._warm_start_cfl() is None
+    # unless the windtunnel says so: its warm start is another converged state
+    integrator.continue_from(model.u_vec.x.petsc_vec.getArray())
+    assert integrator._warm_start_cfl() == cfl
 
 
 @pytest.mark.unit_test

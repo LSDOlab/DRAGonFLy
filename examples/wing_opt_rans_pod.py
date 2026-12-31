@@ -148,6 +148,7 @@ from dragonfly_sim.core.RANS_model import CompressibleRANSModel
 from dragonfly_sim.core.reduced_order_model import ReducedOrderModel
 from dragonfly_sim.core.hyper_reduction import HyperReductionComparison
 from dragonfly_sim.utils.dv_sensitivity import attach_total_derivative_probe
+from dragonfly_sim.utils.solver_profiling import log_evaluation_times
 from dragonfly_sim.utils.trust_region_reduced_basis import TrustRegionReducedBasis
 from dragonfly_sim.core.postprocessor import DG_postprocessor
 
@@ -791,6 +792,8 @@ if __name__ == '__main__':
     if rom.basis_mode == 'local_weighted':
         attach_total_derivative_probe(sim, printer=PETSc.Sys.Print, on_norms=rom.set_distance_sensitivities,
                                       max_entries=32)
+    # the time at the end of every model evaluation, with which all of the run's wall time can be accounted for
+    log_evaluation_times(sim, printer=PETSc.Sys.Print)
 
     PETSc.Sys.Print("Defining optimization problem...")
     prob = CSDLAlphaProblem(problem_name='shape_opt', simulator=sim)

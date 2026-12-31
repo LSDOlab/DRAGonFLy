@@ -103,6 +103,9 @@
   one-by-one seeding to 1e-11 relative. `IDWarp_jax` now builds the package warper through `make_deformer`
   (`build_volume_warp`), so the IDW weight's `aExp`, `bExp` and `alpha` (defaults 3, 5, 0.25) are warper options
   (e.g. `DG_windtunnel_model(mesh_warp_options={'alpha': 0.5})`); `build_volume_pts_func` does not pass them on.
+- A full-order solve that follows a reduced-order solution, or starts from a trust region's center after a rejected
+  step, now continues at the CFL number of the last full-order solve (`TimeIntegrator.continue_from`). Before, only a
+  start from the exact end state of the last full-order solve did, and every other one ramped up from CFL 5.
 - Full-order solve robustness. `model.ptc_warm_start_cfl_max` (default None: no cap) caps the initial CFL of a steady
   PTC solve that continues from the previous converged solve; the CFL then grows by the controller's usual rules,
   up to `cfl_max`, as in any other solve. A converged solve ends at
@@ -253,6 +256,9 @@
   a snapshot. The host gains `positivity_step_length`, `steady_residual()`, `state_scales()` and the
   `extra_scales` plug-in.
 - The default Euler path is unchanged (bit-identical residual, Jacobian, derivatives and Newton iterates).
+- `utils.solver_profiling.log_evaluation_times(sim)`: a line at the end of every model evaluation of an optimization, with
+  the date and time, the evaluation's own time and the time since the start, so that the wall time in none of the other
+  timing lines shows up. `examples/wing_opt_rans.py` and `examples/wing_opt_rans_pod.py` use it.
 
 ## 0.1.0 (unreleased)
 First release.

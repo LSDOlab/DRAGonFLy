@@ -60,6 +60,7 @@ Timings are per-rank. report() reduces across ranks and prints max / mean,
 because a phase's cost to the SOLVE is what the slowest rank spends in it.
 """
 
+import datetime
 import time
 from contextlib import contextmanager
 
@@ -257,6 +258,36 @@ class PhaseProfiler:
         print_fn("=" * 78)
         return {"names": names, "self_max": s_max, "total_max": t_max,
                 "counts": cnt_v, "grand": grand, "groups": groups}
+
+
+def log_evaluation_times(sim, printer=print):
+    """Print a line at the end of every model evaluation of the csdl simulator `sim`: the date and time, the
+    evaluation's own seconds, and the seconds since this call, e.g.
+
+        Model evaluation 12 (outputs and derivatives) finished at 2026-12-31 14:03:07.512: 171.204 s, 2210.733 s
+        since the start
+
+    (one line). The full wall time of an optimization is in the last number: what the other timing lines between two
+    of these do not account for is untimed work. An evaluation is one call of compute_optimization_functions or
+    compute_optimization_derivatives, by the full-order or the reduced-order model; evaluation 0 is the first one,
+    as eval_idx in DG_windtunnel_model. Call it after any other wrapper of the simulator
+    (dv_sensitivity.attach_total_derivative_probe), to include that, and before building the optimization problem,
+    which already evaluates the initial design. printer: PETSc.Sys.Print under MPI."""
+    start, count = time.perf_counter(), [0]
+
+    def timed(evaluate, kind):
+        def wrapped(*args, **kwargs):
+            begin = time.perf_counter()
+            result = evaluate(*args, **kwargs)
+            end = time.perf_counter()
+            printer("Model evaluation {} ({}) finished at {}: {:.3f} s, {:.3f} s since the start".format(
+                count[0], kind, datetime.datetime.now().isoformat(" ", "milliseconds"), end - begin, end - start))
+            count[0] += 1
+            return result
+        return wrapped
+
+    sim.compute_optimization_functions = timed(sim.compute_optimization_functions, "outputs")
+    sim.compute_optimization_derivatives = timed(sim.compute_optimization_derivatives, "outputs and derivatives")
 
 
 def default_group(name):

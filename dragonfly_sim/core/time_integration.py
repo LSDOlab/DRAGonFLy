@@ -257,7 +257,7 @@ class TimeIntegrator:
         self.step_index = 0
         self.dt_prev = None
         self.verbose = True
-        # (state, CFL) at the end of the last converged steady solve
+        # (owned state values, CFL) at the end of the last converged steady solve, or as continue_from() left them
         self._steady_end = None
 
     # -- helpers ---------------------------------------------------------
@@ -273,13 +273,19 @@ class TimeIntegrator:
     def _warm_start_cfl(self):
         """The final CFL of the last converged steady solve if the state now in
         u_vec is that solve's end state (the warm start of an optimization
-        step), else None. Collective."""
+        step) or the one given to continue_from(), else None. Collective."""
         end = self._steady_end
         if end is None:
             return None
-        u = self.model.u_vec.x.array
+        u = self.model.u_vec.x.petsc_vec.getArray()
         same = end[0].shape == u.shape and bool(np.array_equal(end[0], u))
         return end[1] if self.model.mesh_obj.mesh.comm.allreduce(same, op=MPI.MIN) else None
+
+    def continue_from(self, state):
+        """Also continue at the last final CFL from `state` (owned values), another nearly steady state than the end of
+        the last solve: a reduced-order solution, or an earlier full-order one."""
+        if self._steady_end is not None:
+            self._steady_end = (np.array(state), self._steady_end[1])
 
     def solve_steady(self, controller=None, max_steps=None, tol=None):
         """
@@ -287,8 +293,9 @@ class TimeIntegrator:
         u_vec. Returns the model's physical residual Vec.
 
         With model.ptc_warm_start (default) and no explicit controller, a
-        start from the end state of the previous converged steady solve
-        continues at that solve's final CFL: the design (or alpha) has moved
+        start from the end state of the previous converged steady solve (or
+        from the state given to continue_from) continues at that solve's
+        final CFL: the design (or alpha) has moved
         a little, so the flow is near its new steady state, and ramping the
         CFL up from cfl0 again would only repeat the early steps. A step
         that is too bold is rejected and the CFL cut, as always.
@@ -362,7 +369,7 @@ class TimeIntegrator:
         if not m.solver_converged:
             self._print("WARNING: PTC stopped after {} steps at |R| = {:.6e}".format(it, r_prev))
         self.last_steady_steps = it
-        self._steady_end = ((m.u_vec.x.array.copy(), ctrl.cfl) if m.solver_converged else None)
+        self._steady_end = ((m.u_vec.x.petsc_vec.getArray().copy(), ctrl.cfl) if m.solver_converged else None)
         m._assemble_physical_residual()
         m.u_vec.x.scatter_forward()
         return m.residual_vec_physical

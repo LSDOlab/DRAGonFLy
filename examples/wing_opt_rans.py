@@ -55,6 +55,7 @@ from modopt import COBYLA, SLSQP, PySLSQP
 from dragonfly_sim.utils.mesh_manager_utils import wing_inner_bdry_function
 from dragonfly_sim.utils.mesh_io_utils import load_dolfinx_mesh
 from dragonfly_sim.utils.solver_utils import hpddm_available
+from dragonfly_sim.utils.solver_profiling import log_evaluation_times
 from dragonfly_sim.core.windtunnel_model import DG_windtunnel_model
 from dragonfly_sim.core.RANS_model import CompressibleRANSModel
 from dragonfly_sim.core.postprocessor import DG_postprocessor
@@ -534,6 +535,9 @@ if __name__ == '__main__':
     # test accuracy of simulation object
     # print("Starting check_totals...")
     # sim.check_totals(step_size=1e-6)
+
+    # the time at the end of every model evaluation, with which all of the run's wall time can be accounted for
+    log_evaluation_times(sim, printer=PETSc.Sys.Print)
 
     PETSc.Sys.Print("Defining optimization problem...")
 

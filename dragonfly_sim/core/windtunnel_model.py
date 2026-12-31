@@ -1505,6 +1505,11 @@ class DG_windtunnel_model(csdl.experimental.CustomImplicitOperation):
         else:
             self._work_since_collection = True
             self.sim_model.set_up_solver()
+            integrator = getattr(self.sim_model, 'time_integrator', None)
+            if initial_condition is not None and integrator is not None:
+                # a converged state of a nearby design, whether the last full solve's, a reduced-order model's or a
+                # trust region's center: no ramp of the CFL number from cfl0
+                integrator.continue_from(initial_condition)
             residual_norm = self._fom_solve_attempt(harvest, harvest_basis)
             if self._restart_needed(initial_condition):
                 residual_norm = self._fom_restart(initial_condition, harvest, harvest_basis, residual_norm)

@@ -271,6 +271,27 @@ def _record_cfls(wt):
 
 
 @pytest.mark.unit_test
+def test_a_full_solve_keeps_its_cfl_after_a_reduced_one(in_tmp_dir):
+    """A full-order solve whose warm start is not the end state of the last full-order solve, as after an accepted
+    reduced-order solution, continues at the last solve's final CFL instead of ramping up from cfl0, to the same state."""
+    states, steps = [], []
+    for reduced in (False, True):
+        wt = make_windtunnel()
+        wt.sim_model.use_ptc = True
+        wt.solve_forward()
+        cfl = wt.sim_model.time_integrator._steady_end[1]
+        if reduced:                 # stands in for the solution of a reduced-order model
+            wt.previous_solution = wt.previous_solution * (1.0 + 1e-6)
+        seen = _record_cfls(wt)
+        u, converged, _ = wt.solve_forward(BC['alpha'] + 1e-3)
+        assert converged and seen[0] == cfl > 100.0
+        states.append(u)
+        steps.append(wt.sim_model.time_integrator.last_steady_steps)
+    assert steps[1] <= steps[0] + 1
+    np.testing.assert_allclose(states[1], states[0], rtol=0, atol=1e-8)
+
+
+@pytest.mark.unit_test
 @pytest.mark.parametrize("mode", ["warm", "cold", None])
 def test_failed_warm_start_is_solved_again(in_tmp_dir, mode):
     """A warm-started PTC solve that does not converge is solved once more (fom_restart): 'warm' from
